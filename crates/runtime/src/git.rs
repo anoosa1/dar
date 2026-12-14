@@ -1080,7 +1080,11 @@ impl Repositories {
                 &cleaned
             }
         );
-        let mut response = Body::from_stream(ReaderStream::new(handle)).into_response();
+        let mut response = Body::from_stream(ReaderStream::with_capacity(
+            handle,
+            crate::blobs::STREAM_BUF_SIZE,
+        ))
+        .into_response();
         let headers = response.headers_mut();
         headers.insert(
             header::CONTENT_TYPE,
@@ -1200,7 +1204,10 @@ fn gunzip(mut raw: ByteStream) -> Result<ByteStream> {
         }
     });
     let stdout = child.stdout.take().expect("stdout");
-    Ok(Box::pin(with_exit(ReaderStream::new(stdout), child)))
+    Ok(Box::pin(with_exit(
+        ReaderStream::with_capacity(stdout, crate::blobs::STREAM_BUF_SIZE),
+        child,
+    )))
 }
 
 /// A child's output, ending in an error when the child failed.
@@ -1571,8 +1578,12 @@ async fn upload_pack(
         prefix.extend(pkt(b"# service=git-upload-pack\n"));
         prefix.extend_from_slice(FLUSH);
     }
-    let output = stream::once(async move { Ok::<_, io::Error>(Bytes::from(prefix)) })
-        .chain(with_exit(ReaderStream::new(stdout), child));
+    let output = stream::once(async move { Ok::<_, io::Error>(Bytes::from(prefix)) }).chain(
+        with_exit(
+            ReaderStream::with_capacity(stdout, crate::blobs::STREAM_BUF_SIZE),
+            child,
+        ),
+    );
     let kind = if advertise {
         "application/x-git-upload-pack-advertisement"
     } else {

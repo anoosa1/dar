@@ -170,6 +170,20 @@ pub fn Avatar(#[prop(into)] name: String) -> impl IntoView {
     view! { <span class="avatar" aria-hidden="true">{initials}</span> }
 }
 
+fn preload_app_id(id: &str) {
+    if id.starts_with("app:") {
+        if id == "app:org.dar.prayer-times" {
+            crate::lazy_apps::LazyApp::Prayers.preload();
+        } else {
+            crate::lazy_apps::preload_installed_app_page();
+        }
+    } else if id == "settings" {
+        crate::lazy_apps::LazyApp::Settings.preload();
+    } else if let Some(app) = crate::lazy_apps::LazyApp::from_kind(id) {
+        app.preload();
+    }
+}
+
 /// Renders the Direction-A 2-column compact app rows (with optional user categories or `"Apps"`).
 #[component]
 fn AppGroupsList(
@@ -203,11 +217,15 @@ fn AppGroupsList(
                                             let is_current = app.id == current;
                                             let tint = app_tint_class(&app.id);
                                             let href = app.href.clone();
+                                            let preload_enter = app.id.clone();
+                                            let preload_focus = app.id.clone();
                                             view! {
                                                 <a
                                                     href=href
                                                     class=if is_current { "apps-menu-row is-current" } else { "apps-menu-row" }
                                                     aria-current=is_current.then_some("page")
+                                                    on:pointerenter=move |_| preload_app_id(&preload_enter)
+                                                    on:focus=move |_| preload_app_id(&preload_focus)
                                                     on:click=move |_| { on_pick.try_run(()); }
                                                 >
                                                     <span class=format!("apps-menu-badge {tint}") aria-hidden="true">
@@ -303,9 +321,19 @@ fn AllAppsSwitcher(
                         <div class="apps-menu-footer">
                             <span class="apps-menu-hint">"Jump with Ctrl K"</span>
                             <div class="apps-menu-footer-links">
-                                <a href="/settings?section=appearance" on:click=move |_| open.set(false)>"Customize"</a>
+                                <a
+                                    href="/settings?section=appearance"
+                                    on:pointerenter=move |_| preload_app_id("settings")
+                                    on:focus=move |_| preload_app_id("settings")
+                                    on:click=move |_| open.set(false)
+                                >"Customize"</a>
                                 {administrator.then(|| view! {
-                                    <a href="/settings?section=installedApps" on:click=move |_| open.set(false)>"Manage apps"</a>
+                                    <a
+                                        href="/settings?section=installedApps"
+                                        on:pointerenter=move |_| preload_app_id("settings")
+                                        on:focus=move |_| preload_app_id("settings")
+                                        on:click=move |_| open.set(false)
+                                    >"Manage apps"</a>
                                 })}
                             </div>
                         </div>
@@ -511,22 +539,22 @@ pub fn WorkspaceAccount(
                             <InlineThemeSwitch session=session_sv.get_value()/>
                         </div>
                         <div class="user-menu-list">
-                            <a href="/settings" role="menuitem" class="ui-menu-item" on:click=move |_| open_desktop.set(false)>
+                            <a href="/settings" role="menuitem" class="ui-menu-item" on:pointerenter=move |_| preload_app_id("settings") on:focus=move |_| preload_app_id("settings") on:click=move |_| open_desktop.set(false)>
                                 <Icon name="settings"/><span>"Settings"</span>
                             </a>
-                            <a href="/settings?section=appearance" role="menuitem" class="ui-menu-item" on:click=move |_| open_desktop.set(false)>
+                            <a href="/settings?section=appearance" role="menuitem" class="ui-menu-item" on:pointerenter=move |_| preload_app_id("settings") on:focus=move |_| preload_app_id("settings") on:click=move |_| open_desktop.set(false)>
                                 <Icon name="palette"/><span>"Personalization"</span>
                             </a>
-                            <a href="/settings?section=security" role="menuitem" class="ui-menu-item" on:click=move |_| open_desktop.set(false)>
+                            <a href="/settings?section=security" role="menuitem" class="ui-menu-item" on:pointerenter=move |_| preload_app_id("settings") on:focus=move |_| preload_app_id("settings") on:click=move |_| open_desktop.set(false)>
                                 <Icon name="lock"/><span>"Account security"</span>
                             </a>
                             {administrator.then(|| view! {
                                 <hr/>
                                 <span class="ui-menu-section">"Administration"</span>
-                                <a href="/settings?section=directory" role="menuitem" class="ui-menu-item" on:click=move |_| open_desktop.set(false)>
+                                <a href="/settings?section=directory" role="menuitem" class="ui-menu-item" on:pointerenter=move |_| preload_app_id("settings") on:focus=move |_| preload_app_id("settings") on:click=move |_| open_desktop.set(false)>
                                     <Icon name="shield"/><span>"Directory"</span>
                                 </a>
-                                <a href="/settings?section=installedApps" role="menuitem" class="ui-menu-item" on:click=move |_| open_desktop.set(false)>
+                                <a href="/settings?section=installedApps" role="menuitem" class="ui-menu-item" on:pointerenter=move |_| preload_app_id("settings") on:focus=move |_| preload_app_id("settings") on:click=move |_| open_desktop.set(false)>
                                     <Icon name="grid"/><span>"Manage apps"</span>
                                 </a>
                             })}
@@ -543,7 +571,7 @@ pub fn WorkspaceAccount(
                 <Portal>
                     <div class="mobile-user-hub" role="dialog" aria-modal="true" aria-label="Apps and account">
                         <header class="mobile-user-hub-head">
-                            <a href="/" class="mobile-user-hub-brand" on:click=move |_| open_mobile.set(false)>
+                            <a href="/" class="mobile-user-hub-brand" on:pointerenter=move |_| preload_app_id("files") on:focus=move |_| preload_app_id("files") on:click=move |_| open_mobile.set(false)>
                                 <span class="topbar-brand-mark" aria-hidden="true">"D"</span>
                                 <span>"Dar"</span>
                             </a>
@@ -565,14 +593,14 @@ pub fn WorkspaceAccount(
                             </div>
                             <InlineThemeSwitch session=session_sv.get_value()/>
                             <div class="mobile-user-hub-actions">
-                                <a href="/settings" class="mobile-hub-row" on:click=move |_| open_mobile.set(false)>
+                                <a href="/settings" class="mobile-hub-row" on:pointerenter=move |_| preload_app_id("settings") on:focus=move |_| preload_app_id("settings") on:click=move |_| open_mobile.set(false)>
                                     <Icon name="settings"/><span>"Settings"</span><Icon name="chevron"/>
                                 </a>
-                                <a href="/settings?section=appearance" class="mobile-hub-row" on:click=move |_| open_mobile.set(false)>
+                                <a href="/settings?section=appearance" class="mobile-hub-row" on:pointerenter=move |_| preload_app_id("settings") on:focus=move |_| preload_app_id("settings") on:click=move |_| open_mobile.set(false)>
                                     <Icon name="palette"/><span>"Personalization"</span><Icon name="chevron"/>
                                 </a>
                                 {administrator.then(|| view! {
-                                    <a href="/settings?section=installedApps" class="mobile-hub-row" on:click=move |_| open_mobile.set(false)>
+                                    <a href="/settings?section=installedApps" class="mobile-hub-row" on:pointerenter=move |_| preload_app_id("settings") on:focus=move |_| preload_app_id("settings") on:click=move |_| open_mobile.set(false)>
                                         <Icon name="grid"/><span>"Manage apps"</span><Icon name="chevron"/>
                                     </a>
                                 })}
@@ -704,7 +732,13 @@ fn TopBar(
             </button>
 
             <div class="topbar-start">
-                <a href="/" class="topbar-brand" aria-label="Dar home">
+                <a
+                    href="/"
+                    class="topbar-brand"
+                    aria-label="Dar home"
+                    on:pointerenter=move |_| preload_app_id("files")
+                    on:focus=move |_| preload_app_id("files")
+                >
                     <span class="topbar-brand-mark" aria-hidden="true">"D"</span>
                 </a>
                 <AllAppsSwitcher active=active administrator=administrator/>

@@ -14,7 +14,6 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use tokio_util::io::ReaderStream;
 
 use crate::blobs::{BlobFile, Blobs};
 use crate::db::Database;
@@ -209,14 +208,7 @@ impl ChatMedia {
                 .await
                 .map_err(|_| AppError::internal())?;
             let size = meta.len();
-            let opened = tokio::fs::File::open(&file)
-                .await
-                .map_err(|_| AppError::internal())?;
-            let blob_id = self
-                .inner
-                .blobs
-                .receive(ReaderStream::new(opened), size)
-                .await?;
+            let blob_id = self.inner.blobs.ingest_file(&file, size, None).await?;
             self.worker(
                 "mediaStored",
                 json!({
@@ -446,15 +438,17 @@ impl ChatMedia {
                 Err(err) if err.code == "conflict" => continue,
                 Err(err) => return Err(err),
             }
-            let blob_path = self.inner.blobs.path(&row.blob_id)?;
-            let file = tokio::fs::File::open(&blob_path)
-                .await
-                .map_err(|_| AppError::new("contentUnavailable", 503))?;
-            let digest = self
-                .inner
-                .blobs
-                .receive(ReaderStream::new(file), row.size as u64)
-                .await?;
+            let digest = match self.inner.blobs.touch(&row.blob_id, row.size as u64).await {
+                Ok(digest) => digest,
+                Err(err) => {
+                    let _ = self
+                        .inner
+                        .db
+                        .call("service_cancel_upload", json!([session_id, upload_id]))
+                        .await;
+                    return Err(err);
+                }
+            };
             self.inner
                 .db
                 .call(

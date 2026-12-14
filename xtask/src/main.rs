@@ -327,6 +327,23 @@ fn javascript() -> Result {
     Ok(())
 }
 
+fn runtime_command(packages: &[&str], profile: Profile) -> Command {
+    let mut command = cargo();
+    command
+        .args(["build", "-q"])
+        .args(packages)
+        .args(["--profile", profile.native()]);
+    if profile == Profile::Release {
+        let flags = std::env::var("RUSTFLAGS")
+            .ok()
+            .filter(|f| !f.is_empty())
+            .map(|f| f + " ")
+            .unwrap_or_default();
+        command.env("RUSTFLAGS", format!("{flags}-C strip=symbols"));
+    }
+    command
+}
+
 fn runtime(profile: Profile) -> Result {
     patches::prepare()?;
     // The fast runtime is built with the acceptance suite: one feature resolution for the
@@ -336,10 +353,8 @@ fn runtime(profile: Profile) -> Result {
         Profile::Release => &["-p", "dar-runtime"],
     };
     step(&format!("runtime ({})", profile.native()), || {
-        run(cargo()
-            .args(["build", "-q"])
-            .args(packages)
-            .args(["--profile", profile.native()]))
+        let mut command = runtime_command(packages, profile);
+        run(&mut command)
     })
 }
 
@@ -385,16 +400,8 @@ fn verify(args: &[String]) -> Result {
     let unit = !args.iter().any(|a| a == "--no-unit") && only.is_empty();
     build(profile)?;
     step("acceptance suite (build)", || {
-        run(cargo().args([
-            "build",
-            "-q",
-            "-p",
-            "dar-runtime",
-            "-p",
-            "dar-acceptance",
-            "--profile",
-            profile.native(),
-        ]))
+        let mut command = runtime_command(&["-p", "dar-runtime", "-p", "dar-acceptance"], profile);
+        run(&mut command)
     })?;
     let mut results: Vec<(String, bool, f64)> = Vec::new();
     std::thread::scope(|scope| {

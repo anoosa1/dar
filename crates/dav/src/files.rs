@@ -1,13 +1,19 @@
 //! Files over WebDAV (`next/runtime/files/dav.ts`). Standards paths expose logical Files
 //! resources; they never map to disk paths.
 
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use std::future::Future;
+use std::pin::Pin;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::xml::{self, D, Xml, escape};
 use crate::{
-    App, Dav, DavError, DavResult, Request, decode_component, encode_component, http_date,
+    App, Dav, DavError, DavResult, Principal, Request, decode_component, encode_component, http_date,
 };
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MICROSOFT: &str = "urn:schemas-microsoft-com:";
 const OWNCLOUD: &str = "http://owncloud.org/ns";
@@ -90,20 +96,72 @@ pub trait FilesBackend: Send + Sync + 'static {
         file_time: i64,
     ) -> DavResult<Entry>;
     fn read(&self, session: &str, entry: &Entry) -> DavResult<Vec<u8>>;
+    /// Store a streamed PUT body as the target's next version.
+    fn store_stream<'a>(
+        &'a self,
+        session: &'a str,
+        target: &'a Target,
+        size: u64,
+        body: Body,
+        media_type: &'a str,
+        file_time: i64,
+    ) -> BoxFuture<'a, DavResult<Entry>> {
+        Box::pin(async move {
+            let limit = usize::try_from(size).unwrap_or(usize::MAX);
+            let bytes = axum::body::to_bytes(body, limit)
+                .await
+                .map_err(|_| DavError::new(413, "uploadTooLarge"))?;
+            if bytes.len() as u64 != size {
+                return Err(DavError::bad("incompleteUpload"));
+            }
+            self.store(session, target, &bytes, media_type, file_time)
+        })
+    }
+    /// Exact byte length of `entry` for GET/HEAD/Range responses.
+    fn content_length<'a>(
+        &'a self,
+        session: &'a str,
+        entry: &'a Entry,
+    ) -> BoxFuture<'a, DavResult<u64>> {
+        Box::pin(async move { self.read(session, entry).map(|v| v.len() as u64) })
+    }
+    /// Opens a byte range `[start, start + length)` as an HTTP response body.
+    fn open_range<'a>(
+        &'a self,
+        session: &'a str,
+        entry: &'a Entry,
+        start: u64,
+        length: u64,
+    ) -> BoxFuture<'a, DavResult<Body>> {
+        Box::pin(async move {
+            let content = self.read(session, entry)?;
+            let from = start as usize;
+            let to = from.saturating_add(length as usize).min(content.len());
+            Ok(Body::from(content[from..to].to_vec()))
+        })
+    }
 }
 
 pub fn etag(entry: &Entry) -> String {
     format!("\"{}:{}:{}\"", entry.id, entry.revision, entry.blob_id)
 }
 
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
 /// If-Match is optional: without it a write replaces the current file, whose earlier content
 /// stays a version.
-fn condition(request: &Request, entry: &Entry) -> DavResult<()> {
-    match request.header("if-match").map(str::trim) {
+fn condition_headers(headers: &HeaderMap, entry: &Entry) -> DavResult<()> {
+    match header_str(headers, "if-match").map(str::trim) {
         None | Some("*") => Ok(()),
         Some(value) if value.split(',').any(|v| v.trim() == etag(entry)) => Ok(()),
         Some(_) => Err(DavError::new(412, "revisionConflict")),
     }
+}
+
+fn condition(request: &Request, entry: &Entry) -> DavResult<()> {
+    condition_headers(&request.headers, entry)
 }
 
 /// Media types by extension (`mediaTypeOf` in `files/media-types.ts`).
@@ -133,8 +191,8 @@ pub fn media_type_of(name: &str) -> &'static str {
 }
 
 /// The client's media type, or one from the name for none or a generic one.
-fn media_type(request: &Request, name: &str) -> String {
-    let declared = request.header("content-type").map(|v| {
+fn media_type_from_headers(headers: &HeaderMap, name: &str) -> String {
+    let declared = header_str(headers, "content-type").map(|v| {
         v.split(';')
             .next()
             .unwrap_or("")
@@ -285,9 +343,8 @@ fn with_dav_headers(mut response: Response) -> Response {
     response
 }
 
-pub async fn handle(dav: &Dav, request: Request) -> DavResult<Response> {
-    request.check_origin(&dav.origin)?;
-    let response = match serve(dav, &request) {
+fn respond_with_error(request: &Request, response: DavResult<Response>) -> Response {
+    match response {
         Ok(response) => response,
         Err(error) if error.status == 401 && request.header("authorization").is_none() => {
             let mut r = error.into_response();
@@ -298,43 +355,126 @@ pub async fn handle(dav: &Dav, request: Request) -> DavResult<Response> {
             r
         }
         Err(error) => error.into_response(),
-    };
-    Ok(with_dav_headers(response))
+    }
 }
 
-fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
+pub async fn handle(dav: &Dav, request: Request) -> DavResult<Response> {
+    request.check_origin(&dav.origin)?;
+    let response = serve(dav, &request).await;
+    Ok(with_dav_headers(respond_with_error(&request, response)))
+}
+
+pub(crate) async fn handle_put(
+    dav: &Dav,
+    method: Method,
+    path: String,
+    headers: HeaderMap,
+    body: Body,
+) -> DavResult<Response> {
+    let request = Request {
+        method,
+        path,
+        headers,
+        body: axum::body::Bytes::new(),
+    };
+    request.check_origin(&dav.origin)?;
+    let response = serve_put(dav, &request, body).await;
+    Ok(with_dav_headers(respond_with_error(&request, response)))
+}
+
+fn auth_files_path(dav: &Dav, request: &Request, write: bool) -> DavResult<(Principal, String, String)> {
+    let (username, digest) = request.credentials()?;
+    let principal = dav
+        .accounts
+        .authenticate(&username, &digest, App::Files, write)?;
+    let prefix = format!("/dav/files/{}", encode_component(&principal.username));
+    let rest = request
+        .path
+        .strip_prefix(&prefix)
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+        .ok_or(DavError::new(403, "forbidden"))?;
+    let mut pieces = Vec::new();
+    for raw in rest.split('/').filter(|p| !p.is_empty()) {
+        let piece = decode_component(raw)?;
+        if piece == "."
+            || piece == ".."
+            || piece
+                .chars()
+                .any(|c| (c as u32) < 0x20 || c == '/' || c == '\\')
+        {
+            return Err(DavError::bad("invalidPath"));
+        }
+        pieces.push(piece);
+    }
+    let path = pieces.join("/");
+    Ok((principal, prefix, path))
+}
+
+async fn serve_put(dav: &Dav, request: &Request, body: Body) -> DavResult<Response> {
+    let (principal, _, path) = auth_files_path(dav, request, true)?;
+    let session = principal.session_id.as_str();
+    let files = dav.files.as_ref();
+    let target = files.prepare(session, &path)?;
+    if let Some(entry) = &target.entry {
+        if entry.kind != Kind::File {
+            return Err(DavError::new(405, "isDirectory"));
+        }
+        if request.header("if-none-match") == Some("*") {
+            return Err(DavError::new(412, "revisionConflict"));
+        }
+        condition(request, entry)?;
+    }
+    // Finder streams uploads without Content-Length and states their size in X-Expected-Entity-Length.
+    let length = request
+        .header("content-length")
+        .or(request.header("x-expected-entity-length"))
+        .ok_or(DavError::new(411, "lengthRequired"))?;
+    if length.is_empty() || length.len() > 16 || !length.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DavError::bad("invalidInput"));
+    }
+    let size: u64 = length.parse().map_err(|_| DavError::bad("invalidInput"))?;
+    if size > MAX_FILE_BYTES {
+        return Err(DavError::new(413, "uploadTooLarge"));
+    }
+    // rclone, ownCloud and Nextcloud clients send the file's modified time in Unix seconds.
+    let file_time = request.header("x-oc-mtime").and_then(|m| {
+        let ok = m.split('.').next().is_some_and(|w| {
+            !w.is_empty() && w.len() <= 12 && w.bytes().all(|b| b.is_ascii_digit())
+        });
+        ok.then(|| m.parse::<f64>().ok())
+            .flatten()
+            .map(|s| (s * 1000.0) as i64)
+    });
+    let stored = files
+        .store_stream(
+            session,
+            &target,
+            size,
+            body,
+            &media_type_from_headers(&request.headers, &target.name),
+            file_time.unwrap_or(0),
+        )
+        .await?;
+    let mut response = status(if target.entry.is_some() { 204 } else { 201 });
+    if let Ok(tag) = HeaderValue::from_str(&etag(&stored)) {
+        response.headers_mut().insert(header::ETAG, tag);
+    }
+    if file_time.is_some() {
+        response
+            .headers_mut()
+            .insert("x-oc-mtime", HeaderValue::from_static("accepted"));
+    }
+    Ok(response)
+}
+
+async fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
     let method = request.method.as_str();
     if method == "OPTIONS" {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    let (username, digest) = request.credentials()?;
     let write = !matches!(method, "GET" | "HEAD" | "PROPFIND");
-    let principal = dav
-        .accounts
-        .authenticate(&username, &digest, App::Files, write)?;
+    let (principal, prefix, path) = auth_files_path(dav, request, write)?;
     let session = principal.session_id.as_str();
-    let prefix = format!("/dav/files/{}", encode_component(&principal.username));
-    let logical = |pathname: &str| -> DavResult<String> {
-        let rest = pathname
-            .strip_prefix(&prefix)
-            .filter(|r| r.is_empty() || r.starts_with('/'))
-            .ok_or(DavError::new(403, "forbidden"))?;
-        let mut pieces = Vec::new();
-        for raw in rest.split('/').filter(|p| !p.is_empty()) {
-            let piece = decode_component(raw)?;
-            if piece == "."
-                || piece == ".."
-                || piece
-                    .chars()
-                    .any(|c| (c as u32) < 0x20 || c == '/' || c == '\\')
-            {
-                return Err(DavError::bad("invalidPath"));
-            }
-            pieces.push(piece);
-        }
-        Ok(pieces.join("/"))
-    };
-    let path = logical(&request.path)?;
     let files = dav.files.as_ref();
 
     match method {
@@ -540,8 +680,7 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
             if entry.kind != Kind::File {
                 return Err(DavError::new(405, "isDirectory"));
             }
-            let content = files.read(session, &entry)?;
-            Ok(download(request, &entry, content))
+            download_stream(request, files, session, &entry).await
         }
         "MKCOL" => {
             if request.header("content-length").is_some_and(|l| l != "0")
@@ -560,60 +699,7 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
             }
             Ok(status(201))
         }
-        "PUT" => {
-            let target = files.prepare(session, &path)?;
-            if let Some(entry) = &target.entry {
-                if entry.kind != Kind::File {
-                    return Err(DavError::new(405, "isDirectory"));
-                }
-                if request.header("if-none-match") == Some("*") {
-                    return Err(DavError::new(412, "revisionConflict"));
-                }
-                condition(request, entry)?;
-            }
-            // Finder streams uploads without Content-Length and states their size in X-Expected-Entity-Length.
-            let length = request
-                .header("content-length")
-                .or(request.header("x-expected-entity-length"))
-                .ok_or(DavError::new(411, "lengthRequired"))?;
-            if length.is_empty() || length.len() > 16 || !length.bytes().all(|b| b.is_ascii_digit())
-            {
-                return Err(DavError::bad("invalidInput"));
-            }
-            let size: u64 = length.parse().map_err(|_| DavError::bad("invalidInput"))?;
-            if size > MAX_FILE_BYTES {
-                return Err(DavError::new(413, "uploadTooLarge"));
-            }
-            if size != request.body.len() as u64 {
-                return Err(DavError::bad("incompleteUpload"));
-            }
-            // rclone, ownCloud and Nextcloud clients send the file's modified time in Unix seconds.
-            let file_time = request.header("x-oc-mtime").and_then(|m| {
-                let ok = m.split('.').next().is_some_and(|w| {
-                    !w.is_empty() && w.len() <= 12 && w.bytes().all(|b| b.is_ascii_digit())
-                });
-                ok.then(|| m.parse::<f64>().ok())
-                    .flatten()
-                    .map(|s| (s * 1000.0) as i64)
-            });
-            let stored = files.store(
-                session,
-                &target,
-                &request.body,
-                &media_type(request, &target.name),
-                file_time.unwrap_or(0),
-            )?;
-            let mut response = status(if target.entry.is_some() { 204 } else { 201 });
-            if let Ok(tag) = HeaderValue::from_str(&etag(&stored)) {
-                response.headers_mut().insert(header::ETAG, tag);
-            }
-            if file_time.is_some() {
-                response
-                    .headers_mut()
-                    .insert("x-oc-mtime", HeaderValue::from_static("accepted"));
-            }
-            Ok(response)
-        }
+        "PUT" => serve_put(dav, request, Body::from(request.body.clone())).await,
         "DELETE" | "MOVE" | "COPY" => {
             let entry = files.stat(session, &path)?;
             condition(request, &entry)?;
@@ -635,7 +721,27 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
             {
                 return Err(DavError::bad("invalidDestination"));
             }
-            let destination = logical(target.path())?;
+            let destination = {
+                let rest = target
+                    .path()
+                    .strip_prefix(&prefix)
+                    .filter(|r| r.is_empty() || r.starts_with('/'))
+                    .ok_or(DavError::new(403, "forbidden"))?;
+                let mut pieces = Vec::new();
+                for raw in rest.split('/').filter(|p| !p.is_empty()) {
+                    let piece = decode_component(raw)?;
+                    if piece == "."
+                        || piece == ".."
+                        || piece
+                            .chars()
+                            .any(|c| (c as u32) < 0x20 || c == '/' || c == '\\')
+                    {
+                        return Err(DavError::bad("invalidPath"));
+                    }
+                    pieces.push(piece);
+                }
+                pieces.join("/")
+            };
             let how = if method == "MOVE" {
                 Transfer::Move
             } else {
@@ -655,9 +761,30 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
     }
 }
 
-/// GET or HEAD with a single byte range.
-fn download(request: &Request, entry: &Entry, content: Vec<u8>) -> Response {
-    let total = content.len() as u64;
+/// Streams GET or HEAD (zero body reads for HEAD, range slices for 206, 304 on ETag match).
+async fn download_stream(
+    request: &Request,
+    files: &dyn FilesBackend,
+    session: &str,
+    entry: &Entry,
+) -> DavResult<Response> {
+    let total = files.content_length(session, entry).await?;
+    let tag = etag(entry);
+    if request.header("if-none-match").is_some_and(|v| {
+        v.split(',').any(|part| {
+            let t = part.trim();
+            !t.is_empty() && (t == tag || t == "*")
+        })
+    }) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, tag),
+                (header::LAST_MODIFIED, http_date(entry.modified_at)),
+            ],
+        )
+            .into_response());
+    }
     let range = request
         .header("range")
         .and_then(|r| r.strip_prefix("bytes="))
@@ -677,20 +804,17 @@ fn download(request: &Request, entry: &Entry, content: Vec<u8>) -> Response {
     let head = request.method == Method::HEAD;
     let mut headers = vec![
         (header::CONTENT_TYPE, entry.media_type.clone()),
-        (header::ETAG, etag(entry)),
+        (header::ETAG, tag),
         (header::LAST_MODIFIED, http_date(entry.modified_at)),
         (header::ACCEPT_RANGES, "bytes".into()),
     ];
-    let (status, body) = match range {
+    let (status, start, length) = match range {
         Some((start, end)) => {
             headers.push((
                 header::CONTENT_RANGE,
                 format!("bytes {start}-{end}/{total}"),
             ));
-            (
-                StatusCode::PARTIAL_CONTENT,
-                content[start as usize..=end as usize].to_vec(),
-            )
+            (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
         }
         None if request.header("range").is_some()
             && total > 0
@@ -698,22 +822,27 @@ fn download(request: &Request, entry: &Entry, content: Vec<u8>) -> Response {
                 .header("range")
                 .is_some_and(|r| r.starts_with("bytes=") && !r.contains(',')) =>
         {
-            return (
+            return Ok((
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 [(header::CONTENT_RANGE, format!("bytes */{total}"))],
             )
-                .into_response();
+                .into_response());
         }
-        None => (StatusCode::OK, content),
+        None => (StatusCode::OK, 0, total),
     };
-    headers.push((header::CONTENT_LENGTH, body.len().to_string()));
-    let mut response = (status, if head { Vec::new() } else { body }).into_response();
+    headers.push((header::CONTENT_LENGTH, length.to_string()));
+    let body = if head || length == 0 {
+        Body::empty()
+    } else {
+        files.open_range(session, entry, start, length).await?
+    };
+    let mut response = Response::builder().status(status);
     for (name, value) in headers {
         if let Ok(v) = HeaderValue::from_str(&value) {
-            response.headers_mut().insert(name, v);
+            response = response.header(name, v);
         }
     }
-    response
+    Ok(response.body(body).expect("dav response"))
 }
 
 pub(crate) fn uuid() -> String {

@@ -10,7 +10,6 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::auth::{self, is_uuid};
 use crate::blobs::BlobFile;
@@ -102,87 +101,7 @@ pub async fn send_file(
     tag: &str,
     cache: &str,
 ) -> std::io::Result<Response> {
-    let mut f = tokio::fs::File::open(file).await?;
-    let size = f.metadata().await?.len();
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        == Some(tag)
-    {
-        return Ok(Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, tag)
-            .header(header::CACHE_CONTROL, cache)
-            .body(Body::empty())
-            .expect("response"));
-    }
-    let (mut start, mut end, mut status) = (0u64, size.saturating_sub(1), StatusCode::OK);
-    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let if_range = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok());
-    let mut content_range = None;
-    if let Some(range) = range.filter(|_| if_range.is_none_or(|r| r == tag)) {
-        let invalid = || {
-            Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
-                .body(Body::empty())
-                .expect("response")
-        };
-        let Some(spec) = range.strip_prefix("bytes=") else {
-            return Ok(invalid());
-        };
-        let Some((from, to)) = spec.split_once('-') else {
-            return Ok(invalid());
-        };
-        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-        if !digits(from) || !digits(to) || (from.is_empty() && to.is_empty()) || size == 0 {
-            return Ok(invalid());
-        }
-        if from.is_empty() {
-            let Ok(suffix) = to.parse::<u64>() else {
-                return Ok(invalid());
-            };
-            if suffix == 0 {
-                return Ok(invalid());
-            }
-            start = size.saturating_sub(suffix);
-        } else {
-            let Ok(s) = from.parse::<u64>() else {
-                return Ok(invalid());
-            };
-            start = s;
-            if !to.is_empty() {
-                let Ok(e) = to.parse::<u64>() else {
-                    return Ok(invalid());
-                };
-                end = end.min(e);
-            }
-        }
-        if start > end || start >= size {
-            return Ok(invalid());
-        }
-        status = StatusCode::PARTIAL_CONTENT;
-        content_range = Some(format!("bytes {start}-{end}/{size}"));
-    }
-    let length = if size == 0 { 0 } else { end - start + 1 };
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::ETAG, tag)
-        .header(header::CACHE_CONTROL, cache)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header("x-content-type-options", "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
-        .header(header::CONTENT_LENGTH, length);
-    if let Some(cr) = content_range {
-        builder = builder.header(header::CONTENT_RANGE, cr);
-    }
-    if *method == Method::HEAD || size == 0 {
-        return Ok(builder.body(Body::empty()).expect("response"));
-    }
-    f.seek(std::io::SeekFrom::Start(start)).await?;
-    let stream = tokio_util::io::ReaderStream::new(f.take(length));
-    Ok(builder.body(Body::from_stream(stream)).expect("response"))
+    crate::blobs::send_local_file(method, headers, file, content_type, tag, cache).await
 }
 
 async fn call_photos(
@@ -720,11 +639,7 @@ pub async fn handle_http(
             )
             .map_err(|_| AppError::internal())?;
             let tag = format!("\"{}-{size}\"", info.blob_id);
-            if headers
-                .get(header::IF_NONE_MATCH)
-                .and_then(|v| v.to_str().ok())
-                == Some(tag.as_str())
-            {
+            if crate::blobs::etag_matches(headers, tag.as_str()) {
                 return Ok((
                     StatusCode::NOT_MODIFIED,
                     [
@@ -736,14 +651,10 @@ pub async fn handle_http(
             }
             let Some(file) = photos.thumbnail_file(&info.blob_id, &info.kind, size).await else {
                 if info.kind == "image" && is_renderable_image(&info.media_type) {
-                    let entry: BlobFile = serde_json::from_value(
-                        runtime
-                            .db
-                            .read("service_download", json!([session_id, id, ""]))
-                            .await?,
-                    )
-                    .map_err(|_| AppError::internal())?;
-                    return runtime.blobs.download(method, headers, &entry, true).await;
+                    return runtime
+                        .blobs
+                        .download(method, headers, &info.to_blob_file(), true)
+                        .await;
                 }
                 return Err(AppError::with(
                     "notFound",

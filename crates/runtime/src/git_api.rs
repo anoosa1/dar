@@ -1155,12 +1155,14 @@ async fn archive(dir: &Path, reference: &str, name: &str) -> Result<Response> {
     .map_err(|_| AppError::internal())?;
     drop(child.stdin.take());
     let stdout = child.stdout.take().expect("stdout");
-    let output = ReaderStream::new(stdout).chain(stream::once(async move {
-        match child.wait().await {
-            Ok(s) if s.success() => Ok(axum::body::Bytes::new()),
-            _ => Err(std::io::Error::other("git archive failed")),
-        }
-    }));
+    let output = ReaderStream::with_capacity(stdout, crate::blobs::STREAM_BUF_SIZE).chain(
+        stream::once(async move {
+            match child.wait().await {
+                Ok(s) if s.success() => Ok(axum::body::Bytes::new()),
+                _ => Err(std::io::Error::other("git archive failed")),
+            }
+        }),
+    );
     let mut response = Body::from_stream(output).into_response();
     let headers = response.headers_mut();
     headers.insert(

@@ -622,72 +622,14 @@ pub(crate) fn request_animation_frame(f: impl FnOnce() + 'static) {
     let _ = window().request_animation_frame(cb.unchecked_ref());
 }
 
-/// Sends `file` via `XMLHttpRequest` PUT with upload progress, returning the response text on 2xx.
+/// Sends `file` via `XMLHttpRequest` PUT with throttled upload progress, returning the response text on 2xx.
 pub(crate) async fn put_upload_file(
     url: &str,
     csrf: Option<&str>,
     file: &web_sys::File,
     progress: impl Fn(f64) + 'static,
 ) -> Result<String, String> {
-    let xhr = web_sys::XmlHttpRequest::new()
-        .map_err(|_| "The upload could not be completed.".to_owned())?;
-    let (sender, receiver) = futures::channel::oneshot::channel::<Result<String, String>>();
-    let sender = Rc::new(RefCell::new(Some(sender)));
-    let finish = {
-        let sender = sender.clone();
-        move |result: Result<String, String>| {
-            if let Some(s) = sender.borrow_mut().take() {
-                let _ = s.send(result);
-            }
-        }
-    };
-    let _ = xhr.open("PUT", url);
-    if let Some(token) = csrf {
-        let _ = xhr.set_request_header("x-csrf-token", token);
-    }
-    let on_progress =
-        Closure::<dyn FnMut(web_sys::ProgressEvent)>::new(move |e: web_sys::ProgressEvent| {
-            progress(if e.length_computable() && e.total() > 0.0 {
-                e.loaded() / e.total()
-            } else {
-                0.0
-            });
-        });
-    if let Ok(upload) = xhr.upload() {
-        upload.set_onprogress(Some(on_progress.as_ref().unchecked_ref()));
-    }
-    let on_load = {
-        let (xhr, finish) = (xhr.clone(), finish.clone());
-        Closure::<dyn FnMut()>::new(move || {
-            let status = xhr.status().unwrap_or(0);
-            let text = xhr.response_text().ok().flatten().unwrap_or_default();
-            if (200..300).contains(&status) {
-                finish(Ok(text));
-            } else {
-                let message = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "The upload could not be completed.".to_owned());
-                finish(Err(message));
-            }
-        })
-    };
-    let on_error = {
-        let finish = finish.clone();
-        Closure::<dyn FnMut()>::new(move || {
-            finish(Err(
-                "The connection was interrupted. Try the upload again.".to_owned()
-            ));
-        })
-    };
-    xhr.set_onload(Some(on_load.as_ref().unchecked_ref()));
-    xhr.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-    let _ = xhr.send_with_opt_blob(Some(file));
-    let result = receiver
-        .await
-        .unwrap_or_else(|_| Err("The upload could not be completed.".to_owned()));
-    drop((on_progress, on_load, on_error));
-    result
+    crate::api::put_file_xhr(url, csrf, file.as_ref(), |_| {}, progress).await
 }
 
 /// Builds a multi-file ZIP via `/api/v1/files/archive` and triggers a browser download.
@@ -922,41 +864,14 @@ pub(crate) async fn save_edited_copy(
     }
 
     // Use XHR with Blob so the exact binary JPEG bytes are uploaded cleanly.
-    let xhr = web_sys::XmlHttpRequest::new()
-        .map_err(|_| "Could not start upload.".to_owned())?;
-    let (utx, urx) = futures::channel::oneshot::channel::<Result<String, String>>();
-    let utx = Rc::new(RefCell::new(Some(utx)));
-    let _ = xhr.open("PUT", &format!("/api/v1/files/uploads/{upload_id}"));
-    let _ = xhr.set_request_header("x-csrf-token", csrf);
-    let u_load = {
-        let xhr = xhr.clone();
-        let utx = utx.clone();
-        Closure::once_into_js(move || {
-            let status = xhr.status().unwrap_or(0);
-            let text = xhr.response_text().ok().flatten().unwrap_or_default();
-            if let Some(s) = utx.borrow_mut().take() {
-                if (200..300).contains(&status) {
-                    let _ = s.send(Ok(text));
-                } else {
-                    let _ = s.send(Err("Could not save edited photo.".to_owned()));
-                }
-            }
-        })
-    };
-    let u_err = {
-        let utx = utx.clone();
-        Closure::once_into_js(move || {
-            if let Some(s) = utx.borrow_mut().take() {
-                let _ = s.send(Err("Upload interrupted.".to_owned()));
-            }
-        })
-    };
-    xhr.set_onload(Some(u_load.unchecked_ref()));
-    xhr.set_onerror(Some(u_err.unchecked_ref()));
-    let _ = xhr.send_with_opt_blob(Some(&out_blob));
-    let text = urx
-        .await
-        .unwrap_or_else(|_| Err("Upload cancelled.".to_owned()))?;
+    let text = crate::api::put_file_xhr(
+        &format!("/api/v1/files/uploads/{upload_id}"),
+        Some(csrf),
+        &out_blob,
+        |_| {},
+        |_| {},
+    )
+    .await?;
     let uploaded: IdRes =
         serde_json::from_str(&text).map_err(|_| "Could not save edited photo.".to_owned())?;
     let _ = crate::api::send::<serde_json::Value>(

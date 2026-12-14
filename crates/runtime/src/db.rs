@@ -43,9 +43,8 @@ fn coded(detail: &str) -> AppError {
 #[derive(Clone)]
 pub struct Database {
     client: reqwest::Client,
-    pub url: String,
-    pub name: String,
-    token: String,
+    call_prefix: String,
+    auth_header: reqwest::header::HeaderValue,
 }
 
 impl Database {
@@ -55,11 +54,14 @@ impl Database {
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .expect("HTTP client");
+        let base_url: String = url.trim_end_matches('/').into();
+        let call_prefix = format!("{base_url}/v1/database/{name}/call/");
+        let auth_header = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+            .expect("database bearer token");
         Self {
             client,
-            url: url.trim_end_matches('/').into(),
-            name: name.into(),
-            token: token.trim().into(),
+            call_prefix,
+            auth_header,
         }
     }
 
@@ -86,29 +88,30 @@ impl Database {
     }
 
     async fn invoke(&self, function: &str, args: Value, confirmed: bool) -> Result<Value> {
-        let url = format!(
-            "{}/v1/database/{}/call/{function}{}",
-            self.url,
-            self.name,
-            if confirmed { "" } else { "?confirmed=false" }
-        );
+        let mut url = String::with_capacity(self.call_prefix.len() + function.len() + 16);
+        url.push_str(&self.call_prefix);
+        url.push_str(function);
+        if !confirmed {
+            url.push_str("?confirmed=false");
+        }
         let response = self
             .client
             .post(url)
-            .bearer_auth(&self.token)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header.clone())
             .json(&args)
             .send()
             .await
             .map_err(|_| coded(""))?;
         let ok = response.status().is_success();
-        let text = response.text().await.map_err(|_| coded(""))?;
+        let body = response.bytes().await.map_err(|_| coded(""))?;
         if !ok {
+            let text = String::from_utf8_lossy(&body);
             return Err(coded(&text));
         }
-        if text.is_empty() {
+        if body.is_empty() {
             return Ok(Value::Null);
         }
-        let value: Value = serde_json::from_str(&text).map_err(|_| coded(""))?;
+        let value: Value = serde_json::from_slice(&body).map_err(|_| coded(""))?;
         let value = match value {
             Value::String(inner) => serde_json::from_str(&inner).map_err(|_| coded(""))?,
             other => other,

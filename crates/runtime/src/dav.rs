@@ -121,18 +121,21 @@ impl DarFiles {
         depth: u8,
         modified_at: i64,
     ) -> DavResult<Value> {
-        block(self.db.call(
+        let args = json!([
+            session,
+            method,
+            path,
+            destination,
+            revision,
+            overwrite,
+            depth,
+            modified_at
+        ]);
+        block(self.db.operation(
             "service_dav",
-            json!([
-                session,
-                method,
-                path,
-                destination,
-                revision,
-                overwrite,
-                depth,
-                modified_at
-            ]),
+            method,
+            &["STAT", "PROPFIND", "PREPARE"],
+            args,
         ))
         .map_err(dav_error)
     }
@@ -290,6 +293,124 @@ impl FilesBackend for DarFiles {
         let path = self.blobs.path(&entry.blob_id).map_err(dav_error)?;
         std::fs::read(path).map_err(|_| DavError::new(503, "contentUnavailable"))
     }
+
+    fn store_stream<'a>(
+        &'a self,
+        session: &'a str,
+        target: &'a Target,
+        size: u64,
+        body: axum::body::Body,
+        media_type: &'a str,
+        file_time: i64,
+    ) -> dar_dav::files::BoxFuture<'a, DavResult<Entry>> {
+        Box::pin(async move {
+            let upload_id = crate::auth::uuid();
+            let file_id = target
+                .entry
+                .as_ref()
+                .map(|e| e.id.clone())
+                .unwrap_or_else(crate::auth::uuid);
+            let expected = target.entry.as_ref().map_or(0, |e| e.revision);
+            let result = async {
+                self.db
+                    .call(
+                        "service_begin_upload",
+                        json!([
+                            session,
+                            upload_id,
+                            file_id,
+                            target.parent_id,
+                            target.name,
+                            size,
+                            media_type,
+                            expected
+                        ]),
+                    )
+                    .await?;
+                let digest = match self.blobs.receive(body.into_data_stream(), size).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = self
+                            .db
+                            .call("service_cancel_upload", json!([session, upload_id]))
+                            .await;
+                        return Err(e);
+                    }
+                };
+                self.db
+                    .call(
+                        "service_finish_upload",
+                        json!([session, upload_id, digest, file_time]),
+                    )
+                    .await?;
+                let stored = self
+                    .db
+                    .read("service_download", json!([session, file_id, ""]))
+                    .await;
+                Ok(match stored {
+                    Ok(value) => entry(&value),
+                    Err(_) => Entry {
+                        id: file_id.clone(),
+                        kind: Kind::File,
+                        name: target.name.clone(),
+                        size,
+                        media_type: media_type.into(),
+                        revision: expected + 1,
+                        blob_id: digest,
+                        modified_at: file_time,
+                        sha1: None,
+                        md5: None,
+                    },
+                })
+            }
+            .await
+            .map_err(dav_error)?;
+            self.checksums.nudge();
+            self.texts.nudge();
+            Ok(result)
+        })
+    }
+
+    fn content_length<'a>(
+        &'a self,
+        _session: &'a str,
+        entry: &'a Entry,
+    ) -> dar_dav::files::BoxFuture<'a, DavResult<u64>> {
+        Box::pin(async move {
+            let path = self.blobs.path(&entry.blob_id).map_err(dav_error)?;
+            let meta = tokio::fs::metadata(&path)
+                .await
+                .map_err(|_| DavError::new(503, "contentUnavailable"))?;
+            if !meta.is_file() {
+                return Err(DavError::new(503, "contentUnavailable"));
+            }
+            Ok(meta.len())
+        })
+    }
+
+    fn open_range<'a>(
+        &'a self,
+        _session: &'a str,
+        entry: &'a Entry,
+        start: u64,
+        length: u64,
+    ) -> dar_dav::files::BoxFuture<'a, DavResult<axum::body::Body>> {
+        Box::pin(async move {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            let path = self.blobs.path(&entry.blob_id).map_err(dav_error)?;
+            let mut file = tokio::fs::File::open(&path)
+                .await
+                .map_err(|_| DavError::new(503, "contentUnavailable"))?;
+            file.seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(|_| DavError::new(503, "contentUnavailable"))?;
+            let stream = tokio_util::io::ReaderStream::with_capacity(
+                file.take(length),
+                crate::blobs::STREAM_BUF_SIZE,
+            );
+            Ok(axum::body::Body::from_stream(stream))
+        })
+    }
 }
 
 /// CalDAV and CardDAV on `service_pim` for an app password's protocol session.
@@ -314,6 +435,15 @@ fn resource(value: &Value) -> Resource {
 }
 
 impl DarPim {
+    fn read(&self, session: &str, operation: &str, payload: Value) -> DavResult<Value> {
+        let value = block(self.0.read(
+            "service_pim",
+            json!([session, operation, payload.to_string()]),
+        ))
+        .map_err(dav_error)?;
+        Ok(value["value"].clone())
+    }
+
     fn call(&self, session: &str, operation: &str, payload: Value) -> DavResult<Value> {
         let value = block(self.0.call(
             "service_pim",
@@ -326,7 +456,7 @@ impl DarPim {
 
 impl PimBackend for DarPim {
     fn collections(&self, session: &str) -> DavResult<Vec<Collection>> {
-        let rows = self.call(session, "collections", json!({}))?;
+        let rows = self.read(session, "collections", json!({}))?;
         Ok(rows
             .as_array()
             .into_iter()
@@ -348,7 +478,7 @@ impl PimBackend for DarPim {
         collection_id: &str,
         metadata_only: bool,
     ) -> DavResult<Vec<Resource>> {
-        let value = self.call(
+        let value = self.read(
             session,
             "list",
             json!({ "collectionId": collection_id, "metadataOnly": metadata_only }),
@@ -377,7 +507,7 @@ impl PimBackend for DarPim {
         let parsed =
             crate::pim::read(kind, content).map_err(|_| DavError::new(403, "invalidInput"))?;
         if revision > 0 {
-            let old = self.call(
+            let old = self.read(
                 session,
                 "read",
                 json!({ "collectionId": collection.id, "href": href }),

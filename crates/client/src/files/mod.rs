@@ -19,7 +19,6 @@ use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
 use spacetimedb_sdk::{DbContext, SubscriptionHandle as _, Table};
 use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
 
 use crate::api::{self, BrowserSession, Req, format_bytes};
 use crate::dates::{local_date_time, relative, short_date};
@@ -33,7 +32,7 @@ use crate::ui::{
     ActionMenu, ConnectionState, ConnectionStatus, Dialog, EditorPane, MenuAction, Select,
     document, listen, window,
 };
-use editor::{TextEditor, TextFile, editable_text, write_text_file};
+use editor::{TextFile, editable_text, write_text_file};
 use locked::{LockedFolder, UnlockDialog, UnlockForm};
 use picker::{FolderPicker, Selection};
 use preview::FilePreview;
@@ -151,8 +150,8 @@ struct StorageBreakdown {
 struct FilesOverview {
     root_folders: Vec<RootFolder>,
     folder_counts: HashMap<String, usize>,
-    tracked_folder_ids: Vec<String>,
-    shared_ids: Vec<String>,
+    tracked_folder_ids: HashSet<String>,
+    shared_ids: HashSet<String>,
     trash_parents: HashMap<String, String>,
     counts: OverviewCounts,
     storage: StorageBreakdown,
@@ -192,6 +191,18 @@ fn matches_type_filter(entry: &FileEntry, filter: &str) -> bool {
     }
 }
 
+fn cmp_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
 fn sort_entries(list: &mut [FileEntry], field: &str, asc: bool, folders_first: bool) {
     list.sort_by(|a, b| {
         if folders_first {
@@ -206,10 +217,10 @@ fn sort_entries(list: &mut [FileEntry], field: &str, asc: bool, folders_first: b
             "size" => a.size.total_cmp(&b.size),
             "type" => file_type_label(&a.kind, &a.name, &a.media_type)
                 .cmp(file_type_label(&b.kind, &b.name, &b.media_type)),
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            _ => cmp_case_insensitive(&a.name, &b.name),
         };
         let ord = if asc { ord } else { ord.reverse() };
-        ord.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        ord.then_with(|| cmp_case_insensitive(&a.name, &b.name))
             .then_with(|| a.id.cmp(&b.id))
     });
 }
@@ -285,8 +296,15 @@ fn failure(text: &str) -> String {
 fn thumbnail_ok(entry: &FileEntry) -> bool {
     matches!(
         entry.media_type.as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-    ) && entry.size <= 8.0 * 1024.0 * 1024.0
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "video/mp4"
+            | "video/webm"
+            | "video/ogg"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -339,7 +357,7 @@ fn cancel_upload(id: &str) {
     }
 }
 
-/// Sends `file` to an upload reservation with progress (`XMLHttpRequest`, as the React client).
+/// Sends `file` to an upload reservation with throttled progress (`XMLHttpRequest`).
 async fn put_upload(
     transfer: &str,
     url: &str,
@@ -347,70 +365,18 @@ async fn put_upload(
     file: &web_sys::File,
     progress: impl Fn(f64) + 'static,
 ) -> Result<(), String> {
-    let xhr = web_sys::XmlHttpRequest::new()
-        .map_err(|_| "The upload could not be completed.".to_owned())?;
-    let (sender, receiver) = futures::channel::oneshot::channel::<Result<(), String>>();
-    let sender = std::rc::Rc::new(RefCell::new(Some(sender)));
-    let finish = {
-        let sender = sender.clone();
-        move |result: Result<(), String>| {
-            if let Some(s) = sender.borrow_mut().take() {
-                let _ = s.send(result);
-            }
-        }
-    };
-    let _ = xhr.open("PUT", url);
-    let _ = xhr.set_request_header("x-csrf-token", csrf);
-    let on_progress =
-        Closure::<dyn FnMut(web_sys::ProgressEvent)>::new(move |e: web_sys::ProgressEvent| {
-            progress(if e.length_computable() {
-                e.loaded() / e.total()
-            } else {
-                0.0
-            })
-        });
-    if let Ok(upload) = xhr.upload() {
-        upload.set_onprogress(Some(on_progress.as_ref().unchecked_ref()));
-    }
-    let on_load = {
-        let (xhr, finish) = (xhr.clone(), finish.clone());
-        Closure::<dyn FnMut()>::new(move || {
-            let status = xhr.status().unwrap_or(0);
-            if (200..300).contains(&status) {
-                finish(Ok(()))
-            } else {
-                let text = xhr.response_text().ok().flatten().unwrap_or_default();
-                let message = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| v["error"]["message"].as_str().map(str::to_owned));
-                finish(Err(message.unwrap_or_else(|| {
-                    "The upload could not be completed.".into()
-                })))
-            }
-        })
-    };
-    let on_error = {
-        let finish = finish.clone();
-        Closure::<dyn FnMut()>::new(move || {
-            finish(Err(
-                "The connection was interrupted. Try the upload again.".into()
-            ))
-        })
-    };
-    let on_abort = {
-        let finish = finish.clone();
-        Closure::<dyn FnMut()>::new(move || finish(Err("Upload cancelled.".into())))
-    };
-    xhr.set_onload(Some(on_load.as_ref().unchecked_ref()));
-    xhr.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-    xhr.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
-    UPLOADS.with(|u| u.borrow_mut().insert(transfer.to_owned(), xhr.clone()));
-    let _ = xhr.send_with_opt_blob(Some(file));
-    let result = receiver
-        .await
-        .unwrap_or_else(|_| Err("Upload cancelled.".into()));
-    drop((on_progress, on_load, on_error, on_abort));
-    result
+    let tid = transfer.to_owned();
+    api::put_file_xhr(
+        url,
+        Some(csrf),
+        file.as_ref(),
+        move |xhr| {
+            UPLOADS.with(|u| u.borrow_mut().insert(tid, xhr));
+        },
+        progress,
+    )
+    .await
+    .map(|_| ())
 }
 
 #[component]
@@ -1012,6 +978,19 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 if !response.ok() {
                     return Err("Could not build the ZIP archive.".into());
                 }
+                let filename = response
+                    .headers()
+                    .get("content-disposition")
+                    .ok()
+                    .flatten()
+                    .and_then(|cd| {
+                        cd.split("filename=\"")
+                            .nth(1)
+                            .and_then(|s| s.split('"').next())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "dar-files.zip".to_owned());
                 let blob_promise = response
                     .blob()
                     .map_err(|_| "Could not read the ZIP archive.".to_owned())?;
@@ -1024,7 +1003,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 if let Ok(link) = document().create_element("a") {
                     let link: web_sys::HtmlAnchorElement = link.unchecked_into();
                     link.set_href(&url);
-                    link.set_download("dar-files.zip");
+                    link.set_download(&filename);
                     if let Some(body) = document().body() {
                         let _ = body.append_child(&link);
                     }
@@ -1310,17 +1289,39 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 return;
             };
             let disposed = Arc::new(AtomicBool::new(false));
+            let sync_pending = Arc::new(AtomicBool::new(false));
             let sync_files = {
-                let (disposed, navigation_ready) = (disposed.clone(), navigation_ready.clone());
-                move |ctx: &EventContext| {
-                    if disposed.load(Ordering::Relaxed) || !navigation_ready.load(Ordering::Relaxed)
+                let (disposed, navigation_ready, sync_pending, c) = (
+                    disposed.clone(),
+                    navigation_ready.clone(),
+                    sync_pending.clone(),
+                    c.clone(),
+                );
+                move || {
+                    if disposed.load(Ordering::Relaxed)
+                        || !navigation_ready.load(Ordering::Relaxed)
+                        || sync_pending.swap(true, Ordering::Relaxed)
                     {
                         return;
                     }
-                    let next = listed(ctx.db.my_files().iter());
-                    if rows.try_with_untracked(|cur| *cur != next).unwrap_or(false) {
-                        rows.try_set(next);
-                    }
+                    let (disposed, navigation_ready, sync_pending, c) = (
+                        disposed.clone(),
+                        navigation_ready.clone(),
+                        sync_pending.clone(),
+                        c.clone(),
+                    );
+                    spawn_local(async move {
+                        sync_pending.store(false, Ordering::Relaxed);
+                        if disposed.load(Ordering::Relaxed)
+                            || !navigation_ready.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        let next = listed(c.db.my_files().iter());
+                        if rows.try_with_untracked(|cur| *cur != next).unwrap_or(false) {
+                            rows.try_set(next);
+                        }
+                    });
                 }
             };
             let sync_usage = {
@@ -1341,11 +1342,11 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             let ids = (
                 c.db.my_files().on_insert({
                     let s = sync_files.clone();
-                    move |ctx, _| s(ctx)
+                    move |_, _| s()
                 }),
                 c.db.my_files().on_delete({
                     let s = sync_files.clone();
-                    move |ctx, _| s(ctx)
+                    move |_, _| s()
                 }),
                 c.db.my_usage().on_insert({
                     let s = sync_usage.clone();
@@ -1546,6 +1547,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         });
     });
     // Refresh sidebar folder tree, counts, Git folder badges, and trash metadata.
+    let overview_loaded = StoredValue::new(false);
     Effect::new(move |_| {
         if connection.with(Option::is_none) || state.get() != ConnectionState::Ready {
             return;
@@ -1554,10 +1556,18 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         usage.track();
         let seq = overview_seq.get_untracked() + 1;
         overview_seq.set(seq);
+        let initial = !overview_loaded.get_value();
         spawn_local(async move {
+            if !initial {
+                crate::sleep(200).await;
+            }
+            if overview_seq.try_get_untracked() != Some(seq) {
+                return;
+            }
             if let Ok(next) = fetch_overview().await
                 && overview_seq.try_get_untracked() == Some(seq)
             {
+                let _ = overview_loaded.try_set_value(true);
                 overview.try_set(next);
             }
         });
@@ -1586,101 +1596,144 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
     // The optional label is shown in the Uploads panel (for folder uploads, the path inside the uploaded folder).
     let upload_into = move |files: Vec<(web_sys::File, Option<String>, Option<String>)>,
                             replace: Option<FileEntry>| {
-        let files = send_wrapper::SendWrapper::new(files);
+        if files.is_empty() {
+            return;
+        }
+        let workers = if replace.is_some() { 1 } else { 4.min(files.len()) };
+        let queue = std::rc::Rc::new(RefCell::new(std::collections::VecDeque::new()));
+        let mut initial = Vec::with_capacity(files.len());
+        for (file, target, label) in files {
+            let transfer = crate::random_uuid();
+            let controller = web_sys::AbortController::new().expect("abort controller");
+            RESERVATIONS.with(|r| r.borrow_mut().insert(transfer.clone(), controller.clone()));
+            let display_name = label.unwrap_or_else(|| file.name());
+            initial.push(Transfer {
+                id: transfer.clone(),
+                name: display_name,
+                progress: 0.0,
+                status: "uploading",
+                message: String::new(),
+            });
+            queue
+                .borrow_mut()
+                .push_back((file, target, transfer, controller));
+        }
+        transfers.update(|t| t.extend(initial));
+        let queue = send_wrapper::SendWrapper::new(queue);
         let csrf_token = csrf();
         spawn_local(async move {
-            for (file, target, label) in files.take() {
-                // Files closed: the remaining uploads do not start.
-                let Some(current) = folder.try_get_untracked() else {
-                    break;
-                };
-                let here = target.unwrap_or(current);
-                let transfer = crate::random_uuid();
-                let controller = web_sys::AbortController::new().expect("abort controller");
-                RESERVATIONS.with(|r| r.borrow_mut().insert(transfer.clone(), controller.clone()));
-                let display_name = label.unwrap_or_else(|| file.name());
-                transfers.update(|t| {
-                    t.push(Transfer {
-                        id: transfer.clone(),
-                        name: display_name,
-                        progress: 0.0,
-                        status: "uploading",
-                        message: String::new(),
-                    })
+            let queue = queue.take();
+            let update = move |id: &str, f: &dyn Fn(&mut Transfer)| {
+                transfers.try_update(|t| {
+                    if let Some(t) = t.iter_mut().find(|t| t.id == id) {
+                        f(t)
+                    }
                 });
-                let update = move |id: &str, f: &dyn Fn(&mut Transfer)| {
-                    transfers.try_update(|t| {
-                        if let Some(t) = t.iter_mut().find(|t| t.id == id) {
-                            f(t)
-                        }
-                    });
-                };
-                let mut body = serde_json::json!({ "parentId": replace.as_ref().map(|r| r.parent_id.clone()).unwrap_or(here), "name": file.name(), "size": file.size(), "mediaType": if file.type_().is_empty() { "application/octet-stream".to_owned() } else { file.type_() } });
-                if let Some(r) = &replace {
-                    body["fileId"] = r.id.clone().into();
-                    body["expectedRevision"] = r.revision.into();
-                }
-                let reservation = api::request::<serde_json::Value>(
-                    "/api/v1/files/uploads",
-                    Req {
-                        method: "POST",
-                        body: Some(body.to_string()),
-                        csrf: Some(&csrf_token),
-                        signal: Some(controller.signal()),
-                        ..Default::default()
-                    },
-                )
-                .await;
-                let mut upload_id = None;
-                let result = match reservation {
-                    Err(e) => Err(e.message),
-                    Ok(_) if controller.signal().aborted() => Err("Upload cancelled.".to_owned()),
-                    Ok(value) => {
-                        let id = value["id"].as_str().unwrap_or_default().to_owned();
-                        upload_id = Some(id.clone());
-                        let progress_id = transfer.clone();
-                        put_upload(
-                            &transfer,
-                            &format!("/api/v1/files/uploads/{id}"),
-                            &csrf_token,
-                            &file,
-                            move |p| update(&progress_id, &|t| t.progress = p),
-                        )
-                        .await
-                    }
-                };
-                match result {
-                    Ok(()) => update(&transfer, &|t| {
-                        t.progress = 1.0;
-                        t.status = "complete";
-                    }),
-                    Err(cause) => {
-                        let message = if controller.signal().aborted() {
-                            "Upload cancelled.".to_owned()
-                        } else {
-                            failure(&cause)
+            };
+            futures::future::join_all((0..workers).map(|_| {
+                let queue = queue.clone();
+                let csrf_token = csrf_token.clone();
+                let replace = replace.clone();
+                async move {
+                    loop {
+                        let next = queue.borrow_mut().pop_front();
+                        let Some((file, target, transfer, controller)) = next else {
+                            break;
                         };
-                        let cancelled = message.contains("cancelled");
-                        update(&transfer, &|t| {
-                            t.status = if cancelled { "cancelled" } else { "error" };
-                            t.message = message.clone();
-                        });
-                        if let Some(id) = upload_id {
-                            let _ = api::request::<serde_json::Value>(
-                                &format!("/api/v1/files/uploads/{id}"),
-                                Req {
-                                    method: "DELETE",
-                                    csrf: Some(&csrf_token),
-                                    ..Default::default()
-                                },
-                            )
-                            .await;
+                        // Files closed or cancelled: mark remaining queued item stopped cleanly.
+                        let Some(current) = folder.try_get_untracked() else {
+                            RESERVATIONS.with(|r| r.borrow_mut().remove(&transfer));
+                            update(&transfer, &|t| {
+                                t.status = "cancelled";
+                                t.message = "Upload cancelled.".to_owned();
+                            });
+                            continue;
+                        };
+                        if controller.signal().aborted() {
+                            RESERVATIONS.with(|r| r.borrow_mut().remove(&transfer));
+                            update(&transfer, &|t| {
+                                t.status = "cancelled";
+                                t.message = "Upload cancelled.".to_owned();
+                            });
+                            continue;
                         }
+                        let here = target.unwrap_or(current);
+                        let mut body = serde_json::json!({
+                            "parentId": replace.as_ref().map(|r| r.parent_id.clone()).unwrap_or(here),
+                            "name": file.name(),
+                            "size": file.size(),
+                            "mediaType": if file.type_().is_empty() { "application/octet-stream".to_owned() } else { file.type_() }
+                        });
+                        if let Some(r) = &replace {
+                            body["fileId"] = r.id.clone().into();
+                            body["expectedRevision"] = r.revision.into();
+                        }
+                        let reservation = api::request::<serde_json::Value>(
+                            "/api/v1/files/uploads",
+                            Req {
+                                method: "POST",
+                                body: Some(body.to_string()),
+                                csrf: Some(&csrf_token),
+                                signal: Some(controller.signal()),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                        let mut upload_id = None;
+                        let result = match reservation {
+                            Err(e) => Err(e.message),
+                            Ok(_) if controller.signal().aborted() => {
+                                Err("Upload cancelled.".to_owned())
+                            }
+                            Ok(value) => {
+                                let id = value["id"].as_str().unwrap_or_default().to_owned();
+                                upload_id = Some(id.clone());
+                                let progress_id = transfer.clone();
+                                put_upload(
+                                    &transfer,
+                                    &format!("/api/v1/files/uploads/{id}"),
+                                    &csrf_token,
+                                    &file,
+                                    move |p| update(&progress_id, &|t| t.progress = p),
+                                )
+                                .await
+                            }
+                        };
+                        match result {
+                            Ok(()) => update(&transfer, &|t| {
+                                t.progress = 1.0;
+                                t.status = "complete";
+                            }),
+                            Err(cause) => {
+                                let message = if controller.signal().aborted() {
+                                    "Upload cancelled.".to_owned()
+                                } else {
+                                    failure(&cause)
+                                };
+                                let cancelled = message.contains("cancelled");
+                                update(&transfer, &|t| {
+                                    t.status = if cancelled { "cancelled" } else { "error" };
+                                    t.message = message.clone();
+                                });
+                                if let Some(id) = upload_id {
+                                    let _ = api::request::<serde_json::Value>(
+                                        &format!("/api/v1/files/uploads/{id}"),
+                                        Req {
+                                            method: "DELETE",
+                                            csrf: Some(&csrf_token),
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        UPLOADS.with(|u| u.borrow_mut().remove(&transfer));
+                        RESERVATIONS.with(|r| r.borrow_mut().remove(&transfer));
                     }
                 }
-                UPLOADS.with(|u| u.borrow_mut().remove(&transfer));
-                RESERVATIONS.with(|r| r.borrow_mut().remove(&transfer));
-            }
+            }))
+            .await;
         });
     };
     let upload = move |files: Vec<web_sys::File>, replace: Option<FileEntry>| {
@@ -1705,49 +1758,62 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 visible.with_untracked(|v| v.iter().map(|e| e.name.to_lowercase()).collect());
             let mut ids: HashMap<String, String> = HashMap::from([(String::new(), here.clone())]);
             let mut top_names: HashMap<String, String> = HashMap::new();
-            for path in &tree.folders {
-                let (parent, raw_name) = path
-                    .rsplit_once('/')
-                    .map_or(("", path.as_str()), |(p, n)| (p, n));
-                let name = if parent.is_empty() {
-                    let mut unique = raw_name.to_owned();
-                    let mut n = 1;
-                    while taken.contains(&unique.to_lowercase()) {
-                        n += 1;
-                        unique = format!("{raw_name} {n}");
-                    }
-                    taken.insert(unique.to_lowercase());
-                    top_names.insert(raw_name.to_owned(), unique.clone());
-                    unique
-                } else {
-                    raw_name.to_owned()
-                };
-                let Some(parent_id) = ids.get(parent).cloned() else {
-                    continue;
-                };
-                let id = crate::random_uuid();
-                let created = match connection.try_get_untracked().flatten() {
-                    Some(c) => {
-                        reducer(|tx| {
-                            c.reducers.create_folder_then(
-                                id.clone(),
-                                parent_id,
-                                name.clone(),
-                                replied(tx),
-                            )
-                        })
-                        .await
-                    }
-                    None => Err("Wait for the connection to return.".to_owned()),
-                };
-                if let Err(cause) = created {
-                    error.try_set(format!(
-                        "\u{201c}{name}\u{201d} could not be created: {}",
-                        failure(&cause)
-                    ));
-                    return;
+            let mut idx = 0;
+            while idx < tree.folders.len() {
+                let depth = tree.folders[idx].matches('/').count();
+                let mut level = Vec::new();
+                while idx < tree.folders.len() && tree.folders[idx].matches('/').count() == depth {
+                    let path = &tree.folders[idx];
+                    idx += 1;
+                    let (parent, raw_name) = path
+                        .rsplit_once('/')
+                        .map_or(("", path.as_str()), |(p, n)| (p, n));
+                    let name = if parent.is_empty() {
+                        let mut unique = raw_name.to_owned();
+                        let mut n = 1;
+                        while taken.contains(&unique.to_lowercase()) {
+                            n += 1;
+                            unique = format!("{raw_name} {n}");
+                        }
+                        taken.insert(unique.to_lowercase());
+                        top_names.insert(raw_name.to_owned(), unique.clone());
+                        unique
+                    } else {
+                        raw_name.to_owned()
+                    };
+                    let Some(parent_id) = ids.get(parent).cloned() else {
+                        continue;
+                    };
+                    level.push((path.clone(), parent_id, crate::random_uuid(), name));
                 }
-                ids.insert(path.clone(), id);
+                let Some(c) = connection.try_get_untracked().flatten() else {
+                    error.try_set("Wait for the connection to return.".to_owned());
+                    return;
+                };
+                for chunk in level.chunks(6) {
+                    let results = futures::future::join_all(chunk.iter().map(|(_, parent_id, id, name)| {
+                        let c = c.clone();
+                        let (parent_id, id, name) = (parent_id.clone(), id.clone(), name.clone());
+                        async move {
+                            reducer(|tx| {
+                                c.reducers.create_folder_then(id, parent_id, name, replied(tx))
+                            })
+                            .await
+                        }
+                    }))
+                    .await;
+                    for (entry, res) in chunk.iter().zip(results) {
+                        if let Err(cause) = res {
+                            error.try_set(format!(
+                                "\u{201c}{}\u{201d} could not be created: {}",
+                                entry.3,
+                                failure(&cause)
+                            ));
+                            return;
+                        }
+                        ids.insert(entry.0.clone(), entry.2.clone());
+                    }
+                }
             }
             let files = tree
                 .files
@@ -2298,7 +2364,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         let can_drag = writable_here.get_untracked() && owned && !entry.trashed;
         let e = StoredValue::new(entry.clone());
         let item_count = move || overview.with(|o| o.folder_counts.get(&count_id).copied().unwrap_or(0));
-        let git_tracked = move || overview.with(|o| o.tracked_folder_ids.iter().any(|x| x == &git_id));
+        let git_tracked = move || overview.with(|o| o.tracked_folder_ids.contains(&git_id));
         view! {
             <div class=move || {
                 let is_sel = selected.with(|s| s.contains(&sel_id))
@@ -2382,7 +2448,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         } else {
             format!("Folder · {modified_text}")
         };
-        let owned_shared = move || !shared_with_me && overview.with(|o| o.shared_ids.iter().any(|x| x == &shared_id));
+        let owned_shared = move || !shared_with_me && overview.with(|o| o.shared_ids.contains(&shared_id));
         let trash_origin = move || {
             is_trashed.then(|| {
                 overview.with(|o| {
@@ -2638,7 +2704,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                     let revision = Signal::derive(move || {
                         details.with(|d| d.as_ref().map_or(0, |d| d.entry.revision as u64))
                     });
-                    view! { <crate::history::FolderHistory folder_id=Signal::stored(entry_id.clone()) revision=revision session=session.get_value() notice=history_notice/> }.into_any()
+                    view! { <crate::lazy_apps::LoadFolderHistory folder_id=Signal::stored(entry_id.clone()) revision=revision session=session.get_value() notice=history_notice/> }.into_any()
                 };
             }
             let Some(d) = details.get() else {
@@ -3165,7 +3231,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                     }).collect_view()}
                 </section>
             })}
-            {move || text_editor.get().map(|entry| view! { <TextEditor entry=entry session=session.get_value() on_close=Callback::new(move |_| text_editor.set(None))/> })}
+            {move || text_editor.get().map(|entry| view! { <crate::lazy_apps::LoadTextEditor entry=entry session=session.get_value() on_close=Callback::new(move |_| text_editor.set(None))/> })}
             {move || new_file.get().map(|kind| {
                 let markdown = kind == "markdown";
                 view! {

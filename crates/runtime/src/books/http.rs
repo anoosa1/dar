@@ -9,7 +9,6 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::blobs::BlobFile;
 use crate::error::{AppError, Result};
@@ -91,7 +90,7 @@ fn build_bytes_response(
         .expect("bytes response")
 }
 
-/// Streams a local cache file with byte ranges and a strong ETag (`sendFile` in `photos/http.ts`).
+/// Streams a local cache file with byte ranges and a strong ETag.
 async fn send_file(
     method: &Method,
     headers: &HeaderMap,
@@ -100,101 +99,9 @@ async fn send_file(
     tag: &str,
     cache: &str,
 ) -> Result<Response> {
-    let mut file = tokio::fs::File::open(path)
+    crate::blobs::send_local_file(method, headers, path, content_type, tag, cache)
         .await
-        .map_err(|_| AppError::not_found())?;
-    let size = file
-        .metadata()
-        .await
-        .map_err(|_| AppError::not_found())?
-        .len();
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        == Some(tag)
-    {
-        return Ok(Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, tag)
-            .header(header::CACHE_CONTROL, cache)
-            .body(Body::empty())
-            .expect("304 response"));
-    }
-
-    let (mut start, mut end, mut status) = (0u64, size.saturating_sub(1), StatusCode::OK);
-    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let if_range = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok());
-    let mut content_range: Option<String> = None;
-
-    if let Some(range) = range.filter(|_| if_range.is_none_or(|r| r == tag)) {
-        let invalid_range = || {
-            Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
-                .body(Body::empty())
-                .expect("416 response")
-        };
-        let Some(spec) = range.strip_prefix("bytes=") else {
-            return Ok(invalid_range());
-        };
-        let Some((from, to)) = spec.split_once('-') else {
-            return Ok(invalid_range());
-        };
-        if (from.is_empty() && to.is_empty())
-            || size == 0
-            || !from.bytes().all(|b| b.is_ascii_digit())
-            || !to.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Ok(invalid_range());
-        }
-        if from.is_empty() {
-            let Ok(suffix) = to.parse::<u64>() else {
-                return Ok(invalid_range());
-            };
-            start = size.saturating_sub(suffix);
-        } else {
-            let Ok(parsed_start) = from.parse::<u64>() else {
-                return Ok(invalid_range());
-            };
-            start = parsed_start;
-            if !to.is_empty() {
-                let Ok(parsed_end) = to.parse::<u64>() else {
-                    return Ok(invalid_range());
-                };
-                end = end.min(parsed_end);
-            }
-        }
-        if start > end || start >= size {
-            return Ok(invalid_range());
-        }
-        status = StatusCode::PARTIAL_CONTENT;
-        content_range = Some(format!("bytes {start}-{end}/{size}"));
-    }
-
-    let length = if size == 0 { 0 } else { end - start + 1 };
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::ETAG, tag)
-        .header(header::CACHE_CONTROL, cache)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header("x-content-type-options", "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
-        .header(header::CONTENT_LENGTH, length);
-    if let Some(cr) = content_range {
-        builder = builder.header(header::CONTENT_RANGE, cr);
-    }
-
-    if *method == Method::HEAD || size == 0 {
-        return Ok(builder.body(Body::empty()).expect("file head response"));
-    }
-    file.seek(std::io::SeekFrom::Start(start))
-        .await
-        .map_err(|_| AppError::internal())?;
-    let stream = tokio_util::io::ReaderStream::new(file.take(length));
-    Ok(builder
-        .body(Body::from_stream(stream))
-        .expect("file stream response"))
+        .map_err(|_| AppError::not_found())
 }
 
 #[allow(clippy::too_many_arguments)]

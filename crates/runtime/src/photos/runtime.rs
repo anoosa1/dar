@@ -155,9 +155,16 @@ impl PhotosRuntime {
     /// Path of a ready thumbnail, generating it on demand.
     pub async fn thumbnail_file(&self, blob_id: &str, kind: &str, size: &str) -> Option<PathBuf> {
         let size = if size == "m" { "m" } else { "s" };
+        let cached = cache_path(&self.inner.cache, blob_id, size).ok()?;
+        if tokio::fs::metadata(&cached)
+            .await
+            .is_ok_and(|m| m.len() > 0)
+        {
+            return Some(cached);
+        }
         let kind = if kind == "video" { "video" } else { "image" };
         if run_thumbnail(&self.inner, blob_id, kind, size).await {
-            cache_path(&self.inner.cache, blob_id, size).ok()
+            Some(cached)
         } else {
             None
         }
@@ -355,21 +362,26 @@ async fn run_thumbnail(inner: &Arc<Inner>, blob_id: &str, kind: &str, size: &str
 
 async fn index_job(inner: &Arc<Inner>, job: &PhotoJob) -> Result<()> {
     let source = blob_path(&inner.root, &job.blob_id)?;
-    let mut facts = {
+    let facts_fut = async {
         let _permit = inner
             .slots
             .acquire()
             .await
             .map_err(|_| AppError::internal())?;
-        read_facts(
-            &source,
-            &job.kind,
-            job.modified_at,
-            &job.name,
-            &job.media_type,
+        Ok::<_, AppError>(
+            read_facts(
+                &source,
+                &job.kind,
+                job.modified_at,
+                &job.name,
+                &job.media_type,
+            )
+            .await,
         )
-        .await
     };
+    let (facts_res, sha1) = tokio::join!(facts_fut, sha1_of(&source));
+    let mut facts = facts_res?;
+    facts.sha1 = sha1.unwrap_or_default();
     let ok = run_thumbnail(inner, &job.blob_id, &job.kind, "s").await;
     if ok
         && let Ok(thumb) = cache_path(&inner.cache, &job.blob_id, "s")
@@ -377,7 +389,6 @@ async fn index_job(inner: &Arc<Inner>, job: &PhotoJob) -> Result<()> {
     {
         facts.phash = perceptual_hash(&thumb).await;
     }
-    facts.sha1 = sha1_of(&source).await.unwrap_or_default();
     let payload = json!({
         "fileId": job.file_id,
         "blobId": job.blob_id,

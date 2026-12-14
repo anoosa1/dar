@@ -36,7 +36,6 @@ mod prayers;
 mod preferences;
 mod root;
 mod scim_model;
-mod thumbnails;
 mod zip_write;
 
 use std::path::PathBuf;

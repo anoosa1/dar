@@ -196,6 +196,8 @@ in {
         forceSSL = true; enableACME = true;
         locations = {
           "/" = { proxyPass = "http://127.0.0.1:${toString cfg.port}"; recommendedProxySettings = false; extraConfig = proxyHeaders + ''
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
             client_max_body_size 16g;
             proxy_request_buffering off;
             proxy_buffering off;

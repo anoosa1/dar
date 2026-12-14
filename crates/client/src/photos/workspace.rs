@@ -1668,123 +1668,174 @@ pub fn PhotosWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> 
         let list = send_wrapper::SendWrapper::new(list);
         let csrf_tok = csrf();
         spawn_local(async move {
-            for file in list.take() {
+            use std::cell::RefCell;
+            use std::collections::{HashMap, HashSet, VecDeque};
+            use std::rc::Rc;
+
+            let files = list.take();
+            let mut items = Vec::with_capacity(files.len());
+            let mut seen_months = HashSet::new();
+            let mut unique_months = Vec::new();
+            let mut transfer_batch = Vec::with_capacity(files.len());
+
+            for file in files {
                 let transfer_id = crate::random_uuid();
                 let name = file.name();
-                transfers.try_update(|t| {
-                    t.push(Transfer {
-                        id: transfer_id.clone(),
-                        name: name.clone(),
-                        progress: 0.0,
-                        status: "uploading",
-                        message: None,
-                    });
+                let when = js_sys::Date::new(&JsValue::from_f64(file_last_modified(&file)));
+                let key = (when.get_full_year(), when.get_month() + 1);
+                if seen_months.insert(key) {
+                    unique_months.push(key);
+                }
+                transfer_batch.push(Transfer {
+                    id: transfer_id.clone(),
+                    name,
+                    progress: 0.0,
+                    status: "uploading",
+                    message: None,
                 });
-                let change_transfer = move |tid: &str, f: &dyn Fn(&mut Transfer)| {
-                    transfers.try_update(|list| {
-                        if let Some(t) = list.iter_mut().find(|t| t.id == tid) {
-                            f(t);
-                        }
-                    });
-                };
-                let mut upload_id = String::new();
-                let res: Result<(), String> = async {
-                    let when = js_sys::Date::new(&JsValue::from_f64(file_last_modified(&file)));
-                    let target: UploadTargetResponse = api::send(
+                items.push((transfer_id, file, key));
+            }
+            if !transfer_batch.is_empty() {
+                transfers.try_update(|t| t.extend(transfer_batch));
+            }
+
+            let target_results = futures::future::join_all(unique_months.into_iter().map(|(year, month)| {
+                let csrf_tok = csrf_tok.clone();
+                async move {
+                    let res = api::send::<UploadTargetResponse>(
                         &format!("{BASE}/upload-target"),
                         "POST",
                         Some(json!({
-                            "year": when.get_full_year(),
-                            "month": when.get_month() + 1,
+                            "year": year,
+                            "month": month,
                         })),
                         &csrf_tok,
                     )
                     .await
-                    .map_err(|e| error_message(&e.message))?;
-                    let (stem, ext) = match name.rfind('.') {
-                        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
-                        _ => (name.as_str(), ""),
-                    };
-                    let mime = file.type_();
-                    let media_type = if mime.is_empty() {
-                        "application/octet-stream".to_owned()
-                    } else {
-                        mime
-                    };
-                    let mut attempt = 0u32;
-                    while upload_id.is_empty() {
-                        let candidate = if attempt > 0 {
-                            format!("{stem} ({}){ext}", attempt + 1)
-                        } else {
-                            name.clone()
-                        };
-                        match api::send::<IdResponse>(
-                            "/api/v1/files/uploads",
-                            "POST",
-                            Some(json!({
-                                "parentId": target.parent_id,
-                                "name": candidate,
-                                "size": file.size(),
-                                "mediaType": media_type,
-                            })),
-                            &csrf_tok,
-                        )
-                        .await
-                        {
-                            Ok(reserved) => upload_id = reserved.id,
-                            Err(cause) if cause.status == 409 && attempt < 20 => {
-                                attempt += 1;
-                            }
-                            Err(cause) => return Err(error_message(&cause.message)),
-                        }
-                    }
-                    let progress_id = transfer_id.clone();
-                    let text = put_upload_file(
-                        &format!("/api/v1/files/uploads/{upload_id}"),
-                        Some(&csrf_tok),
-                        &file,
-                        move |p| {
-                            change_transfer(&progress_id, &|t| t.progress = p);
-                        },
-                    )
-                    .await?;
-                    let uploaded: IdResponse = serde_json::from_str(&text)
-                        .map_err(|_| "The upload could not be completed.".to_owned())?;
-                    let _ = api::send::<Value>(
-                        &format!("{BASE}/assets/{}/index", uploaded.id),
-                        "POST",
-                        None,
-                        &csrf_tok,
-                    )
-                    .await;
-                    Ok(())
+                    .map(|target| target.parent_id)
+                    .map_err(|e| error_message(&e.message));
+                    ((year, month), res)
                 }
-                .await;
+            }))
+            .await;
+            let targets: Rc<HashMap<_, Result<String, String>>> =
+                Rc::new(target_results.into_iter().collect());
 
-                match res {
-                    Ok(()) => change_transfer(&transfer_id, &|t| {
-                        t.progress = 1.0;
-                        t.status = "complete";
-                    }),
-                    Err(msg) => {
-                        change_transfer(&transfer_id, &|t| {
-                            t.status = "error";
-                            t.message = Some(msg.clone());
-                        });
-                        if !upload_id.is_empty() {
-                            let _ = api::request::<Value>(
+            let change_transfer = move |tid: &str, f: &dyn Fn(&mut Transfer)| {
+                transfers.try_update(|list| {
+                    if let Some(t) = list.iter_mut().find(|t| t.id == tid) {
+                        f(t);
+                    }
+                });
+            };
+
+            let queue: Rc<RefCell<VecDeque<_>>> = Rc::new(RefCell::new(VecDeque::from(items)));
+            let worker_count = queue.borrow().len().min(4);
+            let workers = (0..worker_count).map(|_| {
+                let queue = Rc::clone(&queue);
+                let targets = Rc::clone(&targets);
+                let csrf_tok = csrf_tok.clone();
+                async move {
+                    loop {
+                        let next = queue.borrow_mut().pop_front();
+                        let Some((transfer_id, file, key)) = next else {
+                            break;
+                        };
+                        let name = file.name();
+                        let mut upload_id = String::new();
+                        let parent_res = targets
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| Err("The upload target could not be resolved.".to_owned()));
+                        let res: Result<(), String> = async {
+                            let parent_id = parent_res?;
+                            let (stem, ext) = match name.rfind('.') {
+                                Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+                                _ => (name.as_str(), ""),
+                            };
+                            let mime = file.type_();
+                            let media_type = if mime.is_empty() {
+                                "application/octet-stream".to_owned()
+                            } else {
+                                mime
+                            };
+                            let mut attempt = 0u32;
+                            while upload_id.is_empty() {
+                                let candidate = if attempt > 0 {
+                                    format!("{stem} ({}){ext}", attempt + 1)
+                                } else {
+                                    name.clone()
+                                };
+                                match api::send::<IdResponse>(
+                                    "/api/v1/files/uploads",
+                                    "POST",
+                                    Some(json!({
+                                        "parentId": parent_id,
+                                        "name": candidate,
+                                        "size": file.size(),
+                                        "mediaType": media_type,
+                                    })),
+                                    &csrf_tok,
+                                )
+                                .await
+                                {
+                                    Ok(reserved) => upload_id = reserved.id,
+                                    Err(cause) if cause.status == 409 && attempt < 20 => {
+                                        attempt += 1;
+                                    }
+                                    Err(cause) => return Err(error_message(&cause.message)),
+                                }
+                            }
+                            let progress_id = transfer_id.clone();
+                            let text = put_upload_file(
                                 &format!("/api/v1/files/uploads/{upload_id}"),
-                                Req {
-                                    method: "DELETE",
-                                    csrf: Some(&csrf_tok),
-                                    ..Default::default()
+                                Some(&csrf_tok),
+                                &file,
+                                move |p| {
+                                    change_transfer(&progress_id, &|t| t.progress = p);
                                 },
                             )
+                            .await?;
+                            let uploaded: IdResponse = serde_json::from_str(&text)
+                                .map_err(|_| "The upload could not be completed.".to_owned())?;
+                            let _ = api::send::<Value>(
+                                &format!("{BASE}/assets/{}/index", uploaded.id),
+                                "POST",
+                                None,
+                                &csrf_tok,
+                            )
                             .await;
+                            Ok(())
+                        }
+                        .await;
+
+                        match res {
+                            Ok(()) => change_transfer(&transfer_id, &|t| {
+                                t.progress = 1.0;
+                                t.status = "complete";
+                            }),
+                            Err(msg) => {
+                                change_transfer(&transfer_id, &|t| {
+                                    t.status = "error";
+                                    t.message = Some(msg.clone());
+                                });
+                                if !upload_id.is_empty() {
+                                    let _ = api::request::<Value>(
+                                        &format!("/api/v1/files/uploads/{upload_id}"),
+                                        Req {
+                                            method: "DELETE",
+                                            csrf: Some(&csrf_tok),
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
                 }
-            }
+            });
+            futures::future::join_all(workers).await;
             load_overview();
             load_items();
         });

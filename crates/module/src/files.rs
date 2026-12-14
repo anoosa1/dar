@@ -1174,40 +1174,41 @@ fn dav(
         return fail("forbidden");
     }
     let unlock = Unlock::Nobody;
-    let resolve = |value: &str| -> Res<Option<FileEntry>> {
+    let resolve_path = |value: &str| -> Res<(Option<FileEntry>, Option<(String, String)>)> {
         let parts: Vec<&str> = value.split('/').filter(|p| !p.is_empty()).collect();
         if parts.len() > 128 || value.len() > 4096 {
             return fail("invalidInput");
         }
-        let (mut parent_id, mut result) = (String::new(), None);
-        for (i, part) in parts.iter().enumerate() {
-            let found = find_key(tx, &key(&user.id, &parent_id, &name_of(part)?));
-            let Some(found) = found.filter(|f| access(tx, f, &user.id, unlock).is_some()) else {
-                return Ok(None);
-            };
-            if i != parts.len() - 1 && found.kind != "folder" {
-                return Ok(None);
-            }
-            parent_id = found.id.clone();
-            result = Some(found);
-        }
-        Ok(result)
-    };
-    // WebDAV answers a missing parent with 409, which clients take as "create the parents first".
-    let parent = |value: &str| -> Res<(String, String)> {
-        let mut parts: Vec<&str> = value.split('/').filter(|p| !p.is_empty()).collect();
-        let name = name_of(parts.pop().unwrap_or(""))?;
         if parts.is_empty() {
-            return Ok((String::new(), name));
+            return Ok((None, None));
         }
-        match resolve(&parts.join("/"))? {
-            Some(d) if d.kind == "folder" => Ok((d.id, name)),
-            _ => fail("conflict"),
+        let mut parent_id = String::new();
+        for part in &parts[..parts.len() - 1] {
+            let clean = name_of(part)?;
+            let found = find_key(tx, &key(&user.id, &parent_id, &clean));
+            let Some(found) = found
+                .filter(|f| !f.trashed && !is_locked_root(f) && f.kind == "folder")
+            else {
+                return Ok((None, None));
+            };
+            parent_id = found.id;
         }
+        let leaf_name = name_of(parts[parts.len() - 1])?;
+        let leaf = find_key(tx, &key(&user.id, &parent_id, &leaf_name))
+            .filter(|f| !f.trashed && !is_locked_root(f));
+        Ok((leaf, Some((parent_id, leaf_name))))
     };
-    let entry = resolve(path)?;
+    let (entry, resolved_parent) = resolve_path(path)?;
+    let require_parent = |raw: &str, found: Option<(String, String)>| -> Res<(String, String)> {
+        if let Some(pair) = found {
+            return Ok(pair);
+        }
+        let last = raw.split('/').filter(|p| !p.is_empty()).next_back().unwrap_or("");
+        name_of(last)?;
+        fail("conflict")
+    };
     if method == "PREPARE" {
-        let (parent_id, name) = parent(path)?;
+        let (parent_id, name) = require_parent(path, resolved_parent)?;
         return Ok(
             json!({ "entry": entry.as_ref().map(entry_json), "parentId": parent_id, "name": name })
                 .to_string(),
@@ -1263,7 +1264,8 @@ fn dav(
                     };
                     if depth > 1
                         && child.kind == "folder"
-                        && access(tx, &child, &user.id, unlock).is_some()
+                        && !child.trashed
+                        && !is_locked_root(&child)
                     {
                         pending.push((child.id.clone(), child_path.clone()));
                     }
@@ -1281,7 +1283,7 @@ fn dav(
             if entry.is_some() {
                 return Ok(json!({ "created": false }).to_string());
             }
-            let (parent_id, name) = parent(path)?;
+            let (parent_id, name) = require_parent(path, resolved_parent)?;
             create_folder_for(tx, &user.id, &unused_uuid(tx), &parent_id, &name, unlock)?;
             return Ok(json!({ "created": true }).to_string());
         }
@@ -1311,8 +1313,8 @@ fn dav(
     match method {
         "DELETE" => trash_for(tx, &user.id, &entry.id, entry.revision, unlock)?,
         "MOVE" | "COPY" => {
-            let (parent_id, name) = parent(dest)?;
-            let existing = resolve(dest)?;
+            let (existing, dest_parent) = resolve_path(dest)?;
+            let (parent_id, name) = require_parent(dest, dest_parent)?;
             if existing.as_ref().is_some_and(|e| e.id == entry.id) {
                 return fail("invalidInput");
             }

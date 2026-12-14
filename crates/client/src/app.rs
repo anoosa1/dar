@@ -21,6 +21,26 @@ fn opening() -> impl IntoView {
     view! { <main class="startup-state" aria-busy="true"><div class="brand-mark"></div><p role="status">"Opening your space…"</p></main> }
 }
 
+fn preload_path(path: &str) {
+    if path.starts_with("/s/") {
+        crate::lazy_apps::preload_public_photos();
+    } else if path.starts_with("/identity/interaction/") {
+        crate::lazy_apps::preload_identity_interaction();
+    } else if path == "/apps/org.dar.prayer-times" {
+        crate::lazy_apps::LazyApp::Prayers.preload();
+    } else if path.starts_with("/apps/") {
+        crate::lazy_apps::preload_installed_app_page();
+    } else if path == "/settings" {
+        crate::lazy_apps::LazyApp::Settings.preload();
+    } else if let Some(kind) = path.strip_prefix('/')
+        && let Some(app) = crate::lazy_apps::LazyApp::from_kind(kind)
+    {
+        app.preload();
+    } else {
+        crate::lazy_apps::LazyApp::Files.preload();
+    }
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let status: RwSignal<Option<bool>> = RwSignal::new(None);
@@ -32,6 +52,7 @@ pub fn App() -> impl IntoView {
     };
     set_route(route);
     provide_context(route);
+    preload_path(&route.path.get_untracked());
     let live = Live::new();
     crate::live::register(live);
     provide_context(live);
@@ -88,7 +109,7 @@ pub fn App() -> impl IntoView {
         }
         let kind = page_kind.get();
         if kind == 1 {
-            return view! { <crate::photos::PublicPhotos/> }.into_any();
+            return view! { <crate::lazy_apps::LoadPublicPhotos/> }.into_any();
         }
         let Some(initialized) = status.get() else {
             return opening().into_any();
@@ -98,7 +119,7 @@ pub fn App() -> impl IntoView {
             route.visit.track();
             // Its consent page uses the shared app data, as signed-in pages do.
             provide_context(shared::Context::new());
-            return view! { <crate::identity::IdentityInteraction session=Signal::derive(move || session.get()) on_login=Callback::new(move |s| session.set(Some(s)))/> }.into_any();
+            return view! { <crate::lazy_apps::LoadIdentityInteraction session=Signal::derive(move || session.get()) on_login=Callback::new(move |s| session.set(Some(s)))/> }.into_any();
         }
         match session.get() {
             None => {
@@ -148,13 +169,12 @@ fn SignedIn(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoVi
             .into_any(),
             other if other.starts_with("/apps/") => {
                 let id = other.split('/').nth(2).unwrap_or_default().to_owned();
-                view! { <crate::installed_apps::InstalledAppPage id=id session=session on_signed_out=on_signed_out/> }.into_any()
+                view! { <crate::lazy_apps::LoadInstalledAppPage id=id session=session on_signed_out=on_signed_out/> }.into_any()
             }
-            _ => {
-                crate::lazy_apps::preload_soon();
-                view! { <crate::files::Files session=session on_signed_out=on_signed_out/> }
-                    .into_any()
+            _ => view! {
+                <crate::lazy_apps::LoadApp app=crate::lazy_apps::LazyApp::Files session=session on_signed_out=on_signed_out/>
             }
+            .into_any(),
         }
     };
     view! { {frame_view}{routed} }

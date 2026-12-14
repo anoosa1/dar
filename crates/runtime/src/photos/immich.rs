@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -15,7 +15,8 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::mpsc;
 
 use crate::auth::{self, is_token, is_uuid};
@@ -178,6 +179,7 @@ struct PartFile {
     path: PathBuf,
     size: u64,
     sha1: String,
+    sha256: String,
 }
 
 struct Part {
@@ -196,13 +198,25 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn parse_disposition_param(header: &str, key: &str) -> Option<String> {
-    let pat = format!(r#"\b{}="([^"]*)""#, regex::escape(key));
-    let re = Regex::new(&pat).ok()?;
-    re.captures(header)?.get(1).map(|m| m.as_str().to_owned())
+    let bytes = header.as_bytes();
+    let needle = format!("{key}=\"");
+    let mut from = 0;
+    while let Some(rel) = header[from..].find(&needle) {
+        let pos = from + rel;
+        let word_boundary =
+            pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if word_boundary {
+            let val_start = pos + needle.len();
+            let val_end = header[val_start..].find('"')?;
+            return Some(header[val_start..val_start + val_end].to_owned());
+        }
+        from = pos + 1;
+    }
+    None
 }
 
 /// A streaming `multipart/form-data` reader: small fields in memory (64 KiB in all),
-/// one file written to a private temporary directory while its SHA-1 is computed.
+/// one file written to a private temporary directory while its SHA-1 and SHA-256 are computed.
 async fn read_multipart(
     body: Body,
     boundary: &str,
@@ -216,8 +230,8 @@ async fn read_multipart(
 
     let mut current: Option<Part> = None;
     let mut in_headers = true;
-    let mut file: Option<tokio::fs::File> = None;
-    let mut hash: Option<Sha1> = None;
+    let mut file: Option<BufWriter<tokio::fs::File>> = None;
+    let mut hashes: Option<(Sha1, Sha256)> = None;
     let mut file_size: u64 = 0;
     let mut done = false;
     let mut chunks: Vec<u8> = Vec::new();
@@ -281,13 +295,14 @@ async fn read_multipart(
                         .open(&target)
                         .await
                         .map_err(|_| AppError::internal())?;
-                    file = Some(f);
-                    hash = Some(Sha1::default());
+                    file = Some(BufWriter::with_capacity(256 * 1024, f));
+                    hashes = Some((Sha1::default(), Sha256::new()));
                     file_size = 0;
                     part.file = Some(PartFile {
                         path: target,
                         size: 0,
                         sha1: String::new(),
+                        sha256: String::new(),
                     });
                 }
                 current = Some(part);
@@ -302,8 +317,9 @@ async fn read_multipart(
                         if file_size > max_file {
                             return Err(AppError::new("uploadTooLarge", 413));
                         }
-                        if let Some(h) = hash.as_mut() {
-                            h.update(data);
+                        if let Some((h1, h256)) = hashes.as_mut() {
+                            h1.update(data);
+                            h256.update(data);
                         }
                         f.write_all(data).await.map_err(|_| AppError::internal())?;
                     } else {
@@ -318,13 +334,19 @@ async fn read_multipart(
                     if let Some(mut f) = file.take() {
                         f.flush().await.map_err(|_| AppError::internal())?;
                         drop(f);
-                        let sha1 = hash
+                        let (sha1, sha256) = hashes
                             .take()
-                            .map(|h| sha1_hex_to_base64(&h.hex()))
+                            .map(|(h1, h256)| {
+                                (
+                                    sha1_hex_to_base64(&h1.hex()),
+                                    crate::blobs::hex_sha256(&h256.finalize()),
+                                )
+                            })
                             .unwrap_or_default();
                         if let Some(pf) = part.file.as_mut() {
                             pf.size = file_size;
                             pf.sha1 = sha1;
+                            pf.sha256 = sha256;
                         }
                     } else {
                         part.value = Some(String::from_utf8_lossy(&chunks).into_owned());
@@ -343,8 +365,9 @@ async fn read_multipart(
                         if file_size > max_file {
                             return Err(AppError::new("uploadTooLarge", 413));
                         }
-                        if let Some(h) = hash.as_mut() {
-                            h.update(data);
+                        if let Some((h1, h256)) = hashes.as_mut() {
+                            h1.update(data);
+                            h256.update(data);
                         }
                         f.write_all(data).await.map_err(|_| AppError::internal())?;
                     } else {
@@ -893,7 +916,9 @@ async fn dispatch(
         runtime.attempt_up_to(&login_rate_key(headers), 10)?;
         let p = body_object(body, 2 * 1024 * 1024, headers).await?;
         let raw = p.get("url").and_then(Value::as_str).unwrap_or("");
-        let cb_re = Regex::new(r"^app\.immich:/(?://)?oauth-callback(?:\?|$)").expect("regex");
+        static CB_RE: OnceLock<Regex> = OnceLock::new();
+        let cb_re = CB_RE
+            .get_or_init(|| Regex::new(r"^app\.immich:/(?://)?oauth-callback(?:\?|$)").expect("regex"));
         if raw.len() > 4096 || !cb_re.is_match(raw) {
             return Err(AppError::with(
                 "invalidInput",
@@ -1333,7 +1358,9 @@ async fn dispatch(
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let boundary_re = Regex::new(r#"(?i)boundary=(?:"([^"]+)"|([^;\s]+))"#).expect("regex");
+        static BOUNDARY_RE: OnceLock<Regex> = OnceLock::new();
+        let boundary_re = BOUNDARY_RE
+            .get_or_init(|| Regex::new(r#"(?i)boundary=(?:"([^"]+)"|([^;\s]+))"#).expect("regex"));
         let boundary = boundary_re
             .captures(ct)
             .and_then(|c| c.get(1).or_else(|| c.get(2)))
@@ -1385,7 +1412,8 @@ async fn dispatch(
                 ));
             }
             let created_src = field("fileCreatedAt").unwrap_or("");
-            let ym_re = Regex::new(r"^(\d{4})-(\d{2})").expect("regex");
+            static YM_RE: OnceLock<Regex> = OnceLock::new();
+            let ym_re = YM_RE.get_or_init(|| Regex::new(r"^(\d{4})-(\d{2})").expect("regex"));
             let now_iso = iso_ms(now_ms());
             let caps = ym_re
                 .captures(created_src)
@@ -1419,12 +1447,9 @@ async fn dispatch(
                     &[],
                 ));
             }
-            let f = tokio::fs::File::open(&data_file.path)
-                .await
-                .map_err(|_| AppError::internal())?;
             let digest = runtime
                 .blobs
-                .receive(tokio_util::io::ReaderStream::new(f), data_file.size)
+                .ingest_file(&data_file.path, data_file.size, Some(&data_file.sha256))
                 .await?;
             let mut finish_arg = json!({ "id": begun["id"], "digest": digest });
             if let Some(ft) = parse_iso_ms(created_src) {

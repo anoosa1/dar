@@ -49,6 +49,35 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# Production server & module: optimize binary size by default while keeping hot crypto, compression,
+# and PDF rendering at opt-level 3 (without `panic = "abort"` so `dar-acceptance` catch_unwind works,
+# and without global `strip` so `dar_module.wasm` keeps its `name` section for SpacetimeDB errors).
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+
+[profile.release.package.dar-module]
+opt-level = "z"
+[profile.release.package.scrypt]
+opt-level = 3
+[profile.release.package.salsa20]
+opt-level = 3
+[profile.release.package.pbkdf2]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.dar-pdf]
+opt-level = 3
+[profile.release.package.hayro]
+opt-level = 3
+
 # What the acceptance suite and `cargo xtask dev` run: optimized, but incremental and without
 # LTO, so a change rebuilds in seconds instead of minutes.
 [profile.fast]

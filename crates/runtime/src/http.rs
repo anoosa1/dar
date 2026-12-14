@@ -37,8 +37,7 @@ pub struct Runtime {
     pub bootstrap: String,
     pub oidc: dar_oidc::Provider,
     pub identity: Arc<crate::oidc::Oidc>,
-    #[allow(dead_code)]
-    pub thumbnails: crate::thumbnails::Thumbnails,
+    default_csp: HeaderValue,
     /// Sign-in and unlock attempts per peer or account: (count, window end in ms).
     attempts: Mutex<HashMap<String, (u32, f64)>>,
     /// Password hashing is memory-hard; at most two run at once.
@@ -149,6 +148,15 @@ impl Runtime {
         agent: crate::agent::AgentRuntime,
     ) -> Self {
         let oidc = identity.provider.clone();
+        let database = config.database_public_url.trim_end_matches('/');
+        let ws = |value: &str| value.replacen("http", "ws", 1);
+        // WebAssembly needs 'wasm-unsafe-eval'; scripts, workers and styles still come only from this origin.
+        let policy = format!(
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' https:; connect-src 'self' {} {database} {}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            ws(&config.origin),
+            ws(database)
+        );
+        let default_csp = HeaderValue::from_str(&policy).expect("policy");
         Runtime {
             config,
             root: root.to_path_buf(),
@@ -158,7 +166,7 @@ impl Runtime {
             bootstrap,
             oidc,
             identity,
-            thumbnails: crate::thumbnails::Thumbnails::new(root),
+            default_csp,
             attempts: Mutex::new(HashMap::new()),
             hashing: Semaphore::new(2),
             installed: crate::installed::Installed::new(registry),
@@ -284,7 +292,7 @@ impl Runtime {
     async fn login(&self, username: &str, password: &str) -> Result<(String, String, Value)> {
         let account = self
             .db
-            .call("service_account", json!([username.to_lowercase()]))
+            .read("service_account", json!([username.to_lowercase()]))
             .await?;
         let verifier = account["verifier"]
             .as_str()
@@ -358,7 +366,7 @@ impl Runtime {
         replacement: &str,
     ) -> Result<()> {
         auth::validate_new_password(replacement)?;
-        let account = self.db.call("service_account", json!([username])).await?;
+        let account = self.db.read("service_account", json!([username])).await?;
         let verifier = account["verifier"]
             .as_str()
             .unwrap_or(Self::dummy())
@@ -394,7 +402,7 @@ impl Runtime {
 
     /// The account's verifier after checking `password` (Locked folder unlocks).
     pub async fn confirm_password(&self, username: &str, password: &str) -> Result<String> {
-        let account = self.db.call("service_account", json!([username])).await?;
+        let account = self.db.read("service_account", json!([username])).await?;
         let verifier = account["verifier"]
             .as_str()
             .unwrap_or(Self::dummy())
@@ -433,21 +441,9 @@ fn set_security_headers(runtime: &Runtime, response: &mut Response) {
         );
     }
     if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
-        let database = runtime
-            .config
-            .database_public_url
-            .trim_end_matches('/')
-            .to_owned();
-        let ws = |value: &str| value.replacen("http", "ws", 1);
-        // WebAssembly needs 'wasm-unsafe-eval'; scripts, workers and styles still come only from this origin.
-        let policy = format!(
-            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' https:; connect-src 'self' {} {database} {}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-            ws(&runtime.config.origin),
-            ws(&database)
-        );
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_str(&policy).expect("policy"),
+            runtime.default_csp.clone(),
         );
     }
 }
@@ -1185,7 +1181,7 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
     }
     if path == "/api/v1/account/profile" {
         let profile = db
-            .call("service_profile", json!([session_id, "read", "{}"]))
+            .read("service_profile", json!([session_id, "read", "{}"]))
             .await?;
         let etag = format!(
             "\"{}:{}\"",
@@ -1434,13 +1430,16 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
                 let rel = item["path"].as_str().unwrap_or_default().to_owned();
                 let blob_id = item["blobId"].as_str().unwrap_or_default();
                 let blob_path = runtime.blobs.path(blob_id)?;
+                if !tokio::fs::metadata(&blob_path)
+                    .await
+                    .is_ok_and(|m| m.is_file())
+                {
+                    return Err(AppError::new("contentUnavailable", 503));
+                }
                 pairs.push((rel, blob_path));
             }
-            let bytes = tokio::task::spawn_blocking(move || crate::zip_write::build_zip(&pairs))
-                .await
-                .map_err(|_| AppError::internal())?
-                .map_err(|_| AppError::internal())?;
-            let mut response = Response::new(Body::from(bytes));
+            let stream = crate::zip_write::stream_zip(pairs);
+            let mut response = Response::new(Body::from_stream(stream));
             let headers = response.headers_mut();
             headers.insert(
                 header::CONTENT_TYPE,
@@ -1530,7 +1529,7 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
             return ok(json!({ "ok": true }));
         }
         if *method == Method::PUT {
-            let upload = db.call("service_upload", json!([session_id, id])).await?;
+            let upload = db.read("service_upload", json!([session_id, id])).await?;
             if upload["state"] == "complete" {
                 return ok(json!({ "id": upload["fileId"] }));
             }
@@ -1565,14 +1564,22 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
                 .await?,
         )
         .map_err(|_| AppError::not_found())?;
-        if what == "thumbnail" && entry.media_type.starts_with("image/") {
+        if what == "thumbnail"
+            && (entry.media_type.starts_with("image/") || entry.media_type.starts_with("video/"))
+        {
             let size = if r.q("size") == "m" { "m" } else { "s" };
+            let kind = if entry.media_type.starts_with("video/") {
+                "video"
+            } else {
+                "image"
+            };
             if let Some(file) = runtime
                 .photos
-                .thumbnail_file(&entry.blob_id, "image", size)
+                .thumbnail_file(&entry.blob_id, kind, size)
                 .await
             {
                 return thumbnail_response(
+                    method,
                     r.headers,
                     &file,
                     &format!("\"{}-{size}\"", entry.blob_id),
@@ -1617,7 +1624,7 @@ async fn preferences(
 ) -> Result<Response> {
     let old = runtime
         .db
-        .call("service_pim", json!([session_id, "preferences", "{}"]))
+        .read("service_pim", json!([session_id, "preferences", "{}"]))
         .await?["value"]
         .take();
     let revision = old["revision"].as_u64().unwrap_or(0);
@@ -1725,41 +1732,48 @@ async fn client(runtime: &Runtime, path: &str, headers: &HeaderMap) -> Result<Re
             return Err(AppError::not_found());
         }
         // As static.ts: a precompressed copy (`.br`, then `.gz`) when the browser accepts it.
+        // Inspect metadata first so 304 Not Modified answers without reading file bytes.
         let offered = accepted_encodings(headers);
+        let raw_path = dist.join(rel_path);
         let mut encoding = None;
-        let mut bytes = None;
+        let mut chosen_path = None;
+        let mut chosen_len = 0u64;
         for (name, suffix) in [("br", "br"), ("gzip", "gz")] {
-            if offered.contains(name)
-                && let Ok(found) = tokio::fs::read(dist.join(format!("{rel_path}.{suffix}"))).await
-            {
-                encoding = Some(name);
-                bytes = Some(found);
-                break;
+            if offered.contains(name) {
+                let candidate = dist.join(format!("{rel_path}.{suffix}"));
+                if let Ok(meta) = tokio::fs::metadata(&candidate).await
+                    && meta.is_file()
+                {
+                    encoding = Some(name);
+                    chosen_len = meta.len();
+                    chosen_path = Some(candidate);
+                    break;
+                }
             }
         }
-        let bytes = match bytes {
-            Some(b) => b,
-            None => tokio::fs::read(dist.join(rel_path))
-                .await
-                .map_err(|_| AppError::not_found())?,
-        };
-        // A validator from the file's size and time, so a revisit costs a 304 instead of the file.
-        let modified = tokio::fs::metadata(dist.join(rel_path))
+        let raw_meta = tokio::fs::metadata(&raw_path)
             .await
             .ok()
+            .filter(|m| m.is_file());
+        let chosen_path = match chosen_path {
+            Some(path) => path,
+            None => {
+                let meta = raw_meta.as_ref().ok_or_else(AppError::not_found)?;
+                chosen_len = meta.len();
+                raw_path
+            }
+        };
+        // A validator from the file's size and time, so a revisit costs a 304 instead of the file.
+        let modified = raw_meta
+            .as_ref()
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
         let etag = format!(
-            "\"{:x}-{modified:x}-{}\"",
-            bytes.len(),
+            "\"{chosen_len:x}-{modified:x}-{}\"",
             encoding.unwrap_or("identity")
         );
-        if headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.split(',').any(|t| t.trim() == etag))
-        {
+        if crate::blobs::etag_matches(headers, &etag) {
             let mut response = StatusCode::NOT_MODIFIED.into_response();
             response
                 .headers_mut()
@@ -1772,6 +1786,9 @@ async fn client(runtime: &Runtime, path: &str, headers: &HeaderMap) -> Result<Re
             }
             return Ok(response);
         }
+        let bytes = tokio::fs::read(&chosen_path)
+            .await
+            .map_err(|_| AppError::not_found())?;
         let kind = match rel_path.rsplit('.').next() {
             Some("js" | "mjs") => "text/javascript; charset=utf-8",
             Some("wasm") => "application/wasm",
@@ -1800,17 +1817,41 @@ async fn client(runtime: &Runtime, path: &str, headers: &HeaderMap) -> Result<Re
         }
         return Ok(response);
     }
-    let page = tokio::fs::read(dist.join("index.html"))
+    let index_path = dist.join("index.html");
+    let meta = tokio::fs::metadata(&index_path)
         .await
         .map_err(|_| AppError::not_found())?;
-    Ok((
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let etag = format!("\"{:x}-{modified:x}\"", meta.len());
+    if crate::blobs::etag_matches(headers, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            response.headers_mut().insert(header::ETAG, value);
+        }
+        return Ok(response);
+    }
+    let page = tokio::fs::read(&index_path)
+        .await
+        .map_err(|_| AppError::not_found())?;
+    let mut response = (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-cache"),
         ],
         Bytes::from(page),
     )
-        .into_response())
+        .into_response();
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        response.headers_mut().insert(header::ETAG, value);
+    }
+    Ok(response)
 }
 
 /// `localeCompare` for names: case-insensitive first, then exact.
@@ -1883,6 +1924,7 @@ fn encode(value: &str) -> String {
 /// A cached thumbnail. Its address carries the revision, so browsers may keep it a day, as in
 /// Photos; Locked folder files are never kept.
 async fn thumbnail_response(
+    method: &Method,
     headers: &HeaderMap,
     file: &std::path::Path,
     etag: &str,
@@ -1893,32 +1935,9 @@ async fn thumbnail_response(
     } else {
         "private, max-age=86400"
     };
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        == Some(etag)
-    {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, etag.to_owned()),
-                (header::CACHE_CONTROL, cache.to_owned()),
-            ],
-        )
-            .into_response());
-    }
-    let bytes = tokio::fs::read(file)
+    crate::blobs::send_local_file(method, headers, file, "image/webp", etag, cache)
         .await
-        .map_err(|_| AppError::new("contentUnavailable", 503))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "image/webp".to_owned()),
-            (header::ETAG, etag.to_owned()),
-            (header::CACHE_CONTROL, cache.to_owned()),
-        ],
-        Bytes::from(bytes),
-    )
-        .into_response())
+        .map_err(|_| AppError::new("contentUnavailable", 503))
 }
 
 #[cfg(test)]

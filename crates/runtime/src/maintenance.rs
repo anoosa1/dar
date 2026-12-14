@@ -636,11 +636,19 @@ pub async fn migrate_blobs(
             let mut digest = blob["digest"].as_str().unwrap_or_default().to_owned();
             if digest.is_empty() {
                 use sha2::Digest;
-                let bytes = tokio::fs::read(&source).await.map_err(|e| e.to_string())?;
-                digest = sha2::Sha256::digest(&bytes)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
+                let mut f = tokio::fs::File::open(&source)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut hash = sha2::Sha256::new();
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    let n = f.read(&mut buf).await.map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    hash.update(&buf[..n]);
+                }
+                digest = crate::blobs::hex_sha256(&hash.finalize());
                 hashed.insert(
                     id.to_owned(),
                     json!({ "digest": digest, "size": meta.len() }),

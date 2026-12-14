@@ -39,10 +39,21 @@ fn preferences_of(value: Option<PimPreference>) -> serde_json::Value {
 
 // ---------- Views ----------
 
+fn view_unlocked(ctx: &ViewContext, user_id: &str) -> bool {
+    ctx.db
+        .principals()
+        .identity()
+        .find(ctx.sender())
+        .map(|p| p.session_id)
+        .and_then(|s| ctx.db.file_unlocks().session_id().find(s))
+        .is_some_and(|u| u.user_id == user_id)
+}
+
 /// `access` for views, which have no clock: a Locked folder unlock counts while its row
 /// exists (scheduled expiry removes it).
 fn view_access(ctx: &ViewContext, entry: &FileEntry, user_id: &str) -> bool {
     let mut owner = entry.owner_id == user_id;
+    let mut unlocked: Option<bool> = None;
     let mut node = Some(entry.clone());
     for _ in 0..128 {
         let Some(n) = node else { return false };
@@ -50,15 +61,7 @@ fn view_access(ctx: &ViewContext, entry: &FileEntry, user_id: &str) -> bool {
             return false;
         }
         if is_locked_root(&n) {
-            let session = ctx
-                .db
-                .principals()
-                .identity()
-                .find(ctx.sender())
-                .map(|p| p.session_id);
-            let open = session
-                .and_then(|s| ctx.db.file_unlocks().session_id().find(s))
-                .is_some_and(|u| u.user_id == user_id);
+            let open = *unlocked.get_or_insert_with(|| view_unlocked(ctx, user_id));
             if n.owner_id != user_id || !open {
                 return false;
             }
@@ -215,6 +218,7 @@ pub fn my_files(ctx: &ViewContext) -> Vec<FileEntry> {
             .file_entries()
             .id()
             .find(parent_id.clone())
+            .filter(|p| section == "trash" || view_access(ctx, p, &user.id))
             .map(|p| p.owner_id)
     };
     let Some(owner_id) = owner_id else {
@@ -229,14 +233,26 @@ pub fn my_files(ctx: &ViewContext) -> Vec<FileEntry> {
         &prefix,
         (!cursor.is_empty() && cursor.starts_with(&prefix)).then_some(cursor.as_str()),
     );
+    let mut unlocked: Option<bool> = None;
     for entry in ctx
         .db
         .file_entries()
         .list_key()
         .filter(range(&lower, &upper))
     {
-        if !visible(&entry) || section != "trash" && !view_access(ctx, &entry, &user.id) {
+        if !visible(&entry) {
             continue;
+        }
+        if section != "trash" {
+            if entry.trashed {
+                continue;
+            }
+            if is_locked_root(&entry)
+                && (entry.owner_id != user.id
+                    || !*unlocked.get_or_insert_with(|| view_unlocked(ctx, &user.id)))
+            {
+                continue;
+            }
         }
         if !query.is_empty() && !entry.name.to_lowercase().contains(&query) {
             continue;
@@ -616,6 +632,19 @@ pub fn files_overview(ctx: &mut ProcedureContext) -> String {
             .map(|e| (e.id.clone(), e.name.clone()))
             .collect();
         let locked_id = find_key(tx, &format!("{}/locked", user.id)).map(|e| e.id);
+        // Compute Locked-folder membership in memory from `owned` to avoid per-file DB ancestor walks.
+        let parent_by_id: HashMap<&str, &str> = if locked_id.is_some() {
+            owned
+                .iter()
+                .map(|e| (e.id.as_str(), e.parent_id.as_str()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut locked_memo: HashMap<&str, bool> = HashMap::new();
+        if let Some(ref lid) = locked_id {
+            locked_memo.insert(lid.as_str(), true);
+        }
         let mut child_counts: HashMap<String, usize> = HashMap::new();
         let mut tracked_ids: Vec<String> = Vec::new();
         let mut shared_ids: Vec<String> = Vec::new();
@@ -649,8 +678,34 @@ pub fn files_overview(ctx: &mut ProcedureContext) -> String {
                 continue;
             }
             // Skip entries inside the Locked folder unless counting total storage.
-            let in_locked = locked_id.as_deref() == Some(entry.parent_id.as_str())
-                || locked_root(tx, entry).is_some();
+            let in_locked = if let Some(ref lid) = locked_id {
+                let mut cur = entry.parent_id.as_str();
+                let mut found = false;
+                for _ in 0..128 {
+                    if cur.is_empty() {
+                        break;
+                    }
+                    if let Some(&cached) = locked_memo.get(cur) {
+                        found = cached;
+                        break;
+                    }
+                    if cur == lid.as_str() {
+                        found = true;
+                        break;
+                    }
+                    match parent_by_id.get(cur) {
+                        Some(&next) => cur = next,
+                        None => break,
+                    }
+                }
+                if !entry.parent_id.is_empty() {
+                    locked_memo.insert(entry.parent_id.as_str(), found);
+                }
+                locked_memo.insert(entry.id.as_str(), found);
+                found
+            } else {
+                false
+            };
             if in_locked {
                 continue;
             }
@@ -784,12 +839,16 @@ pub fn service_archive_manifest(
         let mut total_bytes = 0.0f64;
         const MAX_ARCHIVE_FILES: usize = 500;
         const MAX_ARCHIVE_BYTES: f64 = 512.0 * 1024.0 * 1024.0;
+        let unlocked_session =
+            crate::files::unlocked(tx, &user.id, Unlock::Session(&session_id));
         while let Some((entry, rel_path)) = pending.pop() {
             if entry.kind == "folder" {
                 let mut kids = crate::files::children(tx, &entry.owner_id, &entry.id);
                 kids.sort_by(|a, b| b.name.cmp(&a.name));
                 for kid in kids {
-                    if access(tx, &kid, &user.id, Unlock::Session(&session_id)).is_none() {
+                    if kid.trashed
+                        || (is_locked_root(&kid) && (kid.owner_id != user.id || !unlocked_session))
+                    {
                         continue;
                     }
                     let next_path = format!("{rel_path}/{}", kid.name);
@@ -884,6 +943,8 @@ pub fn service_file_picker(
             return fail("invalidInput");
         }
         let (lower, upper) = window_of(&prefix, (!cursor.is_empty()).then_some(cursor.as_str()));
+        let unlocked_session =
+            crate::files::unlocked(tx, &user.id, Unlock::Session(&session_id));
         let (mut items, mut scanned, mut next_cursor) = (Vec::new(), 0, None);
         for row in tx
             .db
@@ -891,7 +952,10 @@ pub fn service_file_picker(
             .list_key()
             .filter(range(&lower, &upper))
         {
-            if (row.kind == "folder" || kind == "file") && can_read(&row) {
+            if (row.kind == "folder" || kind == "file")
+                && !row.trashed
+                && !(is_locked_root(&row) && (row.owner_id != user.id || !unlocked_session))
+            {
                 items.push(json!({ "id": row.id, "name": row.name, "kind": row.kind }));
             }
             scanned += 1;

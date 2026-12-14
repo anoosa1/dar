@@ -182,26 +182,17 @@ pub fn PublicPhotos() -> impl IntoView {
         let files = send_wrapper::SendWrapper::new(files);
         let api = api_base.get_value();
         spawn_local(async move {
-            for file in files.take() {
+            use std::cell::RefCell;
+            use std::collections::VecDeque;
+            use std::rc::Rc;
+
+            let files = files.take();
+            let mut items = Vec::with_capacity(files.len());
+            let mut transfer_batch = Vec::with_capacity(files.len());
+
+            for file in files {
                 let id = crate::random_uuid();
                 let name = file.name();
-                transfers.try_update(|list| {
-                    list.push(Transfer {
-                        id: id.clone(),
-                        name: name.clone(),
-                        progress: 0.0,
-                        status: "uploading",
-                        message: None,
-                    });
-                });
-                let update_transfer = move |tid: &str, f: &dyn Fn(&mut Transfer)| {
-                    transfers.try_update(|list| {
-                        if let Some(t) = list.iter_mut().find(|t| t.id == tid) {
-                            f(t);
-                        }
-                    });
-                };
-                let mut upload_id = String::new();
                 let when = js_sys::Date::new(&JsValue::from_f64(file_last_modified(&file)));
                 let media_type = file.type_();
                 let body = json!({
@@ -211,54 +202,90 @@ pub fn PublicPhotos() -> impl IntoView {
                     "year": when.get_full_year(),
                     "month": when.get_month() + 1,
                 });
-                let result: Result<(), String> = async {
-                    let res: UploadReservation = api::request(
-                        &format!("{api}/uploads"),
-                        Req {
-                            method: "POST",
-                            body: Some(body.to_string()),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(|e| error_message(&e.message))?;
-                    upload_id = res.id;
-                    let progress_id = id.clone();
-                    put_upload_file(
-                        &format!("{api}/uploads/{upload_id}"),
-                        None,
-                        &file,
-                        move |p| {
-                            update_transfer(&progress_id, &|t| t.progress = p);
-                        },
-                    )
-                    .await?;
-                    Ok(())
-                }
-                .await;
-                match result {
-                    Ok(()) => update_transfer(&id, &|t| {
-                        t.progress = 1.0;
-                        t.status = "complete";
-                    }),
-                    Err(msg) => {
-                        update_transfer(&id, &|t| {
-                            t.status = "error";
-                            t.message = Some(msg.clone());
-                        });
-                        if !upload_id.is_empty() {
-                            let _ = api::request::<Value>(
-                                &format!("{api}/uploads/{upload_id}"),
+                transfer_batch.push(Transfer {
+                    id: id.clone(),
+                    name,
+                    progress: 0.0,
+                    status: "uploading",
+                    message: None,
+                });
+                items.push((id, file, body));
+            }
+            if !transfer_batch.is_empty() {
+                transfers.try_update(|list| list.extend(transfer_batch));
+            }
+
+            let update_transfer = move |tid: &str, f: &dyn Fn(&mut Transfer)| {
+                transfers.try_update(|list| {
+                    if let Some(t) = list.iter_mut().find(|t| t.id == tid) {
+                        f(t);
+                    }
+                });
+            };
+
+            let queue: Rc<RefCell<VecDeque<_>>> = Rc::new(RefCell::new(VecDeque::from(items)));
+            let worker_count = queue.borrow().len().min(4);
+            let workers = (0..worker_count).map(|_| {
+                let queue = Rc::clone(&queue);
+                let api = api.clone();
+                async move {
+                    loop {
+                        let next = queue.borrow_mut().pop_front();
+                        let Some((id, file, body)) = next else {
+                            break;
+                        };
+                        let mut upload_id = String::new();
+                        let result: Result<(), String> = async {
+                            let res: UploadReservation = api::request(
+                                &format!("{api}/uploads"),
                                 Req {
-                                    method: "DELETE",
+                                    method: "POST",
+                                    body: Some(body.to_string()),
                                     ..Default::default()
                                 },
                             )
-                            .await;
+                            .await
+                            .map_err(|e| error_message(&e.message))?;
+                            upload_id = res.id;
+                            let progress_id = id.clone();
+                            put_upload_file(
+                                &format!("{api}/uploads/{upload_id}"),
+                                None,
+                                &file,
+                                move |p| {
+                                    update_transfer(&progress_id, &|t| t.progress = p);
+                                },
+                            )
+                            .await?;
+                            Ok(())
+                        }
+                        .await;
+                        match result {
+                            Ok(()) => update_transfer(&id, &|t| {
+                                t.progress = 1.0;
+                                t.status = "complete";
+                            }),
+                            Err(msg) => {
+                                update_transfer(&id, &|t| {
+                                    t.status = "error";
+                                    t.message = Some(msg.clone());
+                                });
+                                if !upload_id.is_empty() {
+                                    let _ = api::request::<Value>(
+                                        &format!("{api}/uploads/{upload_id}"),
+                                        Req {
+                                            method: "DELETE",
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
                 }
-            }
+            });
+            futures::future::join_all(workers).await;
             load();
         });
     };

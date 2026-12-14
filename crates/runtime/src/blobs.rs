@@ -10,12 +10,71 @@ use axum::response::Response;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
 
 use crate::error::{AppError, Result};
 
+/// Buffer size for streaming files over HTTP responses.
+pub(crate) const STREAM_BUF_SIZE: usize = 128 * 1024;
+/// Buffer size for sequential disk writes and hashing.
+const WRITE_BUF_SIZE: usize = 256 * 1024;
+
 pub fn is_blob_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub(crate) fn etag_matches(headers: &HeaderMap, tag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|part| {
+                let t = part.trim();
+                !t.is_empty() && (t == tag || t == "*")
+            })
+        })
+}
+
+async fn touch_file(path: PathBuf) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .map_err(|_| AppError::new("contentUnavailable", 503))?;
+        let now = std::time::SystemTime::now();
+        f.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(now)
+                .set_modified(now),
+        )
+        .map_err(|_| AppError::internal())
+    })
+    .await
+    .map_err(|_| AppError::internal())?
+}
+
+async fn hash_file(path: &Path) -> std::io::Result<String> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; WRITE_BUF_SIZE];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hex_sha256(&hash.finalize()))
 }
 
 /// A downloadable file as the module describes it (`service_download`).
@@ -154,6 +213,86 @@ impl Blobs {
         Ok(self.directory.join(id))
     }
 
+    async fn verify_and_touch(&self, target: &Path, expected_size: u64) -> Result<()> {
+        let meta = tokio::fs::symlink_metadata(target)
+            .await
+            .map_err(|_| AppError::new("contentUnavailable", 503))?;
+        if !meta.is_file() || meta.len() != expected_size {
+            return Err(AppError::new("contentUnavailable", 503));
+        }
+        touch_file(target.to_path_buf()).await
+    }
+
+    /// Marks an existing blob as recently used after verifying its regular-file size.
+    pub async fn touch(&self, id: &str, expected_size: u64) -> Result<String> {
+        let target = self.path(id)?;
+        let _turn = self.turn(id).await;
+        self.verify_and_touch(&target, expected_size).await?;
+        Ok(id.to_owned())
+    }
+
+    /// Stores a file already on disk into the blob store by hard-linking when possible.
+    pub async fn ingest_file(
+        &self,
+        source: &Path,
+        expected_size: u64,
+        known_digest: Option<&str>,
+    ) -> Result<String> {
+        let meta = tokio::fs::symlink_metadata(source)
+            .await
+            .map_err(|_| AppError::new("contentUnavailable", 503))?;
+        if !meta.is_file() {
+            return Err(AppError::new("contentUnavailable", 503));
+        }
+        if meta.len() > expected_size {
+            return Err(AppError::new("uploadTooLarge", 413));
+        }
+        if meta.len() != expected_size {
+            return Err(AppError::new("incompleteUpload", 400));
+        }
+        let digest = match known_digest.filter(|d| is_blob_id(d)) {
+            Some(d) => d.to_owned(),
+            None => hash_file(source).await.map_err(|_| AppError::internal())?,
+        };
+        let target = self.path(&digest)?;
+        {
+            let _turn = self.turn(&digest).await;
+            if tokio::fs::symlink_metadata(&target).await.is_ok() {
+                self.verify_and_touch(&target, expected_size).await?;
+                return Ok(digest);
+            }
+            let f = tokio::fs::File::open(source)
+                .await
+                .map_err(|_| AppError::internal())?;
+            f.sync_all().await.map_err(|_| AppError::internal())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = tokio::fs::set_permissions(source, std::fs::Permissions::from_mode(0o600)).await;
+            }
+            drop(f);
+            match tokio::fs::hard_link(source, &target).await {
+                Ok(()) => {
+                    self.sync_directory().await;
+                    return Ok(digest);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    self.verify_and_touch(&target, expected_size).await?;
+                    return Ok(digest);
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::CrossesDevices
+                        || e.raw_os_error() == Some(18) => {}
+                Err(_) => return Err(AppError::internal()),
+            }
+        }
+        let f = tokio::fs::File::open(source)
+            .await
+            .map_err(|_| AppError::internal())?;
+        self.receive(ReaderStream::with_capacity(f, STREAM_BUF_SIZE), expected_size)
+            .await
+    }
+
     /// Stores exactly `size` bytes from `source`; returns their digest.
     pub async fn receive<S, E>(&self, source: S, size: u64) -> Result<String>
     where
@@ -202,32 +341,22 @@ impl Blobs {
             if written != size {
                 return Err(AppError::new("incompleteUpload", 400));
             }
-            file.sync_all().await.map_err(|_| AppError::internal())?;
-            let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            let digest = hex_sha256(&hash.finalize());
             let target = self.path(&digest)?;
             let _turn = self.turn(&digest).await;
+            // Skip fsyncing the temporary file when identical content is already stored.
+            if tokio::fs::symlink_metadata(&target).await.is_ok() {
+                drop(file);
+                self.verify_and_touch(&target, size).await?;
+                return Ok(digest);
+            }
+            file.sync_all().await.map_err(|_| AppError::internal())?;
+            drop(file);
             // Identical content already stored is kept and marked used now; a new name is linked and its directory flushed.
             match tokio::fs::hard_link(&temporary, &target).await {
                 Ok(()) => self.sync_directory().await,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let existing = std::fs::OpenOptions::new()
-                        .read(true)
-                        .open(&target)
-                        .map_err(|_| AppError::new("contentUnavailable", 503))?;
-                    let meta = existing
-                        .metadata()
-                        .map_err(|_| AppError::new("contentUnavailable", 503))?;
-                    if !meta.is_file() || meta.len() != size {
-                        return Err(AppError::new("contentUnavailable", 503));
-                    }
-                    let now = std::time::SystemTime::now();
-                    existing
-                        .set_times(
-                            std::fs::FileTimes::new()
-                                .set_accessed(now)
-                                .set_modified(now),
-                        )
-                        .map_err(|_| AppError::internal())?;
+                    self.verify_and_touch(&target, size).await?;
                 }
                 Err(_) => return Err(AppError::internal()),
             }
@@ -242,6 +371,15 @@ impl Blobs {
     pub async fn store_bytes(&self, data: impl Into<axum::body::Bytes>) -> Result<String> {
         let bytes = data.into();
         let len = bytes.len() as u64;
+        let digest = hex_sha256(&Sha256::digest(&bytes));
+        let target = self.path(&digest)?;
+        {
+            let _turn = self.turn(&digest).await;
+            if tokio::fs::symlink_metadata(&target).await.is_ok() {
+                self.verify_and_touch(&target, len).await?;
+                return Ok(digest);
+            }
+        }
         let stream =
             futures_util::stream::once(
                 async move { Ok::<axum::body::Bytes, std::io::Error>(bytes) },
@@ -258,18 +396,19 @@ impl Blobs {
         preview: bool,
     ) -> Result<Response> {
         let path = self.path(&entry.blob_id)?;
-        let mut file = tokio::fs::File::open(&path)
-            .await
-            .map_err(|_| AppError::new("contentUnavailable", 503))?;
         let size = entry.size as u64;
-        let meta = file
-            .metadata()
+        let meta = tokio::fs::metadata(&path)
             .await
             .map_err(|_| AppError::new("contentUnavailable", 503))?;
         if !meta.is_file() || meta.len() != size {
             return Err(AppError::new("contentUnavailable", 503));
         }
         let etag = format!("\"{}:{}:{}\"", entry.id, entry.revision, entry.blob_id);
+        let cache = if entry.locked {
+            "private, no-store"
+        } else {
+            "private, no-cache"
+        };
         let inline_types = [
             "image/png",
             "image/jpeg",
@@ -294,7 +433,7 @@ impl Blobs {
         let inline = preview && inline_types.contains(&entry.media_type.as_str());
         let mut response = Response::builder()
             .header(header::ETAG, &etag)
-            .header(header::CACHE_CONTROL, "private, no-store")
+            .header(header::CACHE_CONTROL, cache)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(
                 header::CONTENT_TYPE,
@@ -318,11 +457,7 @@ impl Blobs {
                 "sandbox; default-src 'none'; frame-ancestors 'self'",
             );
         }
-        if headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            == Some(etag.as_str())
-        {
+        if etag_matches(headers, etag.as_str()) {
             return Ok(response
                 .status(StatusCode::NOT_MODIFIED)
                 .body(Body::empty())
@@ -364,12 +499,103 @@ impl Blobs {
         if method == Method::HEAD || size == 0 {
             return Ok(response.body(Body::empty()).expect("response"));
         }
+        let mut file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|_| AppError::new("contentUnavailable", 503))?;
         file.seek(std::io::SeekFrom::Start(start))
             .await
             .map_err(|_| AppError::internal())?;
-        let stream = tokio_util::io::ReaderStream::new(tokio::io::AsyncReadExt::take(file, length));
+        let stream = ReaderStream::with_capacity(file.take(length), STREAM_BUF_SIZE);
         Ok(response.body(Body::from_stream(stream)).expect("response"))
     }
+}
+
+/// Streams a local file with byte ranges, conditional 304 support, and a strong ETag.
+pub(crate) async fn send_local_file(
+    method: &Method,
+    headers: &HeaderMap,
+    file: &Path,
+    content_type: &str,
+    tag: &str,
+    cache: &str,
+) -> std::io::Result<Response> {
+    let size = tokio::fs::metadata(file).await?.len();
+    if etag_matches(headers, tag) {
+        return Ok(Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, tag)
+            .header(header::CACHE_CONTROL, cache)
+            .body(Body::empty())
+            .expect("response"));
+    }
+    let (mut start, mut end, mut status) = (0u64, size.saturating_sub(1), StatusCode::OK);
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let if_range = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok());
+    let mut content_range = None;
+    if let Some(range) = range.filter(|_| if_range.is_none_or(|r| r == tag)) {
+        let invalid = || {
+            Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                .body(Body::empty())
+                .expect("response")
+        };
+        let Some(spec) = range.strip_prefix("bytes=") else {
+            return Ok(invalid());
+        };
+        let Some((from, to)) = spec.split_once('-') else {
+            return Ok(invalid());
+        };
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(from) || !digits(to) || (from.is_empty() && to.is_empty()) || size == 0 {
+            return Ok(invalid());
+        }
+        if from.is_empty() {
+            let Ok(suffix) = to.parse::<u64>() else {
+                return Ok(invalid());
+            };
+            if suffix == 0 {
+                return Ok(invalid());
+            }
+            start = size.saturating_sub(suffix);
+        } else {
+            let Ok(s) = from.parse::<u64>() else {
+                return Ok(invalid());
+            };
+            start = s;
+            if !to.is_empty() {
+                let Ok(e) = to.parse::<u64>() else {
+                    return Ok(invalid());
+                };
+                end = end.min(e);
+            }
+        }
+        if start > end || start >= size {
+            return Ok(invalid());
+        }
+        status = StatusCode::PARTIAL_CONTENT;
+        content_range = Some(format!("bytes {start}-{end}/{size}"));
+    }
+    let length = if size == 0 { 0 } else { end - start + 1 };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ETAG, tag)
+        .header(header::CACHE_CONTROL, cache)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header("x-content-type-options", "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
+        .header(header::CONTENT_LENGTH, length);
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    if *method == Method::HEAD || size == 0 {
+        return Ok(builder.body(Body::empty()).expect("response"));
+    }
+    let mut f = tokio::fs::File::open(file).await?;
+    f.seek(std::io::SeekFrom::Start(start)).await?;
+    let stream = ReaderStream::with_capacity(f.take(length), STREAM_BUF_SIZE);
+    Ok(builder.body(Body::from_stream(stream)).expect("response"))
 }
 
 /// `encodeURIComponent`, then the characters it leaves that RFC 5987 does not allow.
@@ -435,5 +661,68 @@ mod tests {
     #[test]
     fn filenames_encode_like_the_node_runtime() {
         assert_eq!(encode_filename("a b(1)'.txt"), "a%20b%281%29%27.txt");
+    }
+
+    #[tokio::test]
+    async fn touch_ingest_store_dedup_and_download_caching() {
+        let root = std::env::temp_dir().join(format!("dar-blobs-extra-{}", crate::auth::uuid()));
+        let blobs = Blobs::open(&root).unwrap();
+
+        let d1 = blobs.store_bytes(&b"hello dar"[..]).await.unwrap();
+        let d2 = blobs.store_bytes(&b"hello dar"[..]).await.unwrap();
+        assert_eq!(d1, d2);
+        assert_eq!(blobs.touch(&d1, 9).await.unwrap(), d1);
+        assert_eq!(blobs.touch(&d1, 10).await.unwrap_err().status, 503);
+
+        let src = root.join("stage.bin");
+        std::fs::write(&src, b"ingested blob").unwrap();
+        let d3 = blobs.ingest_file(&src, 13, None).await.unwrap();
+        let d4 = blobs.ingest_file(&src, 13, Some(&d3)).await.unwrap();
+        assert_eq!(d3, d4);
+        assert!(blobs.path(&d3).unwrap().exists());
+        assert_eq!(
+            std::fs::read(blobs.path(&d3).unwrap()).unwrap(),
+            b"ingested blob"
+        );
+
+        let entry = BlobFile {
+            id: "file-1".into(),
+            name: "photo.png".into(),
+            blob_id: d1.clone(),
+            size: 9.0,
+            media_type: "image/png".into(),
+            revision: 3,
+            locked: false,
+        };
+        let resp = blobs
+            .download(&Method::GET, &HeaderMap::new(), &entry, true)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-cache");
+        let etag = resp.headers()[header::ETAG].to_str().unwrap().to_owned();
+
+        let mut cond = HeaderMap::new();
+        cond.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let resp304 = blobs
+            .download(&Method::GET, &cond, &entry, true)
+            .await
+            .unwrap();
+        assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+
+        let locked = BlobFile {
+            locked: true,
+            ..entry
+        };
+        let resp_locked = blobs
+            .download(&Method::GET, &HeaderMap::new(), &locked, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_locked.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

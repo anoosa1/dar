@@ -325,7 +325,7 @@ pub async fn handle_http(
             let (info, file) = agent
                 .attachment(session_id, user_id, thread_id, att_id)
                 .await?;
-            let stream = ReaderStream::new(file);
+            let stream = ReaderStream::with_capacity(file, crate::blobs::STREAM_BUF_SIZE);
             let mut resp = Response::new(Body::from_stream(stream));
             *resp.status_mut() = StatusCode::OK;
             let h = resp.headers_mut();

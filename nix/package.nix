@@ -132,6 +132,7 @@ let
     src = workspaceSource;
     cargoLock.lockFile = ../Cargo.lock;
     preBuild = prepareWorkspace;
+    RUSTFLAGS = "-C strip=symbols";
     cargoBuildFlags = [ "-p" "dar-runtime" ];
     cargoTestFlags = [ "-p" "dar-runtime" "-p" "dar-oidc" "-p" "dar-dav" ];
     nativeCheckInputs = [ git gzip ];

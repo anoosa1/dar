@@ -102,8 +102,22 @@ pub fn FilePreview(
     });
     if kind == Some("text") {
         let source = source.clone();
+        let controller = web_sys::AbortController::new().expect("AbortController");
+        let signal = controller.signal();
+        let abort_handle = send_wrapper::SendWrapper::new(controller);
+        on_cleanup(move || {
+            abort_handle.take().abort();
+        });
         spawn_local(async move {
-            match api::fetch(&source, Default::default()).await {
+            match api::fetch(
+                &source,
+                api::Req {
+                    signal: Some(signal),
+                    ..Default::default()
+                },
+            )
+            .await
+            {
                 Ok(response) if response.ok() => match response.text() {
                     Ok(promise) => match wasm_bindgen_futures::JsFuture::from(promise).await {
                         Ok(value) => {
@@ -122,7 +136,27 @@ pub fn FilePreview(
                 }
             }
         });
+    } else if kind == Some("image")
+        && let Some(ref next_entry) = next
+        && preview_kind(next_entry) == Some("image")
+        && let Ok(img) = web_sys::HtmlImageElement::new()
+    {
+        let prefetch_url = if next_entry.media_type == "image/gif" {
+            format!(
+                "/api/v1/files/{}/content?preview=1&v={}",
+                next_entry.id, next_entry.revision
+            )
+        } else {
+            format!(
+                "/api/v1/files/{}/thumbnail?size=m&v={}",
+                next_entry.id, next_entry.revision
+            )
+        };
+        img.set_src(&prefetch_url);
     }
+    let is_gif = entry.media_type == "image/gif";
+    let thumb_source = format!("/api/v1/files/{}/thumbnail?size=m&v={}", entry.id, entry.revision);
+    let use_original = RwSignal::new(is_gif);
     let label = file_type_label(&entry.kind, &entry.name, &entry.media_type);
     let (tile_kind, tile_name, tile_media) = (
         entry.kind.clone(),
@@ -175,20 +209,43 @@ pub fn FilePreview(
                 return unavailable.with_value(|u| u(failed.get())).into_any();
             }
             if kind == Some("pdf") {
-                return view! { <crate::books::PdfView url=pdf_url.clone() label=format!("PDF {}", name) class_name="file-preview-document" on_error=Callback::new(move |_| failed.set(true))/> }.into_any();
+                return view! { <crate::lazy_apps::LoadPdfView url=pdf_url.clone() label=format!("PDF {}", name) class_name="file-preview-document" on_error=Callback::new(move |_| failed.set(true))/> }.into_any();
             }
             match kind {
-                Some("image") => view! {
-                    <div class=move || format!("file-preview-image-wrap {}", zoom_class(zoom.get()))>
-                        <img src=source.clone() alt=name.clone() on:error=move |_| failed.set(true)/>
-                    </div>
-                    <div class="file-preview-zoom" role="group" aria-label="Image zoom">
-                        <button type="button" class="icon-button" aria-label="Zoom out" title="Zoom out (-)" disabled=move || zoom.get() == 50 on:click=move |_| zoom_out()>"−"</button>
-                        <span class="file-preview-zoom-value">{move || match zoom.get() { 0 => "Fit".to_owned(), v => format!("{v}%") }}</span>
-                        <button type="button" class="icon-button" aria-label="Zoom in" title="Zoom in (+)" disabled=move || zoom.get() == 200 on:click=move |_| zoom_in()><Icon name="plus"/></button>
-                        <button type="button" class="text-button" aria-label="Fit to window" disabled=move || zoom.get() == 0 on:click=move |_| zoom.set(0)>"Fit"</button>
-                    </div>
-                }.into_any(),
+                Some("image") => {
+                    let image_src = {
+                        let source = source.clone();
+                        let thumb_source = thumb_source.clone();
+                        move || {
+                            if use_original.get() || zoom.get() > 0 {
+                                source.clone()
+                            } else {
+                                thumb_source.clone()
+                            }
+                        }
+                    };
+                    view! {
+                        <div class=move || format!("file-preview-image-wrap {}", zoom_class(zoom.get()))>
+                            <img
+                                src=image_src
+                                alt=name.clone()
+                                on:error=move |_| {
+                                    if !use_original.get_untracked() {
+                                        use_original.set(true);
+                                    } else {
+                                        failed.set(true);
+                                    }
+                                }
+                            />
+                        </div>
+                        <div class="file-preview-zoom" role="group" aria-label="Image zoom">
+                            <button type="button" class="icon-button" aria-label="Zoom out" title="Zoom out (-)" disabled=move || zoom.get() == 50 on:click=move |_| zoom_out()>"−"</button>
+                            <span class="file-preview-zoom-value">{move || match zoom.get() { 0 => "Fit".to_owned(), v => format!("{v}%") }}</span>
+                            <button type="button" class="icon-button" aria-label="Zoom in" title="Zoom in (+)" disabled=move || zoom.get() == 200 on:click=move |_| zoom_in()><Icon name="plus"/></button>
+                            <button type="button" class="text-button" aria-label="Fit to window" disabled=move || zoom.get() == 0 on:click=move |_| zoom.set(0)>"Fit"</button>
+                        </div>
+                    }.into_any()
+                }
                 Some("video") => view! { <video src=source.clone() controls playsinline preload="metadata" aria-label=name.clone() on:error=move |_| failed.set(true)></video> }.into_any(),
                 Some("audio") => view! { <div class="file-preview-audio">{audio_tile(true)}<audio src=source.clone() controls preload="metadata" aria-label=name.clone() on:error=move |_| failed.set(true)></audio></div> }.into_any(),
                 _ => match text.get() {

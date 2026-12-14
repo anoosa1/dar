@@ -1,14 +1,10 @@
 //! Books domain models, filtering/sorting/series grouping, URL state, and upload helpers.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
-use std::rc::Rc;
 
 use js_sys::{Function, Promise, Reflect};
 use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -708,59 +704,7 @@ pub async fn upload_blob_xhr(
     file: &web_sys::File,
     on_progress: impl Fn(f64) + 'static,
 ) -> Result<(), String> {
-    let xhr = web_sys::XmlHttpRequest::new().map_err(|_| "The upload failed.".to_owned())?;
-    let (sender, receiver) = futures::channel::oneshot::channel::<Result<(), String>>();
-    let sender = Rc::new(RefCell::new(Some(sender)));
-    let finish = {
-        let sender = sender.clone();
-        move |res: Result<(), String>| {
-            if let Some(s) = sender.borrow_mut().take() {
-                let _ = s.send(res);
-            }
-        }
-    };
-    let _ = xhr.open("PUT", url);
-    let _ = xhr.set_request_header("x-csrf-token", csrf);
-    let progress_cb =
-        Closure::<dyn FnMut(web_sys::ProgressEvent)>::new(move |e: web_sys::ProgressEvent| {
-            let ratio = if e.total() > 0.0 {
-                e.loaded() / e.total()
-            } else {
-                0.0
-            };
-            on_progress(ratio);
-        });
-    if let Ok(upload) = xhr.upload() {
-        upload.set_onprogress(Some(progress_cb.as_ref().unchecked_ref()));
-    }
-    let load_cb = {
-        let (xhr, finish) = (xhr.clone(), finish.clone());
-        Closure::<dyn FnMut()>::new(move || {
-            let status = xhr.status().unwrap_or(0);
-            if status < 300 {
-                finish(Ok(()));
-            } else {
-                let text = xhr.response_text().ok().flatten().unwrap_or_default();
-                let msg = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "The upload failed.".into());
-                finish(Err(msg));
-            }
-        })
-    };
-    let error_cb = {
-        let finish = finish.clone();
-        Closure::<dyn FnMut()>::new(move || {
-            finish(Err("The connection was lost during the upload.".into()));
-        })
-    };
-    xhr.set_onload(Some(load_cb.as_ref().unchecked_ref()));
-    xhr.set_onerror(Some(error_cb.as_ref().unchecked_ref()));
-    let _ = xhr.send_with_opt_blob(Some(file));
-    let result = receiver
+    crate::api::put_file_xhr(url, Some(csrf), file.as_ref(), |_| {}, on_progress)
         .await
-        .unwrap_or_else(|_| Err("The upload failed.".into()));
-    drop((progress_cb, load_cb, error_cb));
-    result
+        .map(|_| ())
 }

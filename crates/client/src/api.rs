@@ -236,3 +236,101 @@ fn note_pim_revision(url: &str, response: &web_sys::Response) {
 pub fn loaded_pim_revision() -> f64 {
     PIM_REVISION.with(|r| r.get())
 }
+
+/// Uploads `blob` via `XMLHttpRequest` PUT with throttled progress callbacks, returning the
+/// response body on 2xx or a user-facing error message.
+pub async fn put_file_xhr(
+    url: &str,
+    csrf: Option<&str>,
+    blob: &web_sys::Blob,
+    on_xhr: impl FnOnce(web_sys::XmlHttpRequest),
+    on_progress: impl Fn(f64) + 'static,
+) -> Result<String, String> {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use wasm_bindgen::closure::Closure;
+
+    let xhr = web_sys::XmlHttpRequest::new()
+        .map_err(|_| "The upload could not be completed.".to_owned())?;
+    let (sender, receiver) = futures::channel::oneshot::channel::<Result<String, String>>();
+    let sender = Rc::new(RefCell::new(Some(sender)));
+    let finish = {
+        let sender = sender.clone();
+        move |result: Result<String, String>| {
+            if let Some(s) = sender.borrow_mut().take() {
+                let _ = s.send(result);
+            }
+        }
+    };
+    let _ = xhr.open("PUT", url);
+    if let Some(token) = csrf {
+        let _ = xhr.set_request_header("x-csrf-token", token);
+    }
+    let last_p = Cell::new(-1.0f64);
+    let last_ms = Cell::new(0.0f64);
+    let on_progress =
+        Closure::<dyn FnMut(web_sys::ProgressEvent)>::new(move |e: web_sys::ProgressEvent| {
+            let p = if e.length_computable() && e.total() > 0.0 {
+                (e.loaded() / e.total()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let now = js_sys::Date::now();
+            if p <= 0.0
+                || p >= 1.0
+                || (p - last_p.get()).abs() >= 0.02
+                || now - last_ms.get() >= 80.0
+            {
+                last_p.set(p);
+                last_ms.set(now);
+                on_progress(p);
+            }
+        });
+    if let Ok(upload) = xhr.upload() {
+        upload.set_onprogress(Some(on_progress.as_ref().unchecked_ref()));
+    }
+    let on_load = {
+        let (xhr, finish) = (xhr.clone(), finish.clone());
+        Closure::<dyn FnMut()>::new(move || {
+            let status = xhr.status().unwrap_or(0);
+            let text = xhr.response_text().ok().flatten().unwrap_or_default();
+            if (200..300).contains(&status) {
+                finish(Ok(text));
+            } else {
+                let message = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "The upload could not be completed.".to_owned());
+                finish(Err(message));
+            }
+        })
+    };
+    let on_error = {
+        let finish = finish.clone();
+        Closure::<dyn FnMut()>::new(move || {
+            finish(Err(
+                "The connection was interrupted. Try the upload again.".to_owned(),
+            ));
+        })
+    };
+    let on_abort = {
+        let finish = finish.clone();
+        Closure::<dyn FnMut()>::new(move || finish(Err("Upload cancelled.".to_owned())))
+    };
+    xhr.set_onload(Some(on_load.as_ref().unchecked_ref()));
+    xhr.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    xhr.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+    on_xhr(xhr.clone());
+    let _ = xhr.send_with_opt_blob(Some(blob));
+    let result = receiver
+        .await
+        .unwrap_or_else(|_| Err("Upload cancelled.".to_owned()));
+    xhr.set_onload(None);
+    xhr.set_onerror(None);
+    xhr.set_onabort(None);
+    if let Ok(upload) = xhr.upload() {
+        upload.set_onprogress(None);
+    }
+    drop((on_progress, on_load, on_error, on_abort));
+    result
+}

@@ -14,8 +14,8 @@ pub mod xml;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::{Body, Bytes};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -206,12 +206,15 @@ pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+const FILES_CONTROL_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const PIM_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
 async fn handle(
     State(dav): State<Dav>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let path = uri.path().to_owned();
     if matches!(
@@ -224,13 +227,28 @@ async fn handle(
         )
             .into_response();
     }
+    let is_files = path.starts_with("/dav/files/") || path == "/dav/files";
+    if is_files && method == Method::PUT {
+        return files::handle_put(&dav, method, path, headers, body)
+            .await
+            .unwrap_or_else(IntoResponse::into_response);
+    }
+    let limit = if is_files {
+        FILES_CONTROL_BODY_LIMIT
+    } else {
+        PIM_BODY_LIMIT
+    };
+    let body = match axum::body::to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => return DavError::new(413, "uploadTooLarge").into_response(),
+    };
     let request = Request {
         method,
         path,
         headers,
         body,
     };
-    let result = if request.path.starts_with("/dav/files/") || request.path == "/dav/files" {
+    let result = if is_files {
         files::handle(&dav, request).await
     } else {
         pim::handle(&dav, request).await
@@ -246,7 +264,5 @@ pub fn router(dav: Dav) -> Router {
         .route("/dav/{*rest}", any(handle))
         .route("/.well-known/carddav", any(handle))
         .route("/.well-known/caldav", any(handle))
-        // Uploads are buffered in this prototype; Dar streams them to the blob store.
-        .layer(DefaultBodyLimit::max(256 * 1024 * 1024))
         .with_state(dav)
 }

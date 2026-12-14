@@ -8,13 +8,14 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::Datelike;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{Notify, watch};
@@ -720,7 +721,8 @@ async fn import_asset(
             .await
             .map_err(|e| ImportErr::Other(e.to_string()))?;
         let mut sha1 = Sha1::default();
-        let mut buf = vec![0u8; 1 << 20];
+        let mut sha256 = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
         let mut size = 0u64;
         loop {
             let n = f
@@ -737,11 +739,14 @@ async fn import_asset(
                 )));
             }
             sha1.update(&buf[..n]);
+            sha256.update(&buf[..n]);
         }
         drop(f);
         let sha1_b64 = sha1_hex_to_base64(&sha1.hex());
+        let sha256_hex = crate::blobs::hex_sha256(&sha256.finalize());
 
-        let ym_re = Regex::new(r"^(\d{4})-(\d{2})").expect("regex");
+        static YM_RE: OnceLock<Regex> = OnceLock::new();
+        let ym_re = YM_RE.get_or_init(|| Regex::new(r"^(\d{4})-(\d{2})").expect("regex"));
         let now = chrono::Utc::now();
         let (year, month) = ym_re
             .captures(&asset.file_created_at)
@@ -775,12 +780,9 @@ async fn import_asset(
             return Ok((dup.to_owned(), 0));
         }
         let upload_id = begun.get("id").and_then(Value::as_str).unwrap_or("");
-        let f = tokio::fs::File::open(&file_path)
-            .await
-            .map_err(|e| ImportErr::Other(e.to_string()))?;
         let digest = inner
             .blobs
-            .receive(tokio_util::io::ReaderStream::new(f), size)
+            .ingest_file(&file_path, size, Some(&sha256_hex))
             .await
             .map_err(ImportErr::App)?;
         let mut finish_arg = json!({

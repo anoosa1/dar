@@ -90,7 +90,7 @@ pub fn build(profile: Profile) -> Result {
             ])
             .env(
                 "RUSTFLAGS",
-                format!("{flags}--cfg=erase_components -C link-args=--emit-relocs"),
+                format!("{flags}--cfg=erase_components -C link-args=--emit-relocs -C target-feature=+bulk-memory,+mutable-globals,+nontrapping-fptoint,+sign-ext"),
             ))
     })?;
     step(&format!("pdf worker (wasm32, {wasm_profile})"), || {
@@ -156,7 +156,7 @@ pub fn build(profile: Profile) -> Result {
         .map(PathBuf::from)
         .unwrap_or_else(|| repo.join("sdk/dist"));
     let styles = repo.join("crates/client/styles");
-    let stylesheet = stylesheet(&styles)?;
+    let stylesheet = stylesheet(&styles, profile == Profile::Release)?;
     // Everything the dist is made from; an unchanged stamp skips the post-processing.
     let mut inputs = hash::Sha256::default();
     inputs.update(io(hash::file(&wasm), wasm.display())?.as_bytes());
@@ -170,7 +170,7 @@ pub fn build(profile: Profile) -> Result {
         inputs.update(file.to_string_lossy().as_bytes());
         inputs.update(hash::file(&file).unwrap_or_default().as_bytes());
     }
-    inputs.update(format!("{profile:?} 6").as_bytes());
+    inputs.update(format!("{profile:?} 7").as_bytes());
     let stamp = hash::hex(&inputs.finish());
     let out = client_dist(profile);
     if std::fs::read_to_string(out.join(".dar-inputs")).is_ok_and(|s| s == stamp)
@@ -194,7 +194,7 @@ pub fn build(profile: Profile) -> Result {
 }
 
 /// Dar's stylesheets concatenated in the cascade order of `styles/order.txt`.
-fn stylesheet(styles: &Path) -> Result<String> {
+fn stylesheet(styles: &Path, minify: bool) -> Result<String> {
     let order = io(
         std::fs::read_to_string(styles.join("order.txt")),
         "styles/order.txt",
@@ -211,7 +211,185 @@ fn stylesheet(styles: &Path) -> Result<String> {
         )?);
         css.push('\n');
     }
-    Ok(css)
+    if minify {
+        Ok(minify_css(&css))
+    } else {
+        Ok(css)
+    }
+}
+
+/// Strips CSS comments and redundant whitespace while preserving strings, `url(...)`, `calc()`
+/// operator spacing, descendant pseudo-class spaces (`a :hover`), and `@media` spacing.
+fn minify_css(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut pending_space = false;
+
+    let trim_trailing_space = |out: &mut Vec<u8>| {
+        while out.last() == Some(&b' ') {
+            out.pop();
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Strip /* ... */ comments outside strings and url(...).
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            if !out.is_empty()
+                && !matches!(
+                    out.last(),
+                    Some(b'{' | b'}' | b';' | b',' | b'>' | b'~' | b':' | b' ')
+                )
+            {
+                pending_space = true;
+            }
+            continue;
+        }
+        // Preserve quoted strings verbatim.
+        if b == b'"' || b == b'\'' {
+            if pending_space && !out.is_empty() {
+                out.push(b' ');
+            }
+            pending_space = false;
+            let quote = b;
+            out.push(b);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c);
+                i += 1;
+                if c == b'\\' && i < bytes.len() {
+                    out.push(bytes[i]);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Collapse ASCII whitespace runs.
+        if b.is_ascii_whitespace() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if !out.is_empty()
+                && !matches!(out.last(), Some(b'{' | b'}' | b';' | b',' | b'>' | b'~' | b':'))
+            {
+                pending_space = true;
+            }
+            continue;
+        }
+        // Preserve url(...) bodies (trimming outer whitespace inside parens only).
+        let is_url_start = (b == b'u' || b == b'U')
+            && (i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && bytes[i - 1] != b'-'
+                    && bytes[i - 1] != b'_'))
+            && bytes
+                .get(i..i + 4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"url("));
+        if is_url_start {
+            if pending_space && !out.is_empty() {
+                out.push(b' ');
+            }
+            pending_space = false;
+            out.extend_from_slice(&bytes[i..i + 4]);
+            i += 4;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'"' || c == b'\'' {
+                    let quote = c;
+                    out.push(c);
+                    i += 1;
+                    while i < bytes.len() {
+                        let qc = bytes[i];
+                        out.push(qc);
+                        i += 1;
+                        if qc == b'\\' && i < bytes.len() {
+                            out.push(bytes[i]);
+                            i += 1;
+                        } else if qc == quote {
+                            break;
+                        }
+                    }
+                } else if c == b')' {
+                    trim_trailing_space(&mut out);
+                    out.push(b')');
+                    i += 1;
+                    break;
+                } else if c == b'\\' && i + 1 < bytes.len() {
+                    out.push(c);
+                    out.push(bytes[i + 1]);
+                    i += 2;
+                } else if c.is_ascii_whitespace() {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if bytes.get(i) != Some(&b')') {
+                        out.push(b' ');
+                    }
+                } else {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Trim whitespace around block and list separators; drop trailing `;` before `}`.
+        if matches!(b, b'{' | b'}' | b';' | b',' | b'>' | b'~') {
+            pending_space = false;
+            trim_trailing_space(&mut out);
+            if b == b'}' && out.last() == Some(&b';') {
+                out.pop();
+            }
+            if b == b';' && matches!(out.last(), Some(b';' | b'{')) {
+                i += 1;
+                continue;
+            }
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        // Keep space *before* `:` (`a :hover` vs `a:hover`), trim whitespace *after* `:` unless `;`.
+        if b == b':' {
+            if pending_space && !out.is_empty() {
+                out.push(b' ');
+            }
+            pending_space = false;
+            out.push(b':');
+            i += 1;
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > i && matches!(bytes.get(j), Some(b';' | b'}')) {
+                // Preserve a single token space for empty custom-property values (`--x: ;`).
+                out.push(b' ');
+                out.push(bytes[j]);
+                i = j + 1;
+            } else {
+                i = j;
+            }
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(b' ');
+        }
+        pending_space = false;
+        out.push(b);
+        i += 1;
+    }
+    trim_trailing_space(&mut out);
+    String::from_utf8(out).expect("minified CSS stays valid UTF-8")
 }
 
 /// Files under `dir`, sorted, as paths.
@@ -329,6 +507,8 @@ fn assemble(
             run(Command::new("wasm-opt")
                 .args([
                     "-Oz",
+                    "--converge",
+                    "--merge-similar-functions",
                     "--strip-debug",
                     "--strip-producers",
                     "--low-memory-unused",
@@ -472,4 +652,40 @@ fn parallel(items: &[PathBuf], work: impl Fn(&Path) -> Result + Sync) -> Result 
         }
     });
     failure.into_inner().unwrap().map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::minify_css;
+
+    #[test]
+    fn css_minifier_preserves_semantics_and_strips_bloat() {
+        let src = r#"
+            /* header comment */
+            .card :hover, .card:focus-within {
+                --empty: ;
+                color: var(--fg, #fff); /* inline */
+                width: calc(100% - 16px);
+                content: "a /* not comment */ b";
+                background-image: url( /icons/a.svg?x=1 );
+                --end-empty: ;
+            }
+            @media (min-width: 720px) and (max-width: 1200px) {
+                .grid > .item { gap: 8px; }
+            }
+        "#;
+        let out = minify_css(src);
+        assert!(!out.contains("header comment"));
+        assert!(!out.contains("inline"));
+        assert!(out.contains(".card :hover,.card:focus-within{"));
+        assert!(out.contains("--empty: ;"));
+        assert!(out.contains("color:var(--fg,#fff);"));
+        assert!(out.contains("width:calc(100% - 16px);"));
+        assert!(out.contains(r#"content:"a /* not comment */ b";"#));
+        assert!(out.contains("background-image:url(/icons/a.svg?x=1);"));
+        assert!(out.contains("--end-empty: }"));
+        assert!(!out.contains(";;"));
+        assert!(!out.contains(";}"));
+        assert!(out.contains("@media (min-width:720px) and (max-width:1200px){.grid>.item{gap:8px}}"));
+    }
 }

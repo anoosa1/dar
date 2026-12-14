@@ -437,81 +437,99 @@ pub fn BooksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         let file_vec: Vec<web_sys::File> = (0..len).filter_map(|i| files.get(i)).collect();
         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
         spawn_local(async move {
+            let mut work = Vec::new();
+            let mut initial = Vec::with_capacity(file_vec.len());
             for file in file_vec {
                 let raw_name = file.name();
                 let id = crate::random_uuid();
                 let Some(format) = book_format(&raw_name) else {
-                    let _ = transfers.try_update(|t| {
-                        t.push(BookTransfer {
-                            id,
-                            name: raw_name,
-                            progress: 0.0,
-                            status: "error",
-                            message: Some(
-                                "Books opens EPUB, PDF and comic archives (CBZ, CBR, CB7, CBT)."
-                                    .into(),
-                            ),
-                        });
+                    initial.push(BookTransfer {
+                        id,
+                        name: raw_name,
+                        progress: 0.0,
+                        status: "error",
+                        message: Some(
+                            "Books opens EPUB, PDF and comic archives (CBZ, CBR, CB7, CBT)."
+                                .into(),
+                        ),
                     });
                     continue;
                 };
                 let name = dedupe_filename(&raw_name, &taken);
                 taken.insert(name.to_lowercase());
-                let _ = transfers.try_update(|t| {
-                    t.push(BookTransfer {
-                        id: id.clone(),
-                        name: name.clone(),
-                        progress: 0.0,
-                        status: "uploading",
-                        message: None,
-                    });
+                initial.push(BookTransfer {
+                    id: id.clone(),
+                    name: name.clone(),
+                    progress: 0.0,
+                    status: "uploading",
+                    message: None,
                 });
-                let body = json!({
-                    "name": name,
-                    "parentId": parent_id,
-                    "size": file.size(),
-                    "mediaType": media_type(format),
-                });
-                let res = async {
-                    let reservation: UploadReservation =
-                        api::send("/api/v1/files/uploads", "POST", Some(body), &csrf)
-                            .await
-                            .map_err(|e| e.message)?;
-                    let tid = id.clone();
-                    upload_blob_xhr(
-                        &format!("/api/v1/files/uploads/{}", reservation.id),
-                        &csrf,
-                        &file,
-                        move |p| {
-                            let _ = transfers.try_update(|t| {
-                                if let Some(item) = t.iter_mut().find(|x| x.id == tid) {
-                                    item.progress = p;
-                                }
-                            });
-                        },
-                    )
-                    .await
-                }
-                .await;
-                match res {
-                    Ok(()) => {
-                        let _ = transfers.try_update(|t| {
-                            if let Some(item) = t.iter_mut().find(|x| x.id == id) {
-                                item.progress = 1.0;
-                                item.status = "complete";
-                            }
-                        });
-                    }
-                    Err(msg) => {
-                        let _ = transfers.try_update(|t| {
-                            if let Some(item) = t.iter_mut().find(|x| x.id == id) {
-                                item.status = "error";
-                                item.message = Some(msg);
-                            }
-                        });
-                    }
-                }
+                work.push((id, name, format, file));
             }
+            let _ = transfers.try_update(|t| t.extend(initial));
+            let workers = 4.min(work.len());
+            let queue = std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::VecDeque::from(work),
+            ));
+            futures::future::join_all((0..workers).map(|_| {
+                let queue = queue.clone();
+                let csrf = csrf.clone();
+                let parent_id = parent_id.clone();
+                async move {
+                    loop {
+                        let next = queue.borrow_mut().pop_front();
+                        let Some((id, name, format, file)) = next else {
+                            break;
+                        };
+                        let body = json!({
+                            "name": name,
+                            "parentId": parent_id,
+                            "size": file.size(),
+                            "mediaType": media_type(format),
+                        });
+                        let res = async {
+                            let reservation: UploadReservation =
+                                api::send("/api/v1/files/uploads", "POST", Some(body), &csrf)
+                                    .await
+                                    .map_err(|e| e.message)?;
+                            let tid = id.clone();
+                            upload_blob_xhr(
+                                &format!("/api/v1/files/uploads/{}", reservation.id),
+                                &csrf,
+                                &file,
+                                move |p| {
+                                    let _ = transfers.try_update(|t| {
+                                        if let Some(item) = t.iter_mut().find(|x| x.id == tid) {
+                                            item.progress = p;
+                                        }
+                                    });
+                                },
+                            )
+                            .await
+                        }
+                        .await;
+                        match res {
+                            Ok(()) => {
+                                let _ = transfers.try_update(|t| {
+                                    if let Some(item) = t.iter_mut().find(|x| x.id == id) {
+                                        item.progress = 1.0;
+                                        item.status = "complete";
+                                    }
+                                });
+                            }
+                            Err(msg) => {
+                                let _ = transfers.try_update(|t| {
+                                    if let Some(item) = t.iter_mut().find(|x| x.id == id) {
+                                        item.status = "error";
+                                        item.message = Some(msg);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }))
+            .await;
             let _ = reload.try_update(|n| *n += 1);
         });
     });
