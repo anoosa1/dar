@@ -33,10 +33,12 @@ mod codex;
 mod contacts_layout_browser;
 mod dav;
 mod davx5;
+mod desktop;
 mod files;
 mod gc;
 mod git;
 mod git_app;
+mod git_native;
 mod git_browser;
 mod git_interop;
 mod git_tracker;
@@ -77,6 +79,8 @@ mod restart;
 mod shared_ui_browser;
 mod smoke;
 mod themed_controls_browser;
+mod torrents;
+mod torrents_browser;
 mod twilight_browser;
 mod ui_settings;
 mod upload_timeout;
@@ -88,10 +92,13 @@ pub const SUITES: &[Suite] = &[
     // Long-running first (times from the sequential Node runs).
     twilight_browser::SUITE,
     upload_timeout::SUITE,
+    torrents::SUITE,
+    torrents_browser::SUITE,
     codex::SUITE,
     mail_browser::SUITE,
     photos_immich::SUITE,
     restart::SUITE,
+    desktop::SUITE,
     chat::SUITE,
     chat_discord::SUITE,
     shared_ui_browser::SUITE,
@@ -123,6 +130,7 @@ pub const SUITES: &[Suite] = &[
     git_tracker::SUITE,
     git::SUITE,
     git_app::SUITE,
+    git_native::SUITE,
     git_browser::SUITE,
     git_tracker_browser::SUITE,
     history::SUITE,

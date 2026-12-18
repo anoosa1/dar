@@ -5,6 +5,10 @@ work. The same interaction must behave the same way everywhere; reuse the shared
 implementation instead of writing an app-specific version. Newer explicit
 maintainer decisions win; update this guide when they change.
 
+The [Linux launchers](desktop.md#notes-and-launchers) open each app's existing
+workspace in the browser. Notes uses the selected focused workspace and the
+shared Markdown model. Desktop Files credentials stay with the user service.
+
 ## Frame (Full-canvas frame & Direction A app menu)
 
 Built from `crates/client/styles/frame.css` and `WorkspaceHeader` / `AllAppsSwitcher` / `WorkspaceAccount` (`shell.rs`). Every app occupies the full viewport width with no permanent left app rail or mobile bottom bar.
@@ -389,7 +393,13 @@ Selected from [settings mock B](spacetimedb/settings-revamp-mock-b.html) over
   history is a repository. Sidebar views (Overview, Repositories, Pull requests, Agent branches),
   owned and shared repositories, and a compact HTTPS & keys trigger at the bottom; New repository
   (right pane) creates a folder with a README and first commit, or keeps history on an existing
-  folder. Overview: a year of commits per day with Git/Dar/Agent source mix, conditional Needs
+  folder. In the isolated pilot, the same selector offers Native Git for a new empty
+  repository. Files uses its table for read-only browsing of main, with Refresh and
+  Open in Git. The History pane keeps the clone card and omits Stop tracking.
+  On an owner-approved storage switch, an open Files subfolder returns to the
+  repository. The text editor keeps unsaved content and the tab's recovery draft.
+  Consent and the private archive use the [owner API](git.md#owner-choice).
+  Overview: a year of commits per day with Git/Dar/Agent source mix, conditional Needs
   attention cards, filterable/sortable repository cards (with PR/issue counts and 12-week
   sparks), and clickable recent commits. A repository has a header (mark, name, Files path,
   Clone menu with alias and permanent addresses, ZIP, bundle and app password links) and Code
@@ -420,6 +430,20 @@ Selected from [settings mock B](spacetimedb/settings-revamp-mock-b.html) over
   with saved `chatDensity`, `chatSendKey`, `chatFormatMarkdown` and `chatShowEmoji` preferences.
   Right inspector sheet splits into `Overview`, `Media` and `Members` tabs (`bellOff` mute mark,
   fixed circular member avatars). See [Chat](chat.md).
+- **Torrents:** [mockup](spacetimedb/torrents-mock.html). Optional built-in BitTorrent workspace
+  inside the shared full-canvas frame that downloads into staging and commits finished files
+  zero-copy into Files. Sidebar with `+ Add torrent` tonal button, status views (`All`,
+  `Downloading`, `Seeding`, `Completed`, `Paused`, `Errors`), live speed / Alt-speed card and
+  account quota meter; middle sheet with sortable transfer rows, piece-map strip and bulk
+  selection bar; right details inspector (`Overview`, `Files`, `Trackers`, `Peers`) that expands
+  (`⤢`) into a Full-Stage File Explorer mirroring Git's full-stage layout. The shared virtualized
+  file tree (`34px` desktop / `44px` phone rows, O(1) mounted DOM) powers the inspector, the
+  Full-Stage File Explorer (with collapsible left Folder Rail), the split Add `.torrent`
+  pre-download picker and the full-bleed phone view: contiguous DFS folder indexing enables
+  instant tri-state checkboxes, `Only` subtree isolation, category chips (`Video`, `Audio`,
+  `Subtitles`, `Docs`, `Images`, `Other`), `Tree / Flat / Selected` modes, multi-token +
+  `!exclude` search with `<mark>` highlights, Shift+Click range toggles, and a pinned quota +
+  batched `Apply` / `Discard` footer. See [Torrents](torrents.md).
 - **Agent:** the settings sheet and editing panes sit beside the Agent's sheets
   (which make room), as in other apps; choosing and adding a project both use the
   right pane. Threads on the left, conversation and docked composer in the center,

@@ -150,7 +150,12 @@ pub fn my_files(ctx: &ViewContext) -> Vec<FileEntry> {
                     return false;
                 }
                 if section == "shared_by_me" {
-                    ctx.db.grants().file_id().filter(e.id.as_str()).next().is_some()
+                    ctx.db
+                        .grants()
+                        .file_id()
+                        .filter(e.id.as_str())
+                        .next()
+                        .is_some()
                 } else {
                     ctx.db
                         .public_shares()
@@ -361,6 +366,7 @@ pub fn favorite_entry(
         ctx.db.favorites().id().delete(entry.id.clone());
     }
     touch_folder(ctx, &entry.owner_id, &entry.parent_id);
+    crate::desktop::changed(ctx, &entry.owner_id, &entry.id, "updated");
     Ok(())
 }
 
@@ -401,6 +407,8 @@ pub fn grant_access(
         ctx.db.grants().id().delete(grant.id);
     }
     let list_key = format!("{}/{}/{}", recipient.id, entry.name.to_lowercase(), id);
+    crate::desktop::reset(ctx, &user.id);
+    crate::desktop::reset(ctx, &recipient.id);
     ctx.db.grants().insert(GrantRow {
         id,
         file_id: entry.id.clone(),
@@ -419,17 +427,21 @@ pub fn grant_access(
 pub fn revoke_grant(ctx: &ReducerContext, id: String) -> Res<()> {
     let user = caller(ctx)?;
     let grant = ctx.db.grants().id().find(id.clone()).ok_or("notFound")?;
+    crate::native_git::idle(ctx, &grant.file_id)?;
+    crate::conversion::writable(ctx, &grant.file_id)?;
     if ctx
         .db
         .file_entries()
         .id()
         .find(grant.file_id)
         .map(|e| e.owner_id)
-        != Some(user.id)
+        != Some(user.id.clone())
     {
         return fail("forbidden");
     }
     ctx.db.grants().id().delete(id);
+    crate::desktop::reset(ctx, &user.id);
+    crate::desktop::reset(ctx, &grant.user_id);
     Ok(())
 }
 
@@ -526,6 +538,7 @@ pub fn revoke_public_share(ctx: &ReducerContext, id: String) -> Res<()> {
         .id()
         .find(id.clone())
         .ok_or("forbidden")?;
+    crate::conversion::writable(ctx, &share.file_id)?;
     if ctx
         .db
         .file_entries()
@@ -647,6 +660,7 @@ pub fn files_overview(ctx: &mut ProcedureContext) -> String {
         }
         let mut child_counts: HashMap<String, usize> = HashMap::new();
         let mut tracked_ids: Vec<String> = Vec::new();
+        let mut native_ids = Vec::new();
         let mut shared_ids: Vec<String> = Vec::new();
         let mut trash_parents: HashMap<String, String> = HashMap::new();
         let mut root_folders: Vec<FileEntry> = Vec::new();
@@ -655,6 +669,21 @@ pub fn files_overview(ctx: &mut ProcedureContext) -> String {
         let (mut active_bytes, mut trash_bytes) = (0.0f64, 0.0f64);
         let current_time = now(tx);
 
+        for repo in tx.db.native_repos().iter() {
+            let Some(entry) = tx.db.file_entries().id().find(repo.id.clone()) else {
+                continue;
+            };
+            if entry.owner_id == user.id {
+                if entry.trashed {
+                    trash_bytes += repo.used;
+                } else {
+                    active_bytes += repo.used;
+                }
+            }
+            if access(tx, &entry, &user.id, Unlock::Caller).is_some() {
+                native_ids.push(repo.id);
+            }
+        }
         for entry in &owned {
             if is_locked_root(entry) {
                 continue;
@@ -724,7 +753,13 @@ pub fn files_overview(ctx: &mut ProcedureContext) -> String {
             if entry.kind == "folder" && tx.db.file_repos().id().find(entry.id.clone()).is_some() {
                 tracked_ids.push(entry.id.clone());
             }
-            let has_grant = tx.db.grants().file_id().filter(entry.id.as_str()).next().is_some();
+            let has_grant = tx
+                .db
+                .grants()
+                .file_id()
+                .filter(entry.id.as_str())
+                .next()
+                .is_some();
             let has_link = tx
                 .db
                 .public_shares()
@@ -771,7 +806,9 @@ pub fn files_overview(ctx: &mut ProcedureContext) -> String {
                     .file_entries()
                     .id()
                     .find(g.file_id.clone())
-                    .is_some_and(|e| visible(&e) && access(tx, &e, &user.id, Unlock::Caller).is_some())
+                    .is_some_and(|e| {
+                        visible(&e) && access(tx, &e, &user.id, Unlock::Caller).is_some()
+                    })
             })
             .map(|g| g.file_id)
             .collect::<HashSet<_>>()
@@ -781,6 +818,7 @@ pub fn files_overview(ctx: &mut ProcedureContext) -> String {
             "rootFolders": root_folders_json,
             "folderCounts": child_counts,
             "trackedFolderIds": tracked_ids,
+            "nativeFolderIds": native_ids,
             "sharedIds": shared_ids,
             "trashParents": trash_parents,
             "counts": {
@@ -839,8 +877,7 @@ pub fn service_archive_manifest(
         let mut total_bytes = 0.0f64;
         const MAX_ARCHIVE_FILES: usize = 500;
         const MAX_ARCHIVE_BYTES: f64 = 512.0 * 1024.0 * 1024.0;
-        let unlocked_session =
-            crate::files::unlocked(tx, &user.id, Unlock::Session(&session_id));
+        let unlocked_session = crate::files::unlocked(tx, &user.id, Unlock::Session(&session_id));
         while let Some((entry, rel_path)) = pending.pop() {
             if entry.kind == "folder" {
                 let mut kids = crate::files::children(tx, &entry.owner_id, &entry.id);
@@ -943,8 +980,7 @@ pub fn service_file_picker(
             return fail("invalidInput");
         }
         let (lower, upper) = window_of(&prefix, (!cursor.is_empty()).then_some(cursor.as_str()));
-        let unlocked_session =
-            crate::files::unlocked(tx, &user.id, Unlock::Session(&session_id));
+        let unlocked_session = crate::files::unlocked(tx, &user.id, Unlock::Session(&session_id));
         let (mut items, mut scanned, mut next_cursor) = (Vec::new(), 0, None);
         for row in tx
             .db

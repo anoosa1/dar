@@ -24,6 +24,27 @@ pub fn is_blob_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Media workers get a digest from the module, never a client-supplied path.
+pub(crate) fn media_source(root: &Path, id: &str) -> Result<PathBuf> {
+    if !is_blob_id(id) {
+        return Err(AppError::new("invalidBlobId", 400));
+    }
+    let path = root.join("blobs").join(id);
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Err(AppError::new("contentUnavailable", 503));
+    }
+    Ok(path)
+}
+
+/// Bytes are immutable, but permission to reuse them can change on any request.
+pub(crate) fn private_cache(locked: bool) -> &'static str {
+    if locked {
+        "private, no-store"
+    } else {
+        "private, no-cache"
+    }
+}
+
 pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -97,6 +118,7 @@ pub const GRACE_MS: u128 = 2 * 3_600_000;
 
 #[derive(Clone)]
 pub struct Blobs {
+    pub space: crate::staging::Space,
     directory: PathBuf,
     uploads: PathBuf,
     grace_ms: u128,
@@ -113,6 +135,7 @@ impl Blobs {
         std::fs::create_dir_all(&directory)?;
         std::fs::create_dir_all(&uploads)?;
         Ok(Blobs {
+            space: Default::default(),
             directory,
             uploads,
             grace_ms: GRACE_MS,
@@ -120,7 +143,7 @@ impl Blobs {
         })
     }
 
-    async fn turn(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn turn(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut turns = self.turns.lock().expect("turns");
             turns.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
@@ -140,6 +163,8 @@ impl Blobs {
         let mut entries = tokio::fs::read_dir(&self.uploads).await?;
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
+            // Older Torrent workers prefixed their temporary snapshots.
+            let name = name.strip_prefix("torrent-").unwrap_or(&name);
             let ok = name.strip_suffix(".tmp").is_some_and(|id| {
                 id.len() == 36
                     && id
@@ -397,18 +422,14 @@ impl Blobs {
     ) -> Result<Response> {
         let path = self.path(&entry.blob_id)?;
         let size = entry.size as u64;
-        let meta = tokio::fs::metadata(&path)
+        let meta = tokio::fs::symlink_metadata(&path)
             .await
             .map_err(|_| AppError::new("contentUnavailable", 503))?;
         if !meta.is_file() || meta.len() != size {
             return Err(AppError::new("contentUnavailable", 503));
         }
         let etag = format!("\"{}:{}:{}\"", entry.id, entry.revision, entry.blob_id);
-        let cache = if entry.locked {
-            "private, no-store"
-        } else {
-            "private, no-cache"
-        };
+        let cache = private_cache(entry.locked);
         let inline_types = [
             "image/png",
             "image/jpeg",
@@ -499,7 +520,10 @@ impl Blobs {
         if method == Method::HEAD || size == 0 {
             return Ok(response.body(Body::empty()).expect("response"));
         }
-        let mut file = tokio::fs::File::open(&path)
+        let mut file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
             .await
             .map_err(|_| AppError::new("contentUnavailable", 503))?;
         file.seek(std::io::SeekFrom::Start(start))
@@ -519,7 +543,11 @@ pub(crate) async fn send_local_file(
     tag: &str,
     cache: &str,
 ) -> std::io::Result<Response> {
-    let size = tokio::fs::metadata(file).await?.len();
+    let meta = tokio::fs::symlink_metadata(file).await?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("Expected a regular file."));
+    }
+    let size = meta.len();
     if etag_matches(headers, tag) {
         return Ok(Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -592,7 +620,11 @@ pub(crate) async fn send_local_file(
     if *method == Method::HEAD || size == 0 {
         return Ok(builder.body(Body::empty()).expect("response"));
     }
-    let mut f = tokio::fs::File::open(file).await?;
+    let mut f = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(file)
+        .await?;
     f.seek(std::io::SeekFrom::Start(start)).await?;
     let stream = ReaderStream::with_capacity(f.take(length), STREAM_BUF_SIZE);
     Ok(builder.body(Body::from_stream(stream)).expect("response"))

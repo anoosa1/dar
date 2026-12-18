@@ -1,0 +1,988 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dar Torrents — Zero-Lag File Tree Explorer &amp; Workspace Mockup</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans, 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--foreground, #faeaf3);
+  background: var(--background, #1c0c17);
+  -webkit-font-smoothing: antialiased;
+}
+.page { max-width: 1180px; margin: 0 auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.mock-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.mock-group { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.mock-meta { font-size: 11px; color: #b89eb4; font-variant-numeric: tabular-nums; }
+.mock-btn {
+  appearance: none;
+  border: 1px solid rgba(186,150,178,.28);
+  background: rgba(115,57,111,.12);
+  color: #cfb4ca;
+  font: 550 11px/1 inherit;
+  padding: 6px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.mock-btn:hover { color: #faeaf3; background: rgba(115,57,111,.24); }
+.mock-btn.active { background: #73396f; color: #fff7fc; border-color: transparent; font-weight: 600; }
+
+/* Dar Twilight Stage (Nightfall dark default, Afterglow light) */
+.stage {
+  --bg: #26111f;
+  --panel: #301c2b;
+  --raised: #3a2536;
+  --hover: #412b3f;
+  --border: rgba(186, 150, 178, 0.22);
+  --border-strong: rgba(186, 150, 178, 0.36);
+  --row-div: rgba(186, 150, 178, 0.13);
+  --text: #faeaf3;
+  --muted: #cfb4ca;
+  --dim: #9d8098;
+  --accent: #f2a2a9;
+  --on-accent: #26111f;
+  --tonal: #4d3c73;
+  --on-tonal: #f3eafd;
+  --rose: #d889af;
+  --success: #b2dec4;
+  --success-soft: rgba(178, 222, 196, 0.16);
+  --warning: #ffc493;
+  --warning-soft: rgba(255, 196, 147, 0.16);
+  --danger: #ffb2c6;
+  --error-soft: #4e2436;
+  --ft-video: #97dcdf;
+  --ft-audio: #cbb7f7;
+  --ft-sub: #ffc493;
+  --ft-doc: #a9bdf5;
+  --ft-img: #f2a6c9;
+  --ft-other: #cfb4ca;
+  --ft-folder: #f2a2a9;
+  --shadow: 0 16px 42px rgba(10, 3, 10, 0.50), 0 2px 8px rgba(10, 3, 10, 0.28);
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  position: relative;
+  width: 100%;
+  height: 676px;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  display: grid;
+  grid-template-rows: 48px minmax(0, 1fr);
+  box-shadow: var(--shadow);
+  color-scheme: dark;
+}
+.stage[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fbf4f6;
+  --panel: #fffafb;
+  --raised: #ffffff;
+  --hover: #f3e7ee;
+  --border: rgba(115, 57, 111, 0.18);
+  --border-strong: rgba(115, 57, 111, 0.30);
+  --row-div: rgba(115, 57, 111, 0.10);
+  --text: #352138;
+  --muted: #6e546d;
+  --dim: #8c718b;
+  --accent: #73396f;
+  --on-accent: #fff7fc;
+  --tonal: #ede3f5;
+  --on-tonal: #4d3c73;
+  --rose: #a94a76;
+  --success: #246144;
+  --success-soft: rgba(36, 97, 68, 0.12);
+  --warning: #854913;
+  --warning-soft: rgba(133, 73, 19, 0.12);
+  --danger: #a32745;
+  --error-soft: #fbe9ee;
+  --ft-video: #127b80;
+  --ft-audio: #6a49b8;
+  --ft-sub: #8a5a12;
+  --ft-doc: #3b5bb5;
+  --ft-img: #b04a7a;
+  --ft-other: #755d74;
+  --ft-folder: #73396f;
+  --shadow: 0 14px 34px rgba(38, 17, 31, 0.12), 0 2px 6px rgba(38, 17, 31, 0.06);
+}
+.stage.is-phone {
+  width: 390px;
+  height: 760px;
+  margin: 0 auto;
+  border-radius: 26px;
+  grid-template-rows: 52px minmax(0, 1fr);
+}
+.num { font-variant-numeric: tabular-nums; }
+.hidden { display: none !important; }
+svg.ic { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Topbar */
+.topbar { display: flex; align-items: center; gap: 8px; padding: 0 12px; min-width: 0; }
+.tb-start { display: flex; align-items: center; gap: 6px; flex: none; }
+.dar-mark { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: var(--accent); color: var(--on-accent); font-size: 13px; font-weight: 760; }
+.tb-title { font-size: 14.5px; font-weight: 630; letter-spacing: -.015em; }
+.tb-search { flex: 0 1 360px; margin: 0 auto; min-width: 0; height: 32px; padding: 0 8px 0 12px; border-radius: 16px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); display: flex; align-items: center; gap: 7px; font-size: 11.5px; }
+.tb-search span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-search kbd { margin-left: auto; font: 550 9.5px/15px var(--mono); padding: 0 5px; border-radius: 4px; border: 1px solid var(--border); color: var(--muted); }
+.tb-end { display: flex; align-items: center; gap: 4px; flex: none; }
+.ib { display: inline-grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 9px; background: transparent; color: var(--muted); cursor: pointer; flex: none; }
+.ib:hover { background: var(--hover); color: var(--text); }
+.ib.on { background: var(--tonal); color: var(--on-tonal); }
+.avatar { width: 28px; height: 28px; border-radius: 50%; flex: none; display: inline-grid; place-items: center; background: var(--tonal); color: var(--on-tonal); font-size: 10.5px; font-weight: 680; }
+.mobile-menu-btn { display: none; width: 34px; height: 34px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel); color: var(--text); place-items: center; }
+.stage.is-phone .tb-start { display: none; }
+.stage.is-phone .mobile-menu-btn { display: inline-grid; }
+.stage.is-phone .tb-search kbd { display: none; }
+
+/* Layouts */
+.workspace { display: grid; grid-template-columns: 204px minmax(0, 1fr) 340px; gap: 8px; padding: 0 8px 8px; min-height: 0; overflow: hidden; }
+.workspace.mode-explorer { grid-template-columns: minmax(0, 1fr); }
+.workspace.mode-add { grid-template-columns: 332px minmax(0, 1fr); }
+.stage.is-phone .workspace { grid-template-columns: minmax(0, 1fr); padding: 0 8px 8px; }
+
+/* Sidebar */
+.sidebar { display: flex; flex-direction: column; min-height: 0; padding: 2px 2px 2px 4px; gap: 6px; overflow: hidden; }
+.create-btn { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; height: 40px; padding: 0 16px 0 12px; border: 0; border-radius: 14px; background: var(--tonal); color: var(--on-tonal); font: 600 12.5px/1 inherit; cursor: pointer; box-shadow: 0 1px 3px rgba(0,0,0,.18); }
+.create-btn:hover { filter: brightness(1.06); }
+.nav-list { display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0; overflow-y: auto; }
+.nav-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 32px; padding: 0 10px; border: 0; border-radius: 16px; background: transparent; color: var(--text); font: 500 12px/1 inherit; text-align: left; cursor: pointer; }
+.nav-item:hover { background: var(--hover); }
+.nav-item.active { background: var(--tonal); color: var(--on-tonal); font-weight: 600; }
+.nav-item .cnt { margin-left: auto; font-size: 10.5px; color: var(--muted); }
+.nav-item.active .cnt { color: inherit; opacity: .85; }
+.side-card { padding: 10px 11px; border: 1px solid var(--border); border-radius: 13px; background: var(--panel); display: flex; flex-direction: column; gap: 6px; font-size: 11px; }
+.side-card-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.speed-down { color: var(--success); font-weight: 640; }
+.speed-up { color: var(--accent); font-weight: 640; }
+.alt-pill { height: 22px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--muted); font: 560 10px/1 inherit; cursor: pointer; }
+.alt-pill.is-on { background: var(--warning-soft); color: var(--warning); border-color: transparent; }
+
+/* Sheet */
+.sheet { background: var(--panel); border: 1px solid var(--border); border-radius: 15px; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.sheet-head { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 8px 12px 8px 14px; border-bottom: 1px solid var(--row-div); flex: none; min-width: 0; }
+.sheet-title { flex: 1; min-width: 0; }
+.sheet-title h1, .sheet-title h2 { margin: 0; font-size: 14.5px; font-weight: 640; letter-spacing: -.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sheet-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pill-btn { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px; border: 1px solid var(--border-strong); border-radius: 14px; background: transparent; color: var(--text); font: 560 11.5px/1 inherit; cursor: pointer; white-space: nowrap; }
+.pill-btn:hover { background: var(--hover); }
+.pill-btn.is-tonal { background: var(--tonal); color: var(--on-tonal); border-color: transparent; }
+.pill-btn.is-primary { background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 640; }
+.pill-btn:disabled { opacity: .48; cursor: not-allowed; }
+.seg { display: inline-flex; padding: 2px; border-radius: 10px; background: var(--hover); gap: 2px; flex: none; }
+.seg button { height: 24px; padding: 0 9px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: 560 11px/1 inherit; cursor: pointer; }
+.seg button.active { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.22); }
+
+/* Badges & Progress */
+.badge { display: inline-flex; align-items: center; gap: 4px; height: 19px; padding: 0 7px; border-radius: 999px; font-size: 10px; font-weight: 620; white-space: nowrap; }
+.badge.ok { background: var(--success-soft); color: var(--success); }
+.badge.warn { background: var(--warning-soft); color: var(--warning); }
+.badge.priv { background: var(--tonal); color: var(--on-tonal); }
+.badge.err { background: var(--error-soft); color: var(--danger); }
+progress.tbar { width: 100%; height: 5px; border: 0; border-radius: 999px; overflow: hidden; appearance: none; background: var(--hover); display: block; }
+progress.tbar::-webkit-progress-bar { background: var(--hover); border-radius: 999px; }
+progress.tbar::-webkit-progress-value { background: var(--accent); border-radius: 999px; }
+progress.tbar::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
+progress.tbar.done::-webkit-progress-value { background: var(--success); }
+progress.tbar.done::-moz-progress-bar { background: var(--success); }
+
+/* Torrent List (Workspace Mode) */
+.tlist { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+.trow { display: flex; flex-direction: column; gap: 5px; padding: 10px 12px; border: 1px solid transparent; border-radius: 13px; background: transparent; cursor: pointer; text-align: left; color: var(--text); width: 100%; }
+.trow:hover { background: var(--hover); }
+.trow.active { background: var(--tonal); color: var(--on-tonal); }
+.trow-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.trow-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trow-meta { display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+.trow.active .trow-meta { color: var(--on-tonal); opacity: .88; }
+
+/* File Explorer Shell */
+.explorer-body { display: grid; grid-template-columns: 224px minmax(0, 1fr); flex: 1; min-height: 0; overflow: hidden; }
+.explorer-body.no-rail { grid-template-columns: minmax(0, 1fr); }
+.stage.is-phone .explorer-body { grid-template-columns: minmax(0, 1fr); }
+.folder-rail { border-right: 1px solid var(--row-div); display: flex; flex-direction: column; min-height: 0; background: color-mix(in srgb, var(--surface-soft, var(--bg)) 38%, var(--panel)); }
+.stage.is-phone .folder-rail { display: none; }
+.rail-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid var(--row-div); font-size: 11px; font-weight: 620; color: var(--muted); }
+.rail-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 1px; }
+.rail-btn { display: flex; align-items: center; gap: 6px; width: 100%; height: 29px; padding: 0 8px; border: 0; border-radius: 9px; background: transparent; color: var(--text); font: 500 11.5px/1 inherit; text-align: left; cursor: pointer; }
+.rail-btn:hover { background: var(--hover); }
+.rail-btn.active { background: var(--tonal); color: var(--on-tonal); font-weight: 600; }
+.rail-btn .rname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rail-btn .rcnt { font-size: 10px; color: var(--muted); }
+.rail-btn.active .rcnt { color: inherit; opacity: .82; }
+
+/* File Tree Stage */
+.vtree-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.tree-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--row-div); flex: none; }
+.tree-search { display: flex; align-items: center; gap: 7px; flex: 1 1 220px; min-width: 150px; height: 32px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--raised); }
+.tree-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.tree-search input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--text); font: 450 12px/1 inherit; outline: none; }
+.chip-bar { display: flex; align-items: center; gap: 4px; padding: 6px 12px; border-bottom: 1px solid var(--row-div); overflow-x: auto; scrollbar-width: none; flex: none; }
+.chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--muted); font: 550 11px/1 inherit; cursor: pointer; white-space: nowrap; flex: none; }
+.chip:hover { background: var(--hover); color: var(--text); }
+.chip.active { background: var(--tonal); color: var(--on-tonal); border-color: transparent; font-weight: 620; }
+.chip small { opacity: .8; font-size: 10px; }
+
+/* Virtualized Scroll Viewport */
+.vtree-scroll { flex: 1; min-height: 0; overflow-y: auto; position: relative; }
+.vtree-spacer { height: var(--vt-height, 0px); position: relative; width: 100%; }
+.vtree-window { position: absolute; left: 0; right: 0; top: 0; transform: translateY(var(--vt-offset, 0px)); will-change: transform; }
+.vrow {
+  display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px;
+  border-bottom: 1px solid var(--row-div); font-size: 12px; user-select: none;
+}
+.stage.is-phone .vrow { height: 44px; padding: 0 10px; gap: 7px; }
+.vrow:hover { background: var(--hover); }
+.vrow.is-folder { font-weight: 600; background: color-mix(in srgb, var(--hover) 32%, transparent); }
+.vrow.is-folder:hover { background: var(--hover); }
+.vrow.is-unselected { opacity: .58; }
+.vrow-indent { display: inline-flex; align-items: stretch; flex: none; height: 100%; }
+.vrow-guide { width: 16px; height: 100%; border-left: 1px solid var(--row-div); margin-left: 6px; }
+.vrow-twist { width: 20px; height: 20px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); display: inline-grid; place-items: center; cursor: pointer; flex: none; padding: 0; }
+.vrow-twist:hover { background: var(--hover); color: var(--text); }
+.vrow-twist.open svg { transform: rotate(90deg); }
+.vrow-twist-gap { width: 20px; flex: none; }
+
+/* Custom tri-state checkbox */
+.tchk {
+  width: 17px; height: 17px; flex: none; border-radius: 4.5px;
+  border: 1.5px solid var(--border-strong); background: var(--raised);
+  display: inline-grid; place-items: center; cursor: pointer; padding: 0; color: var(--on-accent);
+}
+.tchk[data-state="all"], .tchk[data-state="partial"] { background: var(--accent); border-color: var(--accent); }
+.tchk[data-state="all"]::after { content: ""; width: 4.5px; height: 8px; border: solid currentColor; border-width: 0 2px 2px 0; transform: translateY(-1px) rotate(45deg); }
+.tchk[data-state="partial"]::after { content: ""; width: 8px; height: 2px; background: currentColor; border-radius: 1px; }
+
+/* Category File Tile */
+.ftile { width: 22px; height: 22px; border-radius: 6px; display: inline-grid; place-items: center; font-size: 9px; font-weight: 700; flex: none; position: relative; overflow: hidden; }
+.ftile::before { content: ""; position: absolute; inset: 0; background: currentColor; opacity: .16; }
+.ftile span { position: relative; }
+.ft-folder { color: var(--ft-folder); }
+.ft-video { color: var(--ft-video); }
+.ft-audio { color: var(--ft-audio); }
+.ft-sub { color: var(--ft-sub); }
+.ft-doc { color: var(--ft-doc); }
+.ft-img { color: var(--ft-img); }
+.ft-other { color: var(--ft-other); }
+
+.vrow-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vrow-name mark { background: color-mix(in srgb, var(--accent) 26%, transparent); color: var(--text); border-radius: 3px; padding: 0 2px; font-weight: 660; }
+.vrow-path { color: var(--dim); font-size: 10.5px; margin-left: 6px; font-weight: 450; }
+.vrow-only { opacity: 0; height: 21px; padding: 0 7px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--raised); color: var(--text); font: 600 10px/1 inherit; cursor: pointer; flex: none; }
+.vrow:hover .vrow-only, .vrow-only:focus-visible { opacity: 1; }
+.vrow-only:hover { background: var(--tonal); color: var(--on-tonal); border-color: transparent; }
+.vrow-prog { width: 70px; flex: none; display: flex; flex-direction: column; gap: 2px; }
+.stage.is-phone .vrow-prog { width: 46px; }
+.vrow-size { width: 68px; text-align: right; font-size: 11px; color: var(--muted); flex: none; }
+
+/* Pinned Footer */
+.tree-footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; border-top: 1px solid var(--row-div); background: var(--raised); flex: none;
+}
+.tree-footer.is-dirty { background: color-mix(in srgb, var(--tonal) 52%, var(--panel)); }
+.foot-stats { display: flex; align-items: center; gap: 10px; font-size: 11.5px; flex-wrap: wrap; }
+.foot-actions { display: flex; align-items: center; gap: 6px; }
+
+/* Add .torrent Left Pane */
+.add-form { padding: 14px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; flex: 1; min-height: 0; }
+.dropzone { border: 1.5px dashed var(--border-strong); border-radius: 13px; padding: 14px; text-align: center; background: color-mix(in srgb, var(--hover) 45%, transparent); }
+.field-lbl { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; font-weight: 600; color: var(--muted); }
+.field-in { height: 34px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--raised); color: var(--text); font: 500 12px/1 inherit; }
+.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; font-size: 12px; }
+
+/* Inspector Right Pane */
+.insp-tabs { display: flex; gap: 2px; padding: 6px 10px; border-bottom: 1px solid var(--row-div); }
+.insp-tab { height: 26px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font: 560 11.5px/1 inherit; cursor: pointer; }
+.insp-tab.active { background: var(--tonal); color: var(--on-tonal); }
+.insp-body { padding: 12px; overflow-y: auto; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+.kv-card { border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.kv { display: flex; justify-content: space-between; gap: 8px; padding: 7px 10px; font-size: 11.5px; border-top: 1px solid var(--row-div); }
+.kv:first-child { border-top: 0; }
+.kv span { color: var(--muted); }
+.piece-strip { display: grid; grid-template-columns: repeat(32, minmax(0, 1fr)); gap: 2px; height: 14px; }
+.piece-strip i { border-radius: 2px; background: var(--hover); display: block; }
+.piece-strip i.done { background: var(--accent); }
+.piece-strip i.part { background: var(--warning); }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="mock-bar">
+    <div class="mock-group" id="mode-group">
+      <button class="mock-btn active" data-mode="explorer">Files Explorer (680 files / 53 folders)</button>
+      <button class="mock-btn" data-mode="add">Add .torrent Picker</button>
+      <button class="mock-btn" data-mode="workspace">Workspace + Inspector</button>
+      <button class="mock-btn" data-mode="phone">Phone (&le;800px)</button>
+    </div>
+    <div class="mock-group">
+      <span class="mock-meta num" id="perf-badge">Rendered 0 / 680 DOM rows</span>
+      <button class="mock-btn active" id="theme-dark">Nightfall</button>
+      <button class="mock-btn" id="theme-light">Afterglow</button>
+    </div>
+  </div>
+
+  <div class="stage" id="stage" data-theme="dark">
+    <header class="topbar">
+      <button class="mobile-menu-btn" type="button" aria-label="Navigation">☰</button>
+      <div class="tb-start">
+        <span class="dar-mark">D</span>
+        <button class="ib" type="button" aria-label="All apps">⋮⋮⋮</button>
+        <span class="tb-title">Torrents</span>
+      </div>
+      <div class="tb-search">
+        <span>Search all apps…</span>
+        <kbd>Ctrl K</kbd>
+      </div>
+      <div class="tb-end">
+        <button class="ib" type="button" aria-label="Torrents settings">⚙</button>
+        <span class="avatar">AN</span>
+      </div>
+    </header>
+
+    <div class="workspace mode-explorer" id="workspace"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  // Deterministic 680-file, 53-subfolder archive dataset:
+  // Top-level folder count = 1 root ("Archive.2026") + 4 top categories + 48 nested subfolders = 53 subfolders.
+  // File count:
+  //   01_Courses (24 subfolders * 16 files = 384)
+  //   02_Reference_Books (12 subfolders * 12 files = 144)
+  //   03_Audio_Lectures (8 subfolders * 12 files = 96)
+  //   04_Datasets_And_Extras (4 subfolders * 13 files = 52)
+  //   Root metadata files = 4
+  //   Total = 384 + 144 + 96 + 52 + 4 = 680 files; Subfolders = 4 + 24 + 12 + 8 + 4 + 1(root extras) = 53 subfolders!
+  const dirs = [];
+  const files = []; // { idx, dirIdx, name, size, downloaded, committed, cat, lowerPath, lowerName }
+
+  function addDir(path) {
+    const idx = dirs.length;
+    dirs.push(path);
+    return idx;
+  }
+  function catOf(name) {
+    const ext = name.split('.').pop().toLowerCase();
+    if (['mkv','mp4','webm','mov'].includes(ext)) return 'video';
+    if (['flac','mp3','opus','ogg'].includes(ext)) return 'audio';
+    if (['srt','vtt','ass'].includes(ext)) return 'sub';
+    if (['pdf','epub','md','txt','nfo'].includes(ext)) return 'doc';
+    if (['png','jpg','webp','svg'].includes(ext)) return 'img';
+    return 'other';
+  }
+  function addFile(dirIdx, name, size, pct, committed) {
+    const idx = files.length;
+    const dir = dirs[dirIdx];
+    const fullPath = dir ? dir + '/' + name : name;
+    files.push({
+      idx, dirIdx, name, size,
+      downloaded: Math.round(size * pct),
+      committed,
+      cat: catOf(name),
+      lowerPath: fullPath.toLowerCase(),
+      lowerName: name.toLowerCase()
+    });
+  }
+
+  const dRoot = addDir('');
+  const dCourses = addDir('01_Courses');
+  const dBooks = addDir('02_Reference_Books');
+  const dAudio = addDir('03_Audio_Lectures');
+  const dExtras = addDir('04_Datasets_And_Extras');
+  const dChecksums = addDir('05_Checksums'); // 5 top + 48 nested = 53 subfolders
+
+  // 4 root files
+  addFile(dRoot, 'README.md', 48_200, 1, true);
+  addFile(dRoot, 'CATALOG_2026.pdf', 8_420_000, 1, true);
+  addFile(dRoot, 'cover_preview.webp', 1_240_000, 1, true);
+  addFile(dChecksums, 'SHA256SUMS.txt', 164_000, 1, true);
+
+  // 24 course subfolders * 16 files = 384 files
+  for (let m = 1; m <= 24; m++) {
+    const mm = String(m).padStart(2, '0');
+    const di = addDir(`01_Courses/Module_${mm}_Systems_Design`);
+    for (let ep = 1; ep <= 8; ep++) {
+      const ee = String(ep).padStart(2, '0');
+      const done = m <= 10 || (m === 11 && ep <= 4);
+      const pct = done ? 1 : (m === 11 ? 0.62 : (m <= 14 ? 0.28 : 0));
+      addFile(di, `M${mm}E${ee}_Lecture_1080p.mkv`, 420_000_000 + ((m * 17 + ep * 31) % 90) * 1_000_000, pct, done);
+      addFile(di, `M${mm}E${ee}_Lecture_EN.srt`, 84_000 + ep * 1200, done ? 1 : pct, done);
+    }
+  }
+  // 12 book subfolders * 12 files = 144 files
+  for (let b = 1; b <= 12; b++) {
+    const bb = String(b).padStart(2, '0');
+    const di = addDir(`02_Reference_Books/Volume_${bb}_Compendium`);
+    for (let c = 1; c <= 10; c++) {
+      const cc = String(c).padStart(2, '0');
+      const done = b <= 7;
+      addFile(di, `Vol${bb}_Chapter_${cc}.pdf`, 14_500_000 + c * 900_000, done ? 1 : 0.4, done);
+    }
+    addFile(di, `Vol${bb}_Diagrams.png`, 3_800_000, b <= 7 ? 1 : 0.4, b <= 7);
+    addFile(di, `Vol${bb}_Errata.md`, 22_000, 1, true);
+  }
+  // 8 audio subfolders * 12 files = 96 files
+  for (let a = 1; a <= 8; a++) {
+    const aa = String(a).padStart(2, '0');
+    const di = addDir(`03_Audio_Lectures/Seminar_${aa}_FLAC`);
+    for (let t = 1; t <= 11; t++) {
+      const tt = String(t).padStart(2, '0');
+      const done = a <= 3;
+      addFile(di, `Track_${tt}_Seminar_${aa}.flac`, 38_000_000 + t * 2_100_000, done ? 1 : 0, done);
+    }
+    addFile(di, `Seminar_${aa}_Booklet.jpg`, 2_600_000, a <= 3 ? 1 : 0, a <= 3);
+  }
+  // 4 extras subfolders * 13 files = 52 files
+  for (let x = 1; x <= 4; x++) {
+    const xx = String(x).padStart(2, '0');
+    const di = addDir(`04_Datasets_And_Extras/Pack_${xx}_Samples`);
+    for (let k = 1; k <= 12; k++) {
+      const kk = String(k).padStart(2, '0');
+      addFile(di, `sample_shard_${xx}_${kk}.tar.zst`, 95_000_000 + k * 4_000_000, 0, false);
+    }
+    addFile(di, `pack_${xx}_sample_preview.mkv`, 64_000_000, 0, false);
+  }
+
+  // Build folder tree metadata (mirroring Rust TorrentTreeIndex)
+  const dirChildren = dirs.map(() => []);
+  const dirDirectFiles = dirs.map(() => []);
+  const dirParent = dirs.map(() => null);
+  const dirDepth = dirs.map(() => 0);
+  const pathToIdx = new Map();
+  dirs.forEach((p, i) => pathToIdx.set(p, i));
+  dirs.forEach((p, i) => {
+    if (!p) return;
+    const slash = p.lastIndexOf('/');
+    const parentPath = slash === -1 ? '' : p.slice(0, slash);
+    const pi = pathToIdx.get(parentPath) ?? 0;
+    dirParent[i] = pi;
+    dirDepth[i] = p.split('/').length;
+    dirChildren[pi].push(i);
+  });
+  files.forEach((f, idx) => dirDirectFiles[f.dirIdx].push(idx));
+
+  // Contiguous DFS ordering per folder
+  const dfsFiles = [];
+  const dirDfsStart = new Array(dirs.length).fill(0);
+  const dirDfsEnd = new Array(dirs.length).fill(0);
+  const dirTotalSize = new Array(dirs.length).fill(0);
+  function buildDfs(di) {
+    dirDfsStart[di] = dfsFiles.length;
+    let sz = 0;
+    for (const fi of dirDirectFiles[di]) {
+      dfsFiles.push(fi);
+      sz += files[fi].size;
+    }
+    for (const ci of dirChildren[di]) {
+      buildDfs(ci);
+      sz += dirTotalSize[ci];
+    }
+    dirDfsEnd[di] = dfsFiles.length;
+    dirTotalSize[di] = sz;
+  }
+  buildDfs(0);
+
+  // State
+  const committedSelected = files.map(f => !f.lowerPath.startsWith('04_datasets'));
+  let selected = committedSelected.slice();
+  const state = {
+    mode: 'explorer', // explorer | add | workspace | phone
+    theme: 'dark',
+    query: '',
+    cat: 'all',
+    viewMode: 'tree', // tree | flat | selected
+    sort: 'name',
+    scopeDir: null,
+    expanded: new Set([0, dCourses, dBooks, dAudio, dExtras, pathToIdx.get('01_Courses/Module_01_Systems_Design'), pathToIdx.get('01_Courses/Module_11_Systems_Design')]),
+    showRail: true,
+    inspTab: 'files',
+    lastClickedRow: null,
+    altSpeed: false,
+  };
+
+  function fmtBytes(b) {
+    if (b < 1024) return b + ' B';
+    const u = ['KiB','MiB','GiB','TiB'];
+    let n = b / 1024, i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (n < 10 ? n.toFixed(2) : n < 100 ? n.toFixed(1) : Math.round(n)) + ' ' + u[i];
+  }
+  function escHtml(s) {
+    return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function parseQuery(q) {
+    const pos = [], neg = [];
+    for (const raw of q.trim().toLowerCase().split(/\s+/).filter(Boolean)) {
+      if (raw.startsWith('!') && raw.length > 1) neg.push(raw.slice(1));
+      else pos.push(raw);
+    }
+    return { pos, neg };
+  }
+  function highlight(text, pos) {
+    if (!pos.length) return escHtml(text);
+    const lower = text.toLowerCase();
+    const marks = new Array(text.length).fill(false);
+    for (const tok of pos) {
+      let at = 0;
+      while ((at = lower.indexOf(tok, at)) !== -1) {
+        for (let k = at; k < at + tok.length; k++) marks[k] = true;
+        at += tok.length;
+      }
+    }
+    let out = '', i = 0;
+    while (i < text.length) {
+      const m = marks[i];
+      let j = i;
+      while (j < text.length && marks[j] === m) j++;
+      const seg = escHtml(text.slice(i, j));
+      out += m ? `<mark>${seg}</mark>` : seg;
+      i = j;
+    }
+    return out;
+  }
+
+  function computeStats() {
+    let selFiles = 0, selBytes = 0, dirtyCount = 0, dirtyDelta = 0;
+    const catCounts = { all: files.length, video: 0, audio: 0, sub: 0, doc: 0, img: 0, other: 0 };
+    for (let i = 0; i < files.length; i++) {
+      catCounts[files[i].cat]++;
+      if (selected[i]) { selFiles++; selBytes += files[i].size; }
+      if (selected[i] !== committedSelected[i]) {
+        dirtyCount++;
+        dirtyDelta += selected[i] ? files[i].size : -files[i].size;
+      }
+    }
+    const fStats = dirs.map((_, di) => {
+      let sc = 0, sb = 0, dl = 0, allIn = true;
+      const start = dirDfsStart[di], end = dirDfsEnd[di];
+      const tc = end - start;
+      for (let k = start; k < end; k++) {
+        const fi = dfsFiles[k];
+        if (selected[fi]) { sc++; sb += files[fi].size; }
+        dl += files[fi].downloaded;
+        if (!files[fi].committed) allIn = false;
+      }
+      return {
+        sc, tc, sb,
+        state: sc === 0 ? 'none' : (sc === tc ? 'all' : 'partial'),
+        pct: dirTotalSize[di] > 0 ? Math.round((dl / dirTotalSize[di]) * 100) : 0,
+        allIn: tc > 0 && allIn
+      };
+    });
+    return { selFiles, selBytes, dirtyCount, dirtyDelta, catCounts, fStats };
+  }
+
+  function projectRows() {
+    const pq = parseQuery(state.query);
+    const hasFilter = pq.pos.length > 0 || pq.neg.length > 0 || state.cat !== 'all' || state.viewMode === 'selected';
+    const matched = [];
+    const matchedDirSet = new Set();
+    const scopeStart = state.scopeDir !== null ? dirDfsStart[state.scopeDir] : 0;
+    const scopeEnd = state.scopeDir !== null ? dirDfsEnd[state.scopeDir] : dfsFiles.length;
+
+    for (let k = scopeStart; k < scopeEnd; k++) {
+      const fi = dfsFiles[k];
+      const f = files[fi];
+      if (state.cat !== 'all' && f.cat !== state.cat) continue;
+      if (state.viewMode === 'selected' && !selected[fi]) continue;
+      let ok = true;
+      for (const p of pq.pos) if (!f.lowerPath.includes(p)) { ok = false; break; }
+      if (!ok) continue;
+      for (const n of pq.neg) if (f.lowerPath.includes(n)) { ok = false; break; }
+      if (!ok) continue;
+      matched.push(fi);
+      let d = f.dirIdx;
+      while (d !== null) { matchedDirSet.add(d); d = dirParent[d]; }
+    }
+
+    const rows = [];
+    if (state.viewMode === 'flat' || (hasFilter && pq.pos.length > 0 && state.viewMode === 'flat')) {
+      for (const fi of matched) rows.push({ kind: 'file', idx: fi, depth: 0 });
+    } else {
+      const matchSet = new Set(matched);
+      function visit(di, depth) {
+        if (hasFilter && !matchedDirSet.has(di)) return;
+        if (di !== 0 && di !== state.scopeDir) {
+          rows.push({ kind: 'dir', idx: di, depth });
+        }
+        const open = di === 0 || di === state.scopeDir || hasFilter || state.expanded.has(di);
+        if (!open) return;
+        const childDepth = (di === 0 || di === state.scopeDir) ? 0 : depth + 1;
+        for (const ci of dirChildren[di]) visit(ci, childDepth);
+        for (const fi of dirDirectFiles[di]) {
+          if (matchSet.has(fi)) rows.push({ kind: 'file', idx: fi, depth: childDepth });
+        }
+      }
+      visit(state.scopeDir ?? 0, 0);
+    }
+    return { rows, matched, pq };
+  }
+
+  let currentProj = null;
+  let currentStats = null;
+
+  function renderVirtualWindow(scrollEl) {
+    if (!scrollEl || !currentProj) return;
+    const rowH = state.mode === 'phone' ? 44 : 34;
+    const rows = currentProj.rows;
+    const totalH = rows.length * rowH;
+    const spacer = scrollEl.querySelector('.vtree-spacer');
+    const win = scrollEl.querySelector('.vtree-window');
+    if (!spacer || !win) return;
+
+    const top = scrollEl.scrollTop;
+    const viewH = scrollEl.clientHeight || 420;
+    const overscan = 5;
+    const start = Math.max(0, Math.floor(top / rowH) - overscan);
+    const end = Math.min(rows.length, Math.ceil((top + viewH) / rowH) + overscan);
+
+    spacer.style.setProperty('--vt-height', totalH + 'px');
+    win.style.setProperty('--vt-offset', (start * rowH) + 'px');
+
+    const pq = currentProj.pq;
+    let html = '';
+    for (let i = start; i < end; i++) {
+      const r = rows[i];
+      const guides = '<span class="vrow-guide"></span>'.repeat(Math.min(r.depth, 4));
+      if (r.kind === 'dir') {
+        const fs = currentStats.fStats[r.idx];
+        const path = dirs[r.idx];
+        const name = path.split('/').pop();
+        const isOpen = state.expanded.has(r.idx) || state.query.trim().length > 0;
+        html += `<div class="vrow is-folder" data-row="${i}">
+          <span class="vrow-indent">${guides}</span>
+          <button class="vrow-twist ${isOpen ? 'open' : ''}" data-toggle-dir="${r.idx}" aria-label="Toggle folder">
+            <svg class="ic" viewBox="0 0 16 16"><path d="M6 4l4 4-4 4"/></svg>
+          </button>
+          <button class="tchk" data-chk-dir="${r.idx}" data-state="${fs.state}" aria-label="Select folder"></button>
+          <span class="ftile ft-folder"><span>DIR</span></span>
+          <span class="vrow-name">${highlight(name, pq.pos)} <span class="vrow-path num">${fs.sc}/${fs.tc} files</span></span>
+          <button class="vrow-only" data-only-dir="${r.idx}">Only</button>
+          <span class="vrow-prog"><progress class="tbar ${fs.pct === 100 ? 'done' : ''}" max="100" value="${fs.pct}"></progress></span>
+          <span class="vrow-size num">${fmtBytes(dirTotalSize[r.idx])}</span>
+        </div>`;
+      } else {
+        const f = files[r.idx];
+        const isSel = selected[r.idx];
+        const pct = f.size > 0 ? Math.round((f.downloaded / f.size) * 100) : 0;
+        const catLbl = f.cat === 'video' ? 'VID' : f.cat === 'audio' ? 'AUD' : f.cat === 'sub' ? 'SUB' : f.cat === 'doc' ? 'DOC' : f.cat === 'img' ? 'IMG' : 'BIN';
+        html += `<div class="vrow ${isSel ? '' : 'is-unselected'}" data-row="${i}">
+          <span class="vrow-indent">${guides}</span>
+          <span class="vrow-twist-gap"></span>
+          <button class="tchk" data-chk-file="${r.idx}" data-row-idx="${i}" data-state="${isSel ? 'all' : 'none'}" aria-label="Select file"></button>
+          <span class="ftile ft-${f.cat}"><span>${catLbl}</span></span>
+          <span class="vrow-name">${highlight(f.name, pq.pos)}${state.viewMode === 'flat' && dirs[f.dirIdx] ? `<span class="vrow-path">${escHtml(dirs[f.dirIdx])}</span>` : ''}</span>
+          ${f.committed ? '<span class="badge ok">In Files</span>' : ''}
+          <span class="vrow-prog"><progress class="tbar ${pct === 100 ? 'done' : ''}" max="100" value="${pct}"></progress></span>
+          <span class="vrow-size num">${fmtBytes(f.size)}</span>
+        </div>`;
+      }
+    }
+    win.innerHTML = html;
+    document.getElementById('perf-badge').textContent = `Mounted ${end - start} / ${rows.length} rows (${files.length} files, ${dirs.length - 1} folders)`;
+  }
+
+  function renderTreeMarkup(compact) {
+    const stats = currentStats;
+    const proj = currentProj;
+    const cats = [
+      ['all', 'All', stats.catCounts.all],
+      ['video', 'Video', stats.catCounts.video],
+      ['audio', 'Audio', stats.catCounts.audio],
+      ['sub', 'Subtitles', stats.catCounts.sub],
+      ['doc', 'Docs', stats.catCounts.doc],
+      ['img', 'Images', stats.catCounts.img],
+      ['other', 'Other', stats.catCounts.other],
+    ];
+    const railItems = [0, ...dirChildren[0]].map(di => {
+      const name = di === 0 ? 'All folders' : dirs[di];
+      const fs = stats.fStats[di];
+      const active = (di === 0 && state.scopeDir === null) || state.scopeDir === di;
+      return `<button class="rail-btn ${active ? 'active' : ''}" data-scope-dir="${di}">
+        <span class="rname">${escHtml(name)}</span>
+        <span class="rcnt num">${fs.sc}/${fs.tc}</span>
+      </button>`;
+    }).join('');
+
+    const showRail = !compact && state.showRail && state.mode === 'explorer';
+    return `<div class="explorer-body ${showRail ? '' : 'no-rail'}">
+      ${showRail ? `<aside class="folder-rail">
+        <div class="rail-head"><span>Folders (${dirs.length - 1})</span><span>Sel/All</span></div>
+        <div class="rail-list">${railItems}</div>
+      </aside>` : ''}
+      <div class="vtree-pane">
+        <div class="tree-toolbar">
+          <div class="tree-search">
+            <svg class="ic" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+            <input id="tree-search-in" type="search" value="${escHtml(state.query)}" placeholder="Filter files… e.g. 1080p !sample">
+          </div>
+          <div class="seg">
+            <button data-vmode="tree" class="${state.viewMode === 'tree' ? 'active' : ''}">Tree</button>
+            <button data-vmode="flat" class="${state.viewMode === 'flat' ? 'active' : ''}">Flat</button>
+            <button data-vmode="selected" class="${state.viewMode === 'selected' ? 'active' : ''}">Selected</button>
+          </div>
+          ${!compact ? `<button class="pill-btn" data-act="sel-matched">Select matched (${proj.matched.length})</button>` : ''}
+        </div>
+        <div class="chip-bar">
+          ${cats.map(([k, lbl, c]) => `<button class="chip ${state.cat === k ? 'active' : ''}" data-cat="${k}">${lbl} <small class="num">${c}</small></button>`).join('')}
+        </div>
+        <div class="vtree-scroll" id="vtree-scroll">
+          <div class="vtree-spacer"><div class="vtree-window"></div></div>
+        </div>
+        <div class="tree-footer ${stats.dirtyCount > 0 ? 'is-dirty' : ''}">
+          <div class="foot-stats num">
+            <strong>${stats.selFiles} / ${files.length} selected</strong>
+            <span>${fmtBytes(stats.selBytes)}</span>
+            ${stats.dirtyCount > 0 ? `<span class="badge warn">${stats.dirtyCount} unsaved (${stats.dirtyDelta >= 0 ? '+' : '-'}${fmtBytes(Math.abs(stats.dirtyDelta))})</span>` : '<span class="badge ok">Quota OK</span>'}
+          </div>
+          <div class="foot-actions">
+            ${stats.dirtyCount > 0 ? `<button class="pill-btn" data-act="discard">Discard</button><button class="pill-btn is-primary" data-act="apply">Apply selection</button>` : `<button class="pill-btn is-tonal" data-act="sel-all">All</button><button class="pill-btn" data-act="sel-none">None</button>`}
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function render() {
+    const stage = document.getElementById('stage');
+    const ws = document.getElementById('workspace');
+    stage.dataset.theme = state.theme;
+    stage.classList.toggle('is-phone', state.mode === 'phone');
+    ws.className = 'workspace ' + (state.mode === 'explorer' ? 'mode-explorer' : state.mode === 'add' ? 'mode-add' : '');
+
+    currentStats = computeStats();
+    currentProj = projectRows();
+
+    if (state.mode === 'explorer' || state.mode === 'phone') {
+      ws.innerHTML = `<section class="sheet">
+        <div class="sheet-head">
+          <button class="pill-btn" data-jump="workspace">← Torrents</button>
+          <div class="sheet-title">
+            <h1>OpenCourseware_2026_Complete_Archive</h1>
+            <div class="sheet-sub num">680 files · 53 subfolders · Destination: /Downloads/Archive · Private BEP-27</div>
+          </div>
+          <span class="badge priv">Private</span>
+          ${state.mode === 'explorer' ? `<button class="pill-btn" data-act="toggle-rail">${state.showRail ? 'Hide rail' : 'Folders'}</button>` : ''}
+        </div>
+        ${renderTreeMarkup(state.mode === 'phone')}
+      </section>`;
+    } else if (state.mode === 'add') {
+      ws.innerHTML = `<section class="sheet">
+        <div class="sheet-head">
+          <div class="sheet-title">
+            <h1>Add torrent</h1>
+            <div class="sheet-sub">Parse .torrent (up to 32 MiB) or paste magnet URI</div>
+          </div>
+        </div>
+        <div class="add-form">
+          <div class="dropzone">
+            <strong>OpenCourseware_2026.torrent</strong>
+            <div class="sheet-sub num">Parsed 680 files · 53 subfolders · ${fmtBytes(dirTotalSize[0])}</div>
+          </div>
+          <label class="field-lbl">Destination in Dar Files
+            <input class="field-in" value="/Downloads/OpenCourseware_2026" readonly>
+          </label>
+          <div class="toggle-row"><span>Create root subfolder</span><span class="badge ok">On</span></div>
+          <div class="toggle-row"><span>Sequential download</span><span class="badge">Off</span></div>
+          <div class="toggle-row"><span>Private tracker mode (BEP-27)</span><span class="badge priv">DHT/PEX Off</span></div>
+          <div class="kv-card">
+            <div class="kv"><span>Selected size</span><strong class="num">${fmtBytes(currentStats.selBytes)}</strong></div>
+            <div class="kv"><span>Account quota remaining</span><strong class="num">1.42 TiB</strong></div>
+          </div>
+          <button class="pill-btn is-primary" style="height:38px;justify-content:center" data-jump="workspace">Start download to Files</button>
+        </div>
+      </section>
+      <section class="sheet">
+        <div class="sheet-head">
+          <div class="sheet-title">
+            <h2>Select files to download</h2>
+            <div class="sheet-sub">Zero-lag pre-download picker — Shift+Click ranges, !exclude search</div>
+          </div>
+        </div>
+        ${renderTreeMarkup(false)}
+      </section>`;
+    } else {
+      const pieces = Array.from({length: 32}, (_, i) => `<i class="${i < 19 ? 'done' : i < 23 ? 'part' : ''}"></i>`).join('');
+      ws.innerHTML = `<aside class="sidebar">
+        <button class="create-btn" data-jump="add">+ Add torrent</button>
+        <div class="nav-list">
+          <button class="nav-item active"><span>All transfers</span><span class="cnt num">4</span></button>
+          <button class="nav-item"><span>Downloading</span><span class="cnt num">2</span></button>
+          <button class="nav-item"><span>Seeding</span><span class="cnt num">1</span></button>
+          <button class="nav-item"><span>Completed</span><span class="cnt num">1</span></button>
+          <button class="nav-item"><span>Paused</span><span class="cnt num">0</span></button>
+        </div>
+        <div class="side-card">
+          <div class="side-card-row"><span class="speed-down num">↓ 48.6 MiB/s</span><span class="speed-up num">↑ 12.4 MiB/s</span></div>
+          <div class="side-card-row"><span class="sheet-sub">Port 51413 · DHT on</span><button class="alt-pill ${state.altSpeed ? 'is-on' : ''}" data-act="alt-speed">Alt ${state.altSpeed ? 'ON' : 'off'}</button></div>
+          <progress class="tbar" max="100" value="42"></progress>
+          <div class="side-card-row"><span class="sheet-sub">Dar Files quota</span><span class="sheet-sub num">42%</span></div>
+        </div>
+      </aside>
+      <section class="sheet">
+        <div class="sheet-head">
+          <div class="sheet-title"><h1>All transfers</h1><div class="sheet-sub">Staging commits zero-copy into Dar Files</div></div>
+          <button class="pill-btn is-tonal" data-jump="explorer">Expand Files ⤢</button>
+        </div>
+        <div class="tlist">
+          <div class="trow active">
+            <div class="trow-top"><span class="trow-name">OpenCourseware_2026_Complete_Archive</span><span class="badge priv">Private</span><span class="badge ok">Downloading</span></div>
+            <progress class="tbar" max="100" value="64"></progress>
+            <div class="trow-meta num"><span>64.2% · 680 files</span><span>↓ 42.1 MiB/s</span><span>↑ 8.2 MiB/s</span><span>ETA 14m</span><span>342 in Files</span></div>
+          </div>
+          <div class="trow">
+            <div class="trow-top"><span class="trow-name">NixOS-25.05-minimal-x86_64.iso</span><span class="badge ok">Seeding</span></div>
+            <progress class="tbar done" max="100" value="100"></progress>
+            <div class="trow-meta num"><span>100% · 1.18 GiB</span><span>↑ 4.2 MiB/s</span><span>Ratio 1.84</span><span>In Files</span></div>
+          </div>
+          <div class="trow">
+            <div class="trow-top"><span class="trow-name">Blender_Open_Movies_4K_Masters</span><span class="badge warn">Downloading</span></div>
+            <progress class="tbar" max="100" value="28"></progress>
+            <div class="trow-meta num"><span>28.0% · 46 files</span><span>↓ 6.5 MiB/s</span><span>ETA 41m</span></div>
+          </div>
+        </div>
+      </section>
+      <section class="sheet">
+        <div class="sheet-head">
+          <div class="sheet-title"><h2>OpenCourseware_2026</h2><div class="sheet-sub">/Downloads/Archive</div></div>
+          <button class="pill-btn is-tonal" data-jump="explorer">⤢</button>
+        </div>
+        <div class="insp-tabs">
+          <button class="insp-tab ${state.inspTab === 'overview' ? 'active' : ''}" data-itab="overview">Overview</button>
+          <button class="insp-tab ${state.inspTab === 'files' ? 'active' : ''}" data-itab="files">Files (680)</button>
+          <button class="insp-tab ${state.inspTab === 'peers' ? 'active' : ''}" data-itab="peers">Peers (28)</button>
+        </div>
+        ${state.inspTab === 'files' ? renderTreeMarkup(true) : `<div class="insp-body">
+          <div class="piece-strip">${pieces}</div>
+          <div class="kv-card">
+            <div class="kv"><span>Info hash</span><strong class="num">9f81c2…e40b</strong></div>
+            <div class="kv"><span>Committed to Files</span><strong class="num">342 / 628</strong></div>
+            <div class="kv"><span>Ratio / Seed limit</span><strong class="num">0.42 / 2.00</strong></div>
+            <div class="kv"><span>Private BEP-27</span><strong>Yes (DHT/PEX off)</strong></div>
+          </div>
+        </div>`}
+      </section>`;
+    }
+
+    const scrollEl = document.getElementById('vtree-scroll');
+    if (scrollEl) {
+      renderVirtualWindow(scrollEl);
+      scrollEl.addEventListener('scroll', () => renderVirtualWindow(scrollEl), { passive: true });
+    }
+    const searchEl = document.getElementById('tree-search-in');
+    if (searchEl) {
+      searchEl.addEventListener('input', (e) => {
+        state.query = e.target.value;
+        currentProj = projectRows();
+        renderVirtualWindow(document.getElementById('vtree-scroll'));
+      });
+    }
+  }
+
+  // Single delegated event listener on workspace
+  document.getElementById('workspace').addEventListener('click', (e) => {
+    const jump = e.target.closest('[data-jump]');
+    if (jump) { state.mode = jump.dataset.jump; syncModeBtns(); render(); return; }
+    const tdir = e.target.closest('[data-toggle-dir]');
+    if (tdir) {
+      const di = Number(tdir.dataset.toggleDir);
+      if (state.expanded.has(di)) state.expanded.delete(di); else state.expanded.add(di);
+      render(); return;
+    }
+    const cdir = e.target.closest('[data-chk-dir]');
+    if (cdir) {
+      const di = Number(cdir.dataset.chkDir);
+      const want = currentStats.fStats[di].state !== 'all';
+      for (let k = dirDfsStart[di]; k < dirDfsEnd[di]; k++) selected[dfsFiles[k]] = want;
+      render(); return;
+    }
+    const odir = e.target.closest('[data-only-dir]');
+    if (odir) {
+      const di = Number(odir.dataset.onlyDir);
+      selected.fill(false);
+      for (let k = dirDfsStart[di]; k < dirDfsEnd[di]; k++) selected[dfsFiles[k]] = true;
+      render(); return;
+    }
+    const cfile = e.target.closest('[data-chk-file]');
+    if (cfile) {
+      const fi = Number(cfile.dataset.chkFile);
+      const rowIdx = Number(cfile.dataset.rowIdx);
+      const want = !selected[fi];
+      if (e.shiftKey && state.lastClickedRow !== null && currentProj) {
+        const lo = Math.min(state.lastClickedRow, rowIdx);
+        const hi = Math.max(state.lastClickedRow, rowIdx);
+        for (let r = lo; r <= hi; r++) {
+          const item = currentProj.rows[r];
+          if (item && item.kind === 'file') selected[item.idx] = want;
+        }
+      } else {
+        selected[fi] = want;
+      }
+      state.lastClickedRow = rowIdx;
+      render(); return;
+    }
+    const scope = e.target.closest('[data-scope-dir]');
+    if (scope) {
+      const di = Number(scope.dataset.scopeDir);
+      state.scopeDir = di === 0 ? null : di;
+      render(); return;
+    }
+    const cat = e.target.closest('[data-cat]');
+    if (cat) { state.cat = cat.dataset.cat; render(); return; }
+    const vm = e.target.closest('[data-vmode]');
+    if (vm) { state.viewMode = vm.dataset.vmode; render(); return; }
+    const itab = e.target.closest('[data-itab]');
+    if (itab) { state.inspTab = itab.dataset.itab; render(); return; }
+    const act = e.target.closest('[data-act]');
+    if (act) {
+      const a = act.dataset.act;
+      if (a === 'apply') { for (let i = 0; i < files.length; i++) committedSelected[i] = selected[i]; }
+      else if (a === 'discard') { selected = committedSelected.slice(); }
+      else if (a === 'sel-all') { selected.fill(true); }
+      else if (a === 'sel-none') { selected.fill(false); }
+      else if (a === 'sel-matched') { for (const fi of currentProj.matched) selected[fi] = true; }
+      else if (a === 'toggle-rail') { state.showRail = !state.showRail; }
+      else if (a === 'alt-speed') { state.altSpeed = !state.altSpeed; }
+      render();
+    }
+  });
+
+  function syncModeBtns() {
+    document.querySelectorAll('#mode-group .mock-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.mode === state.mode);
+    });
+  }
+  document.getElementById('mode-group').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-mode]');
+    if (!b) return;
+    state.mode = b.dataset.mode;
+    syncModeBtns();
+    render();
+  });
+  document.getElementById('theme-dark').addEventListener('click', () => {
+    state.theme = 'dark';
+    document.getElementById('theme-dark').classList.add('active');
+    document.getElementById('theme-light').classList.remove('active');
+    render();
+  });
+  document.getElementById('theme-light').addEventListener('click', () => {
+    state.theme = 'light';
+    document.getElementById('theme-light').classList.add('active');
+    document.getElementById('theme-dark').classList.remove('active');
+    render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

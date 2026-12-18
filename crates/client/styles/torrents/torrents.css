@@ -1,0 +1,980 @@
+/* Dar Torrents workspace & Zero-Lag Virtualized File Tree stylesheet.
+   Twilight Afterglow / Nightfall CSS variables, zero inline HTML styles (CSP),
+   no :has() on containers/shells/grids/body, responsive desktop / tablet / phone. */
+
+/* ---------- Workspace Layout ---------- */
+.torrents-shell{
+  --torrents-ft-folder:var(--type-folder,light-dark(#73396f,#f2a2a9));
+  --torrents-ft-video:var(--type-media,light-dark(#127b80,#97dcdf));
+  --torrents-ft-audio:var(--type-code,light-dark(#6a49b8,#c6b2f5));
+  --torrents-ft-sub:var(--type-archive,light-dark(#8a5a12,#f0c48a));
+  --torrents-ft-doc:var(--type-doc,light-dark(#3b5bb5,#a9bdf5));
+  --torrents-ft-img:var(--type-image,light-dark(#b04a7a,#f2a6c9));
+  --torrents-ft-other:var(--muted);
+  --torrents-row-div:var(--row-divider,color-mix(in srgb,var(--border) 45%,transparent));
+  --torrents-vrow-h:34px;
+}
+.torrents-shell .pim-workspace{
+  grid-template-columns:244px minmax(0,1fr);
+}
+.torrents-shell.has-pim-details .pim-workspace{
+  grid-template-columns:244px minmax(0,1fr) minmax(356px,424px);
+}
+.torrents-shell .pim-main.torrents-main,
+.torrents-shell .pim-details.torrents-details{
+  display:flex;
+  flex-direction:column;
+  min-width:0;
+  min-height:0;
+  padding:0!important;
+  overflow:hidden;
+}
+
+/* Full-Stage File Explorer mode: folds sidebar & list so the virtualized explorer owns the stage. */
+.torrents-shell.is-file-explorer .pim-workspace{
+  grid-template-columns:minmax(0,1fr);
+}
+.torrents-shell.is-file-explorer .torrents-sidebar,
+.torrents-shell.is-file-explorer .torrents-details{
+  display:none;
+}
+.torrents-shell.is-file-explorer .pim-main.torrents-main{
+  grid-column:1 / -1;
+}
+
+/* Add .torrent split stage: metadata/options on left, pre-download file tree picker on right. */
+.torrents-shell.is-add-stage .pim-workspace{
+  grid-template-columns:minmax(320px,380px) minmax(0,1fr);
+}
+.torrents-shell.is-add-stage .torrents-sidebar{
+  display:none;
+}
+.torrents-shell.is-add-stage .pim-main.torrents-main,
+.torrents-shell.is-add-stage .pim-details.torrents-details{
+  display:flex;
+}
+
+/* SettingsSheet / EditingPane cleanly takes the right slot beside the center sheet. */
+body:is(.has-editing-pane,.has-settings-sheet) .torrents-shell .pim-workspace,
+body:is(.has-editing-pane,.has-settings-sheet) .torrents-shell.has-pim-details .pim-workspace{
+  grid-template-columns:244px minmax(0,1fr);
+}
+body:is(.has-editing-pane,.has-settings-sheet) .torrents-shell.is-file-explorer .pim-workspace{
+  grid-template-columns:minmax(0,1fr);
+}
+body:is(.has-editing-pane,.has-settings-sheet) .torrents-shell:not(.is-add-stage) .torrents-details{
+  display:none;
+}
+
+.torrents-num{font-variant-numeric:tabular-nums}
+.torrents-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+
+/* ---------- Sidebar ---------- */
+.torrents-sidebar{
+  display:flex;
+  flex-direction:column;
+  min-height:0;
+  overflow:hidden;
+}
+.torrents-side-scroll{
+  flex:1 1 auto;
+  min-height:0;
+  overflow-y:auto;
+  scrollbar-width:thin;
+  padding-right:2px;
+}
+.torrents-sidebar nav{
+  display:flex;
+  flex-direction:column;
+  gap:1px;
+}
+.torrents-sidebar .nav-item{
+  display:flex;
+  align-items:center;
+  gap:10px;
+  width:100%;
+  min-width:0;
+  text-align:left;
+}
+.torrents-nav-label{
+  flex:1;
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.torrents-nav-count{
+  margin-left:auto;
+  font-size:11px;
+  font-weight:600;
+  color:var(--muted);
+  font-variant-numeric:tabular-nums;
+  flex:none;
+}
+.torrents-sidebar .nav-item.active .torrents-nav-count{
+  color:inherit;
+  opacity:.85;
+}
+.torrents-side-foot{
+  flex:none;
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  margin-top:8px;
+  padding-top:8px;
+  border-top:1px solid var(--torrents-row-div);
+}
+.torrents-speed-card,
+.torrents-quota-card{
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+  padding:10px 12px;
+  border:1px solid var(--sheet-border,var(--border));
+  border-radius:14px;
+  background:var(--panel);
+  font-size:12px;
+}
+.torrents-card-row{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  min-width:0;
+}
+.torrents-speed-down{color:var(--success);font-weight:640}
+.torrents-speed-up{color:var(--accent);font-weight:640}
+.torrents-speed-meta{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.torrents-alt-toggle{
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  height:24px;
+  padding:0 9px;
+  border:1px solid var(--border);
+  border-radius:999px;
+  background:transparent;
+  color:var(--muted);
+  font:600 11px/1 inherit;
+  cursor:pointer;
+  flex:none;
+}
+.torrents-alt-toggle:hover{background:var(--hover);color:var(--text)}
+.torrents-alt-toggle.is-active{
+  background:var(--warning-soft);
+  color:var(--warning);
+  border-color:transparent;
+}
+
+/* ---------- Shared Sheet Header, Toolbar & Badges ---------- */
+.torrents-sheet-head{
+  display:flex;
+  align-items:center;
+  gap:10px;
+  min-height:54px;
+  padding:8px 14px 8px 18px;
+  border-bottom:1px solid var(--torrents-row-div);
+  flex:none;
+  min-width:0;
+}
+.torrents-head-title{flex:1;min-width:0}
+.torrents-head-title h1,
+.torrents-head-title h2{
+  margin:0;
+  font-size:17px;
+  font-weight:640;
+  letter-spacing:-.015em;
+  line-height:1.25;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.torrents-head-sub{
+  margin-top:2px;
+  font-size:12px;
+  color:var(--muted);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.torrents-head-actions{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex:none;
+}
+.torrents-pill-btn{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  height:32px;
+  padding:0 12px;
+  border:1px solid var(--control-border,var(--border));
+  border-radius:16px;
+  background:transparent;
+  color:var(--text);
+  font:560 12.5px/1 inherit;
+  cursor:pointer;
+  white-space:nowrap;
+  text-decoration:none;
+}
+.torrents-pill-btn:hover{background:var(--hover)}
+.torrents-pill-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.torrents-pill-btn.is-tonal{background:var(--tonal);color:var(--on-tonal);border-color:transparent}
+.torrents-pill-btn.is-tonal:hover{background:color-mix(in srgb,var(--tonal) 86%,var(--on-tonal))}
+.torrents-pill-btn.is-primary{background:var(--accent);color:var(--on-accent);border-color:transparent;font-weight:620}
+.torrents-pill-btn.is-primary:hover{background:color-mix(in srgb,var(--accent) 90%,var(--text))}
+.torrents-pill-btn.is-danger{background:var(--error-soft);color:var(--danger);border-color:transparent}
+.torrents-pill-btn.is-danger:hover{background:color-mix(in srgb,var(--danger) 18%,var(--error-soft))}
+.torrents-pill-btn .icon{width:14px;height:14px}
+
+.torrents-seg{
+  display:inline-flex;
+  align-items:center;
+  gap:2px;
+  padding:3px;
+  border-radius:12px;
+  background:var(--hover);
+  flex:none;
+}
+.torrents-seg button{
+  height:26px;
+  padding:0 10px;
+  border:0;
+  border-radius:9px;
+  background:transparent;
+  color:var(--muted);
+  font:560 12px/1 inherit;
+  cursor:pointer;
+  white-space:nowrap;
+}
+.torrents-seg button:hover{color:var(--text)}
+.torrents-seg button.is-active,
+.torrents-seg button[aria-pressed=true]{
+  background:var(--panel);
+  color:var(--text);
+  font-weight:620;
+  box-shadow:0 1px 2px var(--shadow);
+}
+
+.torrents-badge{
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  height:20px;
+  padding:0 8px;
+  border-radius:999px;
+  background:var(--hover);
+  color:var(--muted);
+  font-size:11px;
+  font-weight:620;
+  white-space:nowrap;
+  flex:none;
+}
+.torrents-badge .icon{width:11px;height:11px}
+.torrents-badge.is-downloading{background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent)}
+.torrents-badge.is-seeding,
+.torrents-badge.is-completed,
+.torrents-badge.is-committed{background:var(--success-soft);color:var(--success)}
+.torrents-badge.is-paused,
+.torrents-badge.is-metadata,
+.torrents-badge.is-committing{background:var(--warning-soft);color:var(--warning)}
+.torrents-badge.is-error{background:var(--error-soft);color:var(--danger)}
+.torrents-badge.is-private{background:var(--tonal);color:var(--on-tonal)}
+
+/* ---------- Native <progress> bars (zero inline style) ---------- */
+progress.torrents-progress{
+  display:block;
+  width:100%;
+  height:6px;
+  margin:0;
+  border:0;
+  border-radius:999px;
+  overflow:hidden;
+  appearance:none;
+  background:var(--hover);
+  accent-color:var(--accent);
+}
+progress.torrents-progress::-webkit-progress-bar{background:var(--hover);border-radius:999px}
+progress.torrents-progress::-webkit-progress-value{background:var(--accent);border-radius:999px}
+progress.torrents-progress::-moz-progress-bar{background:var(--accent);border-radius:999px}
+progress.torrents-progress.is-done::-webkit-progress-value{background:var(--success)}
+progress.torrents-progress.is-done::-moz-progress-bar{background:var(--success)}
+progress.torrents-progress.is-paused::-webkit-progress-value{background:var(--warning)}
+progress.torrents-progress.is-paused::-moz-progress-bar{background:var(--warning)}
+progress.torrents-progress.is-error::-webkit-progress-value{background:var(--danger)}
+progress.torrents-progress.is-error::-moz-progress-bar{background:var(--danger)}
+progress.torrents-progress.is-thin{height:4px}
+
+/* ---------- Transfer Queue List & Bulk Bar ---------- */
+.torrents-toolbar{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  min-height:42px;
+  padding:6px 14px;
+  border-bottom:1px solid var(--torrents-row-div);
+  flex:none;
+  flex-wrap:wrap;
+}
+.torrents-toolbar.is-selecting{
+  margin:8px 12px 0;
+  border-bottom:0;
+  border-radius:20px;
+  background:var(--tonal);
+  color:var(--on-tonal);
+}
+.torrents-list{
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+  scrollbar-gutter:stable;
+  padding:8px 10px 18px;
+  display:flex;
+  flex-direction:column;
+  gap:4px;
+}
+.torrents-row{
+  display:flex;
+  align-items:flex-start;
+  gap:10px;
+  padding:11px 14px;
+  border:1px solid transparent;
+  border-radius:14px;
+  background:transparent;
+  color:var(--text);
+  cursor:pointer;
+  transition:background .1s ease;
+}
+.torrents-row:hover{background:var(--hover)}
+.torrents-row.is-selected{
+  background:var(--tonal);
+  color:var(--on-tonal);
+}
+.torrents-row-body{
+  flex:1;
+  min-width:0;
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+}
+.torrents-row-head{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  min-width:0;
+}
+.torrents-row-name{
+  flex:1;
+  min-width:0;
+  font-size:13.5px;
+  font-weight:620;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.torrents-row-meta{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:4px 12px;
+  font-size:12px;
+  color:var(--muted);
+}
+.torrents-row.is-selected .torrents-row-meta{
+  color:inherit;
+  opacity:.86;
+}
+.torrents-row-actions{
+  display:flex;
+  align-items:center;
+  gap:2px;
+  flex:none;
+}
+.torrents-row-actions .icon-button{
+  width:32px;
+  min-width:32px;
+  height:32px;
+  min-height:32px;
+  padding:6px;
+}
+
+/* ---------- Inspector Right Sheet ---------- */
+.torrents-tabs{
+  display:flex;
+  align-items:center;
+  gap:3px;
+  padding:6px 12px;
+  border-bottom:1px solid var(--torrents-row-div);
+  flex:none;
+  overflow-x:auto;
+  scrollbar-width:none;
+}
+.torrents-tab{
+  height:30px;
+  padding:0 11px;
+  border:0;
+  border-radius:10px;
+  background:transparent;
+  color:var(--muted);
+  font:560 12.5px/1 inherit;
+  cursor:pointer;
+  white-space:nowrap;
+  flex:none;
+}
+.torrents-tab:hover{background:var(--hover);color:var(--text)}
+.torrents-tab.is-active,
+.torrents-tab[aria-selected=true]{
+  background:var(--tonal);
+  color:var(--on-tonal);
+  font-weight:620;
+}
+.torrents-inspector-body{
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+  scrollbar-width:thin;
+  padding:14px 16px 20px;
+  display:flex;
+  flex-direction:column;
+  gap:12px;
+}
+.torrents-piece-map{
+  display:grid;
+  grid-template-columns:repeat(32,minmax(0,1fr));
+  gap:2px;
+  height:14px;
+}
+.torrents-piece-cell{
+  display:block;
+  border-radius:2px;
+  background:var(--hover);
+}
+.torrents-piece-cell.is-lvl-1{background:color-mix(in srgb,var(--accent) 30%,var(--hover))}
+.torrents-piece-cell.is-lvl-2{background:color-mix(in srgb,var(--accent) 60%,var(--hover))}
+.torrents-piece-cell.is-lvl-3{background:var(--accent)}
+.torrents-piece-cell.is-lvl-4{background:var(--success)}
+
+/* ---------- Full-Stage File Explorer & Collapsible Folder Rail ---------- */
+.torrents-explorer-body{
+  display:grid;
+  grid-template-columns:236px minmax(0,1fr);
+  flex:1;
+  min-height:0;
+  overflow:hidden;
+}
+.torrents-explorer-body.is-rail-hidden{
+  grid-template-columns:minmax(0,1fr);
+}
+.torrents-folder-rail{
+  display:flex;
+  flex-direction:column;
+  min-height:0;
+  border-right:1px solid var(--torrents-row-div);
+  background:color-mix(in srgb,var(--surface-soft) 45%,var(--panel));
+  overflow:hidden;
+}
+.torrents-rail-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:9px 12px;
+  border-bottom:1px solid var(--torrents-row-div);
+  font-size:11.5px;
+  font-weight:620;
+  color:var(--muted);
+  flex:none;
+}
+.torrents-rail-list{
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+  scrollbar-width:thin;
+  padding:6px;
+  display:flex;
+  flex-direction:column;
+  gap:1px;
+}
+.torrents-rail-btn{
+  display:flex;
+  align-items:center;
+  gap:7px;
+  width:100%;
+  min-height:31px;
+  padding:0 10px;
+  border:0;
+  border-radius:10px;
+  background:transparent;
+  color:var(--text);
+  font:500 12.5px/1 inherit;
+  text-align:left;
+  cursor:pointer;
+}
+.torrents-rail-btn:hover{background:var(--hover)}
+.torrents-rail-btn.is-active{background:var(--tonal);color:var(--on-tonal);font-weight:600}
+.torrents-rail-name{
+  flex:1;
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.torrents-rail-count{
+  font-size:11px;
+  color:var(--muted);
+  font-variant-numeric:tabular-nums;
+  flex:none;
+}
+.torrents-rail-btn.is-active .torrents-rail-count{color:inherit;opacity:.85}
+
+/* ---------- Virtualized File Tree ---------- */
+.torrents-vtree{
+  display:flex;
+  flex-direction:column;
+  flex:1;
+  min-width:0;
+  min-height:0;
+  overflow:hidden;
+}
+.torrents-tree-toolbar{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:8px;
+  padding:8px 12px;
+  border-bottom:1px solid var(--torrents-row-div);
+  flex:none;
+}
+.torrents-tree-search{
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  flex:1 1 210px;
+  min-width:140px;
+  height:34px;
+  padding:0 10px;
+  border:1px solid var(--control-border,var(--border));
+  border-radius:10px;
+  background:var(--raised);
+  color:var(--text);
+}
+.torrents-tree-search:focus-within{
+  border-color:var(--accent);
+  box-shadow:0 0 0 1px var(--accent);
+}
+.torrents-tree-search .icon{width:15px;height:15px;color:var(--muted);flex:none}
+.torrents-tree-search input:not([type=checkbox]){
+  width:100%;
+  min-width:0;
+  min-height:0;
+  height:100%;
+  border:0;
+  padding:0;
+  background:transparent;
+  color:var(--text);
+  font:450 12.5px/1 inherit;
+  outline:none;
+  box-shadow:none;
+}
+.torrents-tree-chips{
+  display:flex;
+  align-items:center;
+  gap:5px;
+  padding:6px 12px;
+  border-bottom:1px solid var(--torrents-row-div);
+  overflow-x:auto;
+  scrollbar-width:none;
+  flex:none;
+}
+.torrents-tree-chip{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  height:26px;
+  padding:0 10px;
+  border:1px solid var(--torrents-row-div);
+  border-radius:999px;
+  background:transparent;
+  color:var(--muted);
+  font:550 11.5px/1 inherit;
+  cursor:pointer;
+  white-space:nowrap;
+  flex:none;
+}
+.torrents-tree-chip:hover{background:var(--hover);color:var(--text)}
+.torrents-tree-chip.is-active{
+  background:var(--tonal);
+  color:var(--on-tonal);
+  border-color:transparent;
+  font-weight:620;
+}
+.torrents-tree-chip small{font-size:10.5px;opacity:.8;font-variant-numeric:tabular-nums}
+
+/* O(1) DOM Virtualized Viewport (CSS custom properties updated via CSSOM) */
+.torrents-vtree-scroll{
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+  position:relative;
+  scrollbar-gutter:stable;
+}
+.torrents-vtree-spacer{
+  height:var(--vt-height,0px);
+  position:relative;
+  width:100%;
+}
+.torrents-vtree-window{
+  transform:translateY(var(--vt-offset,0px));
+  position:absolute;
+  left:0;
+  right:0;
+  top:0;
+  will-change:transform;
+}
+.torrents-vrow{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  height:var(--torrents-vrow-h);
+  padding:0 12px;
+  border-bottom:1px solid var(--torrents-row-div);
+  font-size:12.5px;
+  color:var(--text);
+  user-select:none;
+}
+.torrents-vrow:hover{background:var(--hover)}
+.torrents-vrow.is-folder{
+  font-weight:600;
+  background:color-mix(in srgb,var(--hover) 32%,transparent);
+}
+.torrents-vrow.is-folder:hover{background:var(--hover)}
+.torrents-vrow.is-unselected{opacity:.58}
+.torrents-vrow.is-focused{
+  outline:2px solid var(--accent);
+  outline-offset:-2px;
+}
+
+/* Vertical indent guides & disclosure chevron */
+.torrents-vrow-indent{
+  display:inline-flex;
+  align-items:stretch;
+  height:100%;
+  flex:none;
+}
+.torrents-vrow-guide{
+  width:16px;
+  height:100%;
+  margin-left:6px;
+  border-left:1px solid var(--torrents-row-div);
+  flex:none;
+}
+.torrents-vrow-twist{
+  display:inline-grid;
+  place-items:center;
+  width:22px;
+  min-width:22px;
+  height:22px;
+  min-height:22px;
+  padding:0;
+  border:0;
+  border-radius:6px;
+  background:transparent;
+  color:var(--muted);
+  cursor:pointer;
+  flex:none;
+}
+.torrents-vrow-twist:hover{background:var(--hover);color:var(--text)}
+.torrents-vrow-twist .icon{width:13px;height:13px;transition:transform .12s ease}
+.torrents-vrow-twist.is-open .icon{transform:rotate(90deg)}
+.torrents-vrow-twist-gap{width:22px;flex:none}
+
+/* Custom Tri-State Checkbox (all | partial | none) */
+.torrents-tchk{
+  display:inline-grid;
+  place-items:center;
+  width:18px;
+  min-width:18px;
+  height:18px;
+  min-height:18px;
+  padding:0;
+  border:1.5px solid var(--control-border,var(--border));
+  border-radius:4.5px;
+  background:var(--raised);
+  color:var(--on-accent);
+  cursor:pointer;
+  flex:none;
+}
+.torrents-tchk:hover{border-color:var(--accent)}
+.torrents-tchk:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.torrents-tchk[data-state="all"],
+.torrents-tchk[data-state="partial"]{
+  background:var(--accent);
+  border-color:var(--accent);
+}
+.torrents-tchk[data-state="all"]::after{
+  content:"";
+  display:block;
+  width:5px;
+  height:8.5px;
+  border:solid currentColor;
+  border-width:0 2px 2px 0;
+  transform:translateY(-1px) rotate(45deg);
+}
+.torrents-tchk[data-state="partial"]::after{
+  content:"";
+  display:block;
+  width:9px;
+  height:2px;
+  border-radius:1px;
+  background:currentColor;
+}
+.torrents-tchk[data-state="none"]::after{content:none}
+
+/* Extension FileTile Category Badges */
+.torrents-ftile{
+  display:inline-grid;
+  place-items:center;
+  width:24px;
+  height:24px;
+  border-radius:7px;
+  position:relative;
+  overflow:hidden;
+  flex:none;
+  font-size:9px;
+  font-weight:720;
+  letter-spacing:.02em;
+  color:var(--torrents-ft-other);
+}
+.torrents-ftile::before{
+  content:"";
+  position:absolute;
+  inset:0;
+  background:currentColor;
+  opacity:.15;
+}
+.torrents-ftile>span,
+.torrents-ftile>.icon{position:relative}
+.torrents-ftile>.icon{width:14px;height:14px}
+.ft-folder{color:var(--torrents-ft-folder)}
+.ft-video{color:var(--torrents-ft-video)}
+.ft-audio{color:var(--torrents-ft-audio)}
+.ft-sub{color:var(--torrents-ft-sub)}
+.ft-doc{color:var(--torrents-ft-doc)}
+.ft-img{color:var(--torrents-ft-img)}
+.ft-other{color:var(--torrents-ft-other)}
+
+/* Row Title, <mark> Highlights, Quick "Only", Progress & Size */
+.torrents-vrow-name{
+  flex:1;
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.torrents-vrow-name mark{
+  background:color-mix(in srgb,var(--accent) 26%,transparent);
+  color:var(--text);
+  border-radius:3px;
+  padding:0 2px;
+  font-weight:660;
+}
+.torrents-vrow-sub{
+  margin-left:6px;
+  font-size:11px;
+  font-weight:450;
+  color:var(--muted);
+}
+.torrents-vrow-only{
+  opacity:0;
+  height:22px;
+  padding:0 8px;
+  border:1px solid var(--control-border,var(--border));
+  border-radius:999px;
+  background:var(--raised);
+  color:var(--text);
+  font:600 10.5px/1 inherit;
+  cursor:pointer;
+  flex:none;
+}
+.torrents-vrow:hover .torrents-vrow-only,
+.torrents-rail-btn:hover .torrents-vrow-only,
+.torrents-vrow-only:focus-visible{opacity:1}
+.torrents-vrow-only:hover{
+  background:var(--tonal);
+  color:var(--on-tonal);
+  border-color:transparent;
+}
+.torrents-vrow-prog{
+  width:72px;
+  flex:none;
+}
+.torrents-vrow-size{
+  width:72px;
+  text-align:right;
+  font-size:11.5px;
+  color:var(--muted);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+  flex:none;
+}
+
+/* Pinned Footer Summary & Dirty Apply/Discard Bar */
+.torrents-tree-footer{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:8px;
+  padding:9px 14px;
+  border-top:1px solid var(--torrents-row-div);
+  background:var(--raised);
+  flex:none;
+  font-size:12px;
+}
+.torrents-tree-footer.is-dirty{
+  background:color-mix(in srgb,var(--tonal) 55%,var(--panel));
+}
+.torrents-footer-stats{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:6px 12px;
+  min-width:0;
+}
+.torrents-footer-actions{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex:none;
+}
+
+/* ---------- Add .torrent Split Stage ---------- */
+.torrents-add-pane{
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+  scrollbar-width:thin;
+  padding:16px;
+  display:flex;
+  flex-direction:column;
+  gap:14px;
+}
+.torrents-dropzone{
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  padding:20px 14px;
+  border:1.5px dashed var(--control-border,var(--border));
+  border-radius:14px;
+  background:color-mix(in srgb,var(--hover) 45%,transparent);
+  text-align:center;
+  cursor:pointer;
+}
+.torrents-dropzone:hover,
+.torrents-dropzone.is-dragover{
+  border-color:var(--accent);
+  background:color-mix(in srgb,var(--tonal) 42%,var(--panel));
+}
+.torrents-add-fields{
+  display:flex;
+  flex-direction:column;
+  gap:12px;
+}
+.torrents-add-foot{
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  padding:12px 16px;
+  border-top:1px solid var(--torrents-row-div);
+  flex:none;
+}
+
+/* ---------- Empty, Error & Loading States ---------- */
+.torrents-empty{
+  flex:1;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:8px;
+  padding:40px 24px;
+  text-align:center;
+  color:var(--muted);
+}
+.torrents-empty h2{margin:0;font-size:16px;color:var(--text)}
+.torrents-empty p{margin:0;max-width:44ch;line-height:1.5}
+.torrents-banner{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  margin:10px 14px 0;
+  padding:10px 14px;
+  border-radius:12px;
+  background:var(--error-soft);
+  color:var(--danger);
+  font-size:12.5px;
+  flex:none;
+}
+
+/* ---------- Tablet (801px..1120px) ---------- */
+@media(max-width:1120px) and (min-width:801px){
+  .torrents-shell .pim-workspace{grid-template-columns:196px minmax(0,1fr)}
+  .torrents-shell.has-pim-details .pim-workspace{grid-template-columns:196px minmax(0,1fr) 312px}
+  .torrents-shell.is-add-stage .pim-workspace{grid-template-columns:300px minmax(0,1fr)}
+  .torrents-explorer-body{grid-template-columns:196px minmax(0,1fr)}
+}
+
+/* ---------- Phones & Narrow Viewports (<=800px) ---------- */
+@media(max-width:800px){
+  .torrents-shell{--torrents-vrow-h:44px}
+  .torrents-shell .pim-workspace,
+  .torrents-shell.has-pim-details .pim-workspace,
+  .torrents-shell.is-file-explorer .pim-workspace,
+  .torrents-shell.is-add-stage .pim-workspace{
+    grid-template-columns:minmax(0,1fr);
+  }
+  .torrents-shell .pim-main.torrents-main{
+    margin:0 var(--sheet-gap) var(--sheet-gap);
+    border-radius:var(--sheet-radius);
+  }
+  .torrents-shell:not(.has-pim-details):not(.is-add-stage) .pim-details.torrents-details{
+    display:none;
+  }
+  .torrents-shell.has-pim-details .pim-details.torrents-details,
+  .torrents-shell.is-file-explorer .pim-main.torrents-main{
+    position:fixed;
+    inset:var(--topbar-height) 0 0;
+    margin:0;
+    border:0;
+    border-radius:0;
+    z-index:120;
+  }
+  .torrents-explorer-body{grid-template-columns:minmax(0,1fr)}
+  .torrents-folder-rail{display:none}
+  .torrents-sheet-head{padding:8px 12px;flex-wrap:wrap}
+  .torrents-head-title{min-width:120px}
+  .torrents-vrow{padding:0 10px;gap:7px}
+  .torrents-vrow-prog{width:46px}
+  .torrents-vrow-size{width:62px;font-size:11px}
+  .torrents-vrow-only{opacity:1}
+  .torrents-tree-footer{
+    padding:9px 12px calc(10px + env(safe-area-inset-bottom));
+  }
+}
+
+@media(prefers-reduced-motion:reduce){
+  .torrents-vrow-twist .icon,
+  .torrents-row{transition:none!important}
+}
+
+@media(forced-colors:active){
+  .torrents-tchk{forced-color-adjust:auto;border:1px solid ButtonText}
+  .torrents-tchk[data-state="all"],
+  .torrents-tchk[data-state="partial"]{background:Highlight;border-color:Highlight}
+}

@@ -39,7 +39,6 @@ use crate::agent::{
     agent_provider_of, home_dir, slice_utf16, tail_utf16, utf16_len,
 };
 use crate::auth::{is_uuid, uuid};
-use crate::blobs::Blobs;
 use crate::db::Database;
 use crate::error::{AppError, Result};
 use crate::http::locale_compare;
@@ -1359,6 +1358,7 @@ impl AgentRuntime {
         session_id: &str,
         user_id: &str,
         mut p: Map<String, Value>,
+        repositories: Arc<crate::git::Repositories>,
     ) -> Result<Value> {
         if self.closing.load(Ordering::SeqCst) {
             return Err(AppError::new("codexUnavailable", 503));
@@ -1489,7 +1489,7 @@ impl AgentRuntime {
                 let sid = session_id.to_owned();
                 tokio::spawn(async move {
                     runtime
-                        .execute(run_id, sid, entry, config, which, done_tx)
+                        .execute(run_id, sid, entry, config, which, done_tx, repositories)
                         .await;
                 });
             }
@@ -1497,6 +1497,7 @@ impl AgentRuntime {
         Ok(run)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         self,
         id: String,
@@ -1505,6 +1506,7 @@ impl AgentRuntime {
         config: CodexConfig,
         provider: &'static str,
         done_tx: watch::Sender<bool>,
+        repositories: Arc<crate::git::Repositories>,
     ) {
         let lease = uuid();
         let state = Arc::new(Mutex::new(RunDocState::new(AgentRunDocument::blank())));
@@ -1716,6 +1718,7 @@ impl AgentRuntime {
                 source,
                 &config,
                 &self.db,
+                &repositories,
                 &session_id,
                 cancel.clone(),
             )
@@ -1839,7 +1842,7 @@ impl AgentRuntime {
             }
             cancel.throw_if_cancelled()?;
 
-            let (changes, truncated) = prepared.changes().await?;
+            let (changes, truncated) = prepared.changes(Some(&id)).await?;
             {
                 let mut st = state.lock().expect("state");
                 st.data.changes = changes;
@@ -2034,7 +2037,7 @@ impl AgentRuntime {
             format_messages(&history.items)
         };
         if mode.as_deref() == Some("review") {
-            let (changes, _) = prepared.changes().await?;
+            let (changes, _) = prepared.changes(None).await?;
             let diff = changes
                 .iter()
                 .filter_map(|c| c.get("diff").and_then(Value::as_str))
@@ -3824,7 +3827,7 @@ impl AgentRuntime {
         user_id: &str,
         thread_id: &str,
         commit: bool,
-        blobs: &Blobs,
+        runtime: &crate::http::Runtime,
     ) -> Result<Value> {
         let history: AgentHistoryRow = serde_json::from_value(
             self.operation(session_id, "history", json!({ "threadId": thread_id }))
@@ -3862,12 +3865,18 @@ impl AgentRuntime {
 
         let state = match call_history("branch", Map::new()).await {
             Ok(s) => s,
-            Err(err) if err.code == "notFound" => {
+            Err(err) if !commit && err.code == "notFound" => {
                 return Ok(json!({ "tracked": false, "folderId": folder_id }));
             }
             Err(err) => return Err(err),
         };
         if !commit {
+            if state["storage"] == "native" {
+                return crate::git::native::agent_branch(
+                    runtime, session_id, &folder_id, thread_id,
+                )
+                .await;
+            }
             let mut out = state.as_object().cloned().unwrap_or_default();
             out.insert("tracked".into(), json!(true));
             out.insert("folderId".into(), json!(folder_id));
@@ -3880,13 +3889,28 @@ impl AgentRuntime {
                 "Wait for the agent to finish before committing its changes.",
             ));
         }
-        let changes = branch_changes(&self.root, user_id, thread_id).await?;
+        let completed = history.runs.first().filter(|r| r.status == "completed");
+        let (pin, changes) = branch_changes(
+            &self.root,
+            user_id,
+            thread_id,
+            &folder_id,
+            state["storage"] == "native",
+            completed.map(|run| run.id.as_str()),
+        )
+        .await?;
         if changes.is_empty() {
             return Err(AppError::with(
                 "nothingToCommit",
                 409,
                 "The agent has not changed any files in this thread.",
             ));
+        }
+        if let Some(pin) = pin {
+            return crate::git::native::publish_agent(
+                runtime, session_id, &folder_id, thread_id, &pin, &changes,
+            )
+            .await;
         }
         let content_indices: Vec<usize> = changes
             .iter()
@@ -3920,7 +3944,7 @@ impl AgentRuntime {
         for (idx, &change_idx) in content_indices.iter().enumerate() {
             let upload_id = uploads.get(idx).cloned().unwrap_or_default();
             let data = changes[change_idx].data.clone().unwrap_or_default();
-            let digest = blobs.store_bytes(data).await?;
+            let digest = runtime.blobs.store_bytes(data).await?;
             digests.insert(change_idx, (upload_id, digest));
         }
 

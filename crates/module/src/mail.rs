@@ -224,6 +224,7 @@ fn account_folder(ctx: &ReducerContext, account: &MailAccount) -> Res<String> {
     }
     let root = mirror_root(ctx, &account.owner_id)?;
     let id = fresh_folder(ctx, &account.owner_id, &root, &account.name)?;
+    crate::desktop::reset(ctx, &account.owner_id);
     ctx.db.mail_accounts().id().update(MailAccount {
         folder_id: id.clone(),
         ..account.clone()
@@ -300,6 +301,7 @@ fn put_file(
     size: f64,
     modified_at: f64,
 ) -> Res<FileEntry> {
+    crate::files::allow_children(ctx, parent_id)?;
     let usage = meter(ctx, owner_id);
     if !fits_quota(&usage, size) {
         return fail("quotaExceeded");
@@ -850,6 +852,7 @@ pub fn mail_operation(
                 created_at: at,
             };
             ctx.db.mail_accounts().insert(account.clone());
+            crate::desktop::reset(ctx, user_id);
             Ok(account_json(ctx, &account))
         }
         "updateAccount" => {
@@ -1068,6 +1071,7 @@ fn remove_account(ctx: &ReducerContext, a: &MailAccount, keep_files: bool) {
         trash_file(ctx, &a.owner_id, &a.folder_id);
     }
     ctx.db.mail_accounts().id().delete(a.id.clone());
+    crate::desktop::reset(ctx, &a.owner_id);
 }
 
 pub fn delete_mail_account(ctx: &ReducerContext, owner_id: &str) {

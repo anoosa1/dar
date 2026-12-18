@@ -25,6 +25,8 @@ pub(crate) struct AssetInfo {
     pub id: String,
     pub revision: u32,
     pub blob_id: String,
+    #[serde(default)]
+    pub locked: bool,
     pub kind: String,
     pub media_type: String,
     pub name: String,
@@ -43,7 +45,7 @@ impl AssetInfo {
             size: self.size,
             media_type: self.media_type.clone(),
             revision: self.revision,
-            locked: false,
+            locked: self.locked,
         }
     }
 }
@@ -644,7 +646,10 @@ pub async fn handle_http(
                     StatusCode::NOT_MODIFIED,
                     [
                         (header::ETAG, tag),
-                        (header::CACHE_CONTROL, "private, max-age=86400".into()),
+                        (
+                            header::CACHE_CONTROL,
+                            crate::blobs::private_cache(info.locked).into(),
+                        ),
                     ],
                 )
                     .into_response());
@@ -668,7 +673,7 @@ pub async fn handle_http(
                 &file,
                 "image/webp",
                 &tag,
-                "private, max-age=86400",
+                crate::blobs::private_cache(info.locked),
             )
             .await
             .map_err(|_| AppError::internal());
@@ -744,7 +749,7 @@ pub async fn handle_http(
                 &file,
                 "video/mp4",
                 &format!("\"{}-v\"", info.blob_id),
-                "private, max-age=86400",
+                crate::blobs::private_cache(info.locked),
             )
             .await
             .map_err(|_| AppError::with("notFound", 404, "This video is still being prepared."));

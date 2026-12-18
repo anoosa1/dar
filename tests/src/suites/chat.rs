@@ -1205,7 +1205,7 @@ pub async fn chat_whatsapp_lifecycle(t: &Ctx) -> Result<()> {
     let pin = uuid();
     let snapshot = db.call("service_backup", json!([pin])).await?;
     db.call("service_release_backup", json!([pin])).await?;
-    assert_eq!(snapshot["format"], json!("dar-backup-v12"));
+    assert_eq!(snapshot["format"], support::BACKUP_FORMAT);
     assert_eq!(snapshot["chat"]["accounts"].as_array().unwrap().len(), 1);
     assert!(snapshot["chat"]["messages"].as_array().unwrap().len() >= 9);
     let kept: Vec<String> = snapshot["chat"]["media"]

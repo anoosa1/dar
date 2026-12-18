@@ -7,6 +7,9 @@ count as ordinary Claude Code usage on that subscription. There is no API key
 flow. The login stays in the configured Claude home (`CLAUDE_CONFIG_DIR`) and is
 bound to one immutable Dar account ID. Tested with CLI 2.1.322.
 
+Claude Code shares the [Dar project workflow](codex.md#dar-projects) with
+Codex, including private native Git checkouts and explicit branch review.
+
 ## Connect
 
 **NixOS:**

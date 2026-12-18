@@ -11,7 +11,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub const PERMISSIONS: [&str; 3] = ["ownUserData:read", "ownUserData:write", "regional:read"];
+pub const PERMISSIONS: [&str; 4] = [
+    "ownUserData:read",
+    "ownUserData:write",
+    "regional:read",
+    "files:workspace",
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackageInput {

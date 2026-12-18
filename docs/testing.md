@@ -15,6 +15,25 @@ cores, at most 5), each with its own instances and Chromium. Each run's logs, ro
 screenshots stay in the folder it prints; a failing case also saves `failure-<case>-<n>.png`
 of the pages its suite left open.
 
+Run `DAR_TEST_FUSE=1 cargo xtask verify --only '=desktop' --only '=git-native'`
+on Linux with access to `/dev/fuse` and `fusermount3`. This adds real mount
+reads, save-by-rename and failing flushes to the isolated profile, browser,
+sync and Git cases. Without the flag, sync and clone tests still run.
+`nix build .#checks.x86_64-linux.desktop-vm --no-link -L` exercises the
+packaged user service under systemd, Midnight Commander, video seeking and
+Notes over HTTPS and local transfers as an unprivileged user. It captures
+the URL each app gives the browser. The desktop suite verifies an actual
+save in the web Notes editor.
+
+For the storage release, run the full suite with `DAR_TEST_FUSE=1` and
+both [NixOS VM checks](deployment.md#checks). Use only the disposable pilot in
+`git-native`. It exercises interrupted publication and conversion, quota
+failures, restore, and a browser review checked by fetching from a separate
+clone. `books`, `photos-sharing` and `photos-library` check authorized reads,
+cache revalidation after revocation and Locked content. `torrents` uses a
+loopback swarm and compares selected bytes, IDs, revisions and digests with
+the Files change feed.
+
 ## The acceptance suite (`tests/`)
 
 The suites test the whole stack: SpacetimeDB with the module, the runtime, the client in

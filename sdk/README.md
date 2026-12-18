@@ -1,7 +1,7 @@
 # Dar app SDK v1
 
-Installed apps are trusted administrator-approved code. Node hooks and same-origin
-browser code are not sandboxed. Never put secrets in a browser bundle or manifest.
+Installed apps are trusted administrator-approved code running in Dar's browser
+origin. Never put secrets in a browser bundle or manifest.
 The SDK is experimental v1; manifests use `apiVersion: 1` and exact package versions.
 
 ## Host integration
@@ -22,7 +22,7 @@ The SDK is experimental v1; manifests use `apiVersion: 1` and exact package vers
 Maintainers can distribute the SDK without publishing to npm:
 
 ```sh
-cd next/sdk
+cd sdk
 npm pack --pack-destination /tmp
 ```
 
@@ -105,19 +105,44 @@ Declare `ownUserData:read` and/or `ownUserData:write` as needed. Declare
 Do not use browser credentials or the visible session to bypass supported SDK
 operations; code is trusted, so this is an author obligation, not a sandbox claim.
 
-## Optional Node hook
+## Editing Files
 
-Set `server` in `app.json` to your Node entry. Export `activate(context)` returning
-`{handle(request)}`. Requests under `/api/v1/apps/{appId}/api/...` pass native
-session and CSRF checks first. The request includes method, relative path, query,
-bounded JSON body, authenticated user, abort signal and scoped data helpers.
-Return a JSON value. No raw database token, response object or arbitrary router is
-provided. Use the same declared own-user data permissions.
+Declare `files:workspace` in the manifest's permissions. Use a signed-in browser
+session. The Rust runtime hosts the workspace API and leaves packages with a
+Node `server` hook disabled.
 
-Use `context.effect(() => { const timer = setInterval(...); return () =>
-clearInterval(timer); })` and `context.signal`. Effects are owned by a per-app
-Cordis context. Startup failures mark that app unavailable; recovery mode can
-disable all external apps. Code that blocks Node's event loop or exits the process
-cannot be contained by this trusted in-process API.
+```ts
+import {fileWorkspaces, type AppHost} from "@dar/app-sdk";
 
-See the separately packaged `apps/prayer-times` example and `docs/apps.md` in Dar.
+async function edit(host: AppHost, id: string, revision: number) {
+  const files = fileWorkspaces(host);
+  let draft = await files.checkout(id, revision);
+  const text = await (await files.read(draft)).text();
+  draft = await files.write(draft, new Blob([text.trimEnd(), "\n"]));
+  return files.publish(draft); // {fileId, revision} in Files
+}
+```
+
+Use `files.create(parentId, name, mediaType)` to start an empty output. An empty
+parent ID selects the account root. Checkout and publication are limited to
+owned, unlocked, sync-eligible Files. The app cannot supply a host path or a
+blob digest. Drafts stay private to this account and app until publication.
+
+Keep the draft returned by each write. Its `revision` guards reads, writes,
+publication and discard. Its `expectedRevision` pins the original Files version.
+On HTTP 409, call `files.list()` and let the user compare the saved draft with
+the current file. Preserve the draft until they publish, save a copy or call
+`files.discard(draft)`. A failed quota check also leaves the draft available.
+After an interrupted publication, check the returned drafts and the target
+`fileId` before starting another edit.
+
+Drafts survive runtime restarts on the same host. Operator backups exclude
+them. Each account and app can have 32 open drafts totalling 256 MiB, with a
+64 MiB limit per file. Larger downloads and multi-file jobs use the runtime's
+staging primitives.
+
+The SDK uses `/api/v1/apps/{appId}/workspaces`. GET lists drafts and POST
+creates or checks out one. Use GET or PUT on `/{id}/content`, POST on
+`/{id}/publish` and DELETE on `/{id}`. Each operation on a specific draft
+requires its quoted `If-Match` revision. PUT sends raw bytes with a content
+length. Mutations require the session's CSRF token.

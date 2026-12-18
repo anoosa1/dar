@@ -176,13 +176,13 @@ pub async fn handle_http(
     {
         if *method == Method::GET {
             let value = agent
-                .branch(session_id, user_id, thread_id, false, &runtime.blobs)
+                .branch(session_id, user_id, thread_id, false, runtime)
                 .await?;
             return Ok(json_response(&value, StatusCode::OK));
         }
         if *method == Method::POST {
             let value = agent
-                .branch(session_id, user_id, thread_id, true, &runtime.blobs)
+                .branch(session_id, user_id, thread_id, true, runtime)
                 .await?;
             return Ok(json_response(&value, StatusCode::CREATED));
         }
@@ -420,7 +420,9 @@ pub async fn handle_http(
         }
         input.insert("threadId".into(), json!(thread_id));
         input.insert("revision".into(), json!(revision));
-        let value = agent.start(session_id, user_id, input).await?;
+        let value = agent
+            .start(session_id, user_id, input, runtime.git.clone())
+            .await?;
         return Ok(json_response(&value, StatusCode::CREATED));
     }
 
@@ -444,9 +446,7 @@ pub async fn handle_http(
             .get("path")
             .map(String::as_str)
             .ok_or_else(AppError::invalid)?;
-        let value = agent
-            .read_file(session_id, user_id, thread_id, rel)
-            .await?;
+        let value = agent.read_file(session_id, user_id, thread_id, rel).await?;
         return Ok(json_response(&value, StatusCode::OK));
     }
 

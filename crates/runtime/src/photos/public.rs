@@ -222,7 +222,7 @@ async fn dispatch(
                 &file,
                 "image/webp",
                 &format!("\"{}-{size}\"", info.blob_id),
-                "private, max-age=3600",
+                crate::blobs::private_cache(info.locked),
             )
             .await
             .map_err(|_| AppError::internal());
@@ -292,7 +292,7 @@ async fn dispatch(
                 &file,
                 "video/mp4",
                 &format!("\"{}-v\"", info.blob_id),
-                "private, max-age=3600",
+                crate::blobs::private_cache(info.locked),
             )
             .await
             .map_err(|_| AppError::with("notFound", 404, "This video is still being prepared."));

@@ -6,8 +6,172 @@ use dar_acceptance::prelude::*;
 
 pub const SUITE: Suite = Suite {
     name: "apps",
-    cases: &[case!(installed_apps_isolation_quotas_and_restore, 60)],
+    cases: &[
+        case!(installed_apps_isolation_quotas_and_restore, 60),
+        case!(file_workspaces, 100),
+    ],
 };
+
+async fn file_workspaces(t: &Ctx) -> Result<()> {
+    use dar_acceptance::browser::Cookie;
+    use std::fs;
+
+    let dir = t.temp("app-drafts")?;
+    let mut packages = Vec::new();
+    for name in ["editor", "viewer", "second"] {
+        let package = dir.join(name);
+        fs::create_dir(&package)?;
+        fs::write(
+            package.join("client.js"),
+            "export function mount(){return ()=>{}}",
+        )?;
+        let permissions = if name == "viewer" {
+            json!([])
+        } else {
+            json!(["files:workspace"])
+        };
+        fs::write(package.join("dar-app.json"), json!({
+            "id":format!("org.test.{name}"), "name":name, "apiVersion":1, "version":"1.0.0",
+            "license":"MIT", "client":"client.js", "styles":[], "files":["client.js"], "permissions":permissions
+        }).to_string())?;
+        packages.push(json!({"path":package}));
+    }
+    let registry = dir.join("apps.json");
+    fs::write(&registry, json!(packages).to_string())?;
+    let instance = Instance::isolated(
+        &dir,
+        "drafts",
+        InstanceConfig {
+            apps_file: Some(registry),
+            ..Default::default()
+        },
+        true,
+    )
+    .await?;
+    session::setup_admin(&instance.base).await?;
+    let admin = login(&instance.base).await?;
+    create_user(&admin, "writer", "Other writer", PASSWORD).await?;
+    let other = login_as(&instance.base, "writer", PASSWORD).await?;
+    let base = "/api/v1/apps/org.test.editor/workspaces";
+    admin
+        .get("/api/v1/apps/org.test.viewer/workspaces")
+        .await?
+        .expect(403)?;
+    let file_id = session::upload(&admin, "Original.txt", "original")
+        .await?
+        .file_id;
+    let source = format!("/api/v1/files/{file_id}/content");
+    let checkout = json!({"fileId":file_id, "expectedRevision":1});
+    other.post(base, &checkout).await?.expect(404)?;
+    let first = admin.post(base, &checkout).await?.expect(200)?.json()?;
+    let id = first["id"].as_str().context("workspace id")?;
+    let at = |method: &str, path: &str, revision: u32| {
+        admin
+            .request(method, &format!("{base}/{id}{path}"))
+            .header("if-match", format!("\"{revision}\""))
+    };
+    let read = || at("GET", "/content", 2).send();
+    assert_eq!(
+        at("GET", "/content", 1).send().await?.text().await?,
+        "original"
+    );
+    at("PUT", "/content", 1)
+        .body("my edit")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        at("PUT", "/content", 1)
+            .body("stale")
+            .send()
+            .await?
+            .status()
+            .as_u16(),
+        409
+    );
+    assert_eq!(admin.get(&source).await?.text(), "original");
+    assert_eq!(other.get_json(base).await?["items"], json!([]));
+    assert_eq!(
+        admin
+            .get_json("/api/v1/apps/org.test.second/workspaces")
+            .await?["items"],
+        json!([])
+    );
+    instance.kill_now().await?;
+    instance.restart().await?;
+    assert_eq!(admin.get_json(base).await?["items"][0]["revision"], 2);
+    assert_eq!(read().await?.text().await?, "my edit");
+
+    // A quota change after checkout must leave both versions intact.
+    let identity = IdentityAdmin::new(&instance.base).await?;
+    let me = admin.get_json("/api/v1/auth/session").await?["user"]["id"]
+        .as_str()
+        .context("admin ID")?
+        .to_owned();
+    let quota = format!("/users/{me}/storage");
+    identity
+        .write(&quota, "PUT", Some(&json!({"quota":8})), None)
+        .await?
+        .expect(200)?;
+    assert_eq!(
+        at("POST", "/publish", 2).send().await?.status().as_u16(),
+        507
+    );
+    assert_eq!(admin.get(&source).await?.text(), "original");
+    assert_eq!(read().await?.text().await?, "my edit");
+    identity
+        .write(&quota, "PUT", Some(&json!({"quota":null})), None)
+        .await?
+        .expect(200)?;
+
+    // A second editor publishes via the actual browser bundle. The losing
+    // draft must remain available for recovery after the Files conflict.
+    let browser = Browser::shared().await?;
+    let context = browser.new_context_sized(1000, 700).await?;
+    let (name, value) = admin.cookie.split_once('=').context("cookie")?;
+    context
+        .add_cookies(vec![Cookie::for_url(name, value, &instance.base)])
+        .await?;
+    let page = context.new_page().await?;
+    page.goto(&instance.base).await?;
+    let result = page.evaluate_with(r#"async ({csrfToken, fileId}) => {
+        const {fileWorkspaces} = await import('/sdk.js');
+        const files = fileWorkspaces({id:'org.test.editor',session:{csrfToken},signal:new AbortController().signal});
+        const original = await files.checkout(fileId, 1);
+        const saved = await files.write(original, new Blob(['new version']));
+        const edited = await files.publish(saved);
+        const fresh = await files.create('', 'Result.txt', 'text/plain');
+        const abandoned = await files.create('', 'Abandoned.txt', 'text/plain');
+        await files.discard(abandoned);
+        const output = await files.publish(await files.write(fresh, new Blob(['result'])));
+        const [left] = await files.list();
+        return {edited,output,remaining:await (await files.read(left)).text()};
+    }"#, json!({"csrfToken":admin.csrf_token,"fileId":file_id})).await?;
+    context.close().await?;
+    assert_eq!(result["edited"], json!({"fileId":file_id,"revision":2}));
+    assert_eq!(result["remaining"], "my edit");
+    let new_id = result["output"]["fileId"]
+        .as_str()
+        .context("published file")?;
+    assert_eq!(
+        admin
+            .get(&format!("/api/v1/files/{new_id}/content"))
+            .await?
+            .text(),
+        "result"
+    );
+    assert_eq!(
+        at("POST", "/publish", 2).send().await?.status().as_u16(),
+        409
+    );
+    assert_eq!(admin.get(&source).await?.text(), "new version");
+    assert_eq!(read().await?.text().await?, "my edit");
+    admin.delete(&format!("{base}/{id}")).await?.expect(428)?;
+    at("DELETE", "", 2).send().await?.error_for_status()?;
+    assert_eq!(admin.get_json(base).await?["items"], json!([]));
+    instance.close().await;
+    Ok(())
+}
 
 pub async fn installed_apps_isolation_quotas_and_restore(t: &Ctx) -> Result<()> {
     let instance = t.fixture().await?;
@@ -214,7 +378,7 @@ pub async fn installed_apps_isolation_quotas_and_restore(t: &Ctx) -> Result<()> 
     let pin = uuid();
     let snapshot = db.call("service_backup", json!([pin])).await?;
     db.call("service_release_backup", json!([pin])).await?;
-    assert_eq!(snapshot["format"], "dar-backup-v12");
+    assert_eq!(snapshot["format"], support::BACKUP_FORMAT);
     assert!(
         snapshot["apps"]["data"]
             .as_array()

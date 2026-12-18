@@ -500,7 +500,14 @@ pub async fn generated_nixos_nginx_proxy(t: &Ctx) -> Result<()> {
                     page.get_by_role("button", "Proxy persistence").wait_for().await?;
                 } else {
                     page.locator(".calendar-month").wait_for().await?;
-                    page.get_by_role("button", "Proxy calendar").include_hidden().wait_for_state(State::Attached).await?;
+                    // Verify the saved calendar in the phone's navigation drawer.
+                    if width == 390 {
+                        page.get_by_role("button", "Open navigation").click().await?;
+                    }
+                    page.get_by_role("button", "Proxy calendar").wait_for().await?;
+                    if width == 390 {
+                        page.keyboard().press("Escape").await?;
+                    }
                 }
                 page.wait_for_function(r#"() => !document.querySelector('[role="alert"]') && !document.body.textContent.includes("Connecting…")"#).await?;
                 assert_eq!(page.locator(".connection-state,.error-banner").count().await?, 0);

@@ -1,4 +1,4 @@
-export const appPermissions = ["ownUserData:read", "ownUserData:write", "regional:read"] as const;
+export const appPermissions = ["ownUserData:read", "ownUserData:write", "regional:read", "files:workspace"] as const;
 export type AppPermission = typeof appPermissions[number];
 export interface AppManifest {
   id:string; name:string; version:string; apiVersion:1; license:string;

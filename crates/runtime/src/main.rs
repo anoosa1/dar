@@ -14,6 +14,7 @@ mod books;
 mod chat;
 mod dav;
 mod db;
+mod desktop;
 mod digests;
 mod error;
 mod git;
@@ -36,6 +37,8 @@ mod prayers;
 mod preferences;
 mod root;
 mod scim_model;
+mod staging;
+mod torrents;
 mod zip_write;
 
 use std::path::PathBuf;
@@ -104,6 +107,8 @@ async fn shutdown() {
 }
 
 fn main() {
+    // HTTPS (reqwest for trackers and the rest) uses rustls with the ring provider: no C crypto.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = command(&args) {
         std::process::exit(code);
@@ -194,6 +199,9 @@ async fn async_main(args: Vec<String>) {
             env!("CARGO_MANIFEST_DIR").to_owned() + "/../../target/client-fast"
         })),
     };
+    if let Err(error) = git::native::startup(&db, &root).await {
+        fail(format!("Git storage recovery failed: {}", error.message));
+    }
     let identity = oidc::Oidc::open(&origin, development, &auth::secrets_dir(&root), db.clone())
         .unwrap_or_else(|e| fail(format!("The identity provider could not start: {e}")));
     let oidc_file = optional("DAR_OIDC_FILE");
@@ -258,6 +266,9 @@ async fn async_main(args: Vec<String>) {
     let agent = agent::AgentRuntime::open(db.clone(), &root, codex_file, claude_file)
         .await
         .unwrap_or_else(|e| fail(format!("The agent runtime could not start: {e}")));
+    let torrents_config = torrents::TorrentsConfig::from_env().unwrap_or_else(|e| fail(e));
+    let torrents_enabled = !installed::app_disabled(&db, "torrents").await.unwrap_or(false);
+    let torrents = torrents::TorrentsRuntime::new(db.clone(), blobs.clone(), &root, torrents_config);
     let runtime = Arc::new(http::Runtime::new(
         config,
         db.clone(),
@@ -274,6 +285,7 @@ async fn async_main(args: Vec<String>) {
         immich,
         chat,
         agent,
+        torrents.clone(),
     ));
     runtime
         .publish_installed_apps()
@@ -292,12 +304,17 @@ async fn async_main(args: Vec<String>) {
         .await
         .unwrap_or_else(|e| fail(format!("Temporary uploads could not be cleared: {e}")));
     maintenance::start_loop(runtime.clone());
+    torrents.start(torrents_enabled).await;
     runtime.checksums.nudge();
     runtime.texts.nudge();
     let checksums = runtime.checksums.clone();
     let texts = runtime.texts.clone();
     let app = axum::Router::new()
         .route("/api/v1/chat/live", axum::routing::get(http::chat_live))
+        .route(
+            "/api/v1/torrents/live",
+            axum::routing::get(http::torrents_live),
+        )
         .route("/dav/git/{*rest}", axum::routing::any(http::handle))
         .route(news::NEXTCLOUD_BASE, axum::routing::any(http::handle))
         .route(
@@ -324,6 +341,8 @@ async fn async_main(args: Vec<String>) {
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
         .unwrap_or_else(|e| fail(format!("Dar could not listen on {host}:{port}: {e}")));
+    let local = desktop::listen(&runtime, optional("DAR_DESKTOP_SOCKET"))
+        .unwrap_or_else(|e| fail(format!("Cannot open the desktop socket: {e}")));
     println!("Dar (Rust runtime) listening at {origin}.");
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
@@ -365,6 +384,11 @@ async fn async_main(args: Vec<String>) {
         }
     }
     let _ = stop_tx.send(true);
+    if let Some((task,path)) = local {
+        task.abort();
+        let _ = task.await;
+        let _ = std::fs::remove_file(path);
+    }
     runtime.news.close().await;
     runtime.mail.close().await;
     runtime.chat.close().await;
@@ -372,5 +396,6 @@ async fn async_main(args: Vec<String>) {
     runtime.photos.close().await;
     runtime.books.close().await;
     runtime.agent.close().await;
+    runtime.torrents.close().await;
     drop(lock);
 }

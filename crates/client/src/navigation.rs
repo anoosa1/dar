@@ -30,6 +30,7 @@ pub fn handles(path: &str) -> bool {
             | "/git"
             | "/agent"
             | "/prayers"
+            | "/torrents"
             | "/settings"
             | "/identity"
     ) || path

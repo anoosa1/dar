@@ -23,7 +23,7 @@ pub struct AppEntry {
     pub href: String,
 }
 
-const APPS: [(&str, &str, &str, &str); 13] = [
+const APPS: [(&str, &str, &str, &str); 14] = [
     ("files", "Files", "folder", "/"),
     ("photos", "Photos", "image", "/photos"),
     ("books", "Books", "book", "/books"),
@@ -37,6 +37,7 @@ const APPS: [(&str, &str, &str, &str); 13] = [
     ("agent", "Agent", "agent", "/agent"),
     ("git", "Git", "branch", "/git"),
     ("prayers", "Prayer Times", "clock", "/prayers"),
+    ("torrents", "Torrents", "download", "/torrents"),
 ];
 
 pub fn app_tint_class(id: &str) -> &'static str {
@@ -54,6 +55,7 @@ pub fn app_tint_class(id: &str) -> &'static str {
         "agent" => "app-tint-agent",
         "git" => "app-tint-git",
         "prayers" => "app-tint-prayers",
+        "torrents" => "app-tint-torrents",
         _ => "app-tint-other",
     }
 }
@@ -348,16 +350,14 @@ fn AllAppsSwitcher(
 #[component]
 fn InlineThemeSwitch(session: BrowserSession) -> impl IntoView {
     let session = StoredValue::new(session);
+    let shared = context().preferences;
     let busy = RwSignal::new(false);
     let current = Memo::new(move |_| {
-        context()
-            .preferences
-            .value
-            .with(|p| {
-                p.as_ref()
-                    .and_then(|p| p.appearance.clone())
-                    .unwrap_or_else(|| "system".into())
-            })
+        shared.value.with(|p| {
+            p.as_ref()
+                .and_then(|p| p.appearance.clone())
+                .unwrap_or_else(|| "system".into())
+        })
     });
     let pick = move |theme: &'static str| {
         if busy.get_untracked() {
@@ -366,17 +366,17 @@ fn InlineThemeSwitch(session: BrowserSession) -> impl IntoView {
         let session = session.get_value();
         busy.set(true);
         spawn_local(async move {
-            let shared = context().preferences;
             let rev = shared
                 .value
-                .with_untracked(|p| p.as_ref().map(|p| p.revision).unwrap_or(0));
+                .try_with_untracked(|p| p.as_ref().map(|p| p.revision).unwrap_or(0))
+                .unwrap_or(0);
             let res = save_preferences(serde_json::json!({ "appearance": theme }), rev, &session).await;
             if let Ok(updated) = res {
-                shared.value.set(Some(updated));
+                let _ = shared.value.try_set(Some(updated));
             } else if let Ok(fresh) = api::get::<crate::shared::Preferences>(crate::shared::PREFERENCES).await
                 && let Ok(updated) = save_preferences(serde_json::json!({ "appearance": theme }), fresh.revision, &session).await
             {
-                shared.value.set(Some(updated));
+                let _ = shared.value.try_set(Some(updated));
             }
             let _ = busy.try_set(false);
         });
@@ -937,9 +937,10 @@ pub fn GlobalSearch(#[prop(into)] account: String) -> impl IntoView {
     }
 }
 
-const ORDER: [&str; 9] = [
+const ORDER: [&str; 10] = [
     "Photos",
     "Files",
+    "Torrents",
     "Contacts",
     "Calendar",
     "Notes",
@@ -953,6 +954,7 @@ fn group_icon(group: &str) -> &'static str {
     match group {
         "Photos" => "image",
         "Files" => "file",
+        "Torrents" => "download",
         "Contacts" => "contacts",
         "Calendar" => "calendar",
         "Notes" => "file",

@@ -1,6 +1,4 @@
-//! Files records, uploads and WebDAV operations (`next/module/src/index.ts`, Files parts).
-//! Not yet ported: navigation and the `my_files` view, favorites and public-share reducers,
-//! history, Photos and Git hooks, maintenance, backups and restore.
+//! Files records, uploads, WebDAV operations and transactional change notifications.
 
 use serde_json::json;
 use spacetimedb::{ProcedureContext, ReducerContext, Table};
@@ -14,7 +12,7 @@ use crate::{
 };
 
 pub const LOCKED_FOLDER_TYPE: &str = "inode/x-dar-locked";
-pub const MAX_FILE_BYTES: f64 = 16.0 * 1024.0 * 1024.0 * 1024.0;
+pub const MAX_FILE_BYTES: f64 = 128.0 * 1024.0 * 1024.0 * 1024.0;
 
 /// Which session may open the Locked folder.
 #[derive(Clone, Copy)]
@@ -115,6 +113,12 @@ pub fn access(
 }
 
 pub fn writable(ctx: &ReducerContext, id: &str, user_id: &str, unlock: Unlock) -> Res<FileEntry> {
+    let entry = write_access(ctx, id, user_id, unlock)?;
+    crate::conversion::writable(ctx, id)?;
+    Ok(entry)
+}
+
+fn write_access(ctx: &ReducerContext, id: &str, user_id: &str, unlock: Unlock) -> Res<FileEntry> {
     let entry = ctx
         .db
         .file_entries()
@@ -133,7 +137,25 @@ pub fn writable(ctx: &ReducerContext, id: &str, user_id: &str, unlock: Unlock) -
     if !matches!(role, Some(Role::Write | Role::Owner)) {
         return fail("forbidden");
     }
+    crate::native_git::idle(ctx, id)?;
     Ok(entry)
+}
+
+/// Native repository children exist only as Git objects. This also guards
+/// internal publishers that already resolved their target by path.
+pub(crate) fn allow_children(ctx: &ReducerContext, parent_id: &str) -> Res<()> {
+    crate::conversion::writable_child(ctx, parent_id)?;
+    if !parent_id.is_empty()
+        && ctx
+            .db
+            .native_repos()
+            .id()
+            .find(parent_id.to_owned())
+            .is_some()
+    {
+        return fail("forbidden");
+    }
+    Ok(())
 }
 
 /// The owner of a new child of `parent_id`.
@@ -146,7 +168,8 @@ pub(crate) fn destination(
     if parent_id.is_empty() {
         return Ok(user_id.to_owned());
     }
-    let parent = writable(ctx, parent_id, user_id, unlock)?;
+    let parent = write_access(ctx, parent_id, user_id, unlock)?;
+    allow_children(ctx, parent_id)?;
     if parent.kind != "folder" {
         return fail("invalidInput");
     }
@@ -176,11 +199,13 @@ pub(crate) fn children(ctx: &ReducerContext, owner_id: &str, folder_id: &str) ->
 pub(crate) fn touch_folder(ctx: &ReducerContext, owner_id: &str, parent_id: &str) {
     if !parent_id.is_empty() {
         if let Some(parent) = ctx.db.file_entries().id().find(parent_id.to_owned()) {
+            crate::git::working_tree_changed(ctx, parent_id);
             ctx.db.file_entries().id().update(FileEntry {
                 revision: parent.revision + 1,
                 modified_at: now(ctx),
                 ..parent
             });
+            crate::desktop::changed(ctx, owner_id, parent_id, "updated");
         }
         return;
     }
@@ -223,11 +248,13 @@ pub(crate) fn event(
         })
         .unwrap_or_default();
     touch_folder(ctx, owner_id, &parent);
+    crate::desktop::changed(ctx, owner_id, file_id, action);
     crate::photo_sync::photo_file_event(ctx, owner_id, file_id, action);
 }
 
 /// Moves or renames an entry, keeping its favorite and share listings in step (`historyFiles.move`).
 pub fn move_listed(ctx: &ReducerContext, entry: &FileEntry, parent_id: &str, name: &str) {
+    crate::desktop::before_move(ctx, entry);
     ctx.db.file_entries().id().update(FileEntry {
         name: name.into(),
         parent_id: parent_id.into(),
@@ -311,6 +338,7 @@ pub fn create_folder_for(
     unlock: Unlock,
 ) -> Res<()> {
     opaque_id(id)?;
+    crate::conversion::unreserved(ctx, id)?;
     let name = name_of(name)?;
     let owner_id = destination(ctx, parent_id, user_id, unlock)?;
     let list_key = key(&owner_id, parent_id, &name);
@@ -363,6 +391,7 @@ pub fn rename_entry(
         return fail("conflict");
     }
     // Renaming and moving keep the modified time: it dates the content.
+    crate::desktop::before_move(ctx, &entry);
     ctx.db.file_entries().id().update(FileEntry {
         name: name.clone(),
         list_key,
@@ -416,6 +445,7 @@ pub fn move_for(
     if find_key(ctx, &list_key).is_some_and(|e| e.id != entry.id) {
         return fail("conflict");
     }
+    crate::desktop::before_move(ctx, &entry);
     ctx.db.file_entries().id().update(FileEntry {
         name: name.clone(),
         parent_id: parent_id.into(),
@@ -465,6 +495,7 @@ pub fn copy_for(
     unlock: Unlock,
 ) -> Res<()> {
     opaque_id(new_id)?;
+    crate::conversion::unreserved(ctx, new_id)?;
     let source = ctx
         .db
         .file_entries()
@@ -505,6 +536,9 @@ pub fn copy_for(
     )];
     let (mut count, mut bytes) = (0, 0.0);
     while let Some((item, item_id, item_parent, item_name)) = pending.pop() {
+        if item.kind == "folder" {
+            allow_children(ctx, &item.id)?;
+        }
         count += 1;
         if count > 500 {
             return fail("operationTooLarge");
@@ -524,6 +558,9 @@ pub fn copy_for(
             ..item.clone()
         };
         ctx.db.file_entries().insert(entry.clone());
+        if item_id != new_id {
+            crate::desktop::changed(ctx, &owner_id, &item_id, "copied");
+        }
         if entry.kind == "file" {
             bytes += entry.size;
             ctx.db.versions().insert(Version {
@@ -624,6 +661,7 @@ pub fn restore_for(
     expected_revision: u32,
     unlock: Unlock,
 ) -> Res<()> {
+    crate::conversion::writable(ctx, id)?;
     let entry = ctx
         .db
         .file_entries()
@@ -640,6 +678,7 @@ pub fn restore_for(
         .filter(|p| access(ctx, p, user_id, unlock).is_some())
         .map(|p| p.id)
         .unwrap_or_default();
+    allow_children(ctx, &parent_id)?;
     let list_key = key(user_id, &parent_id, &entry.name);
     if find_key(ctx, &list_key).is_some() {
         return fail("conflict");
@@ -664,6 +703,7 @@ pub fn delete_for(
     expected_revision: u32,
     unlock: Unlock,
 ) -> Res<()> {
+    crate::conversion::writable(ctx, id)?;
     let entry = ctx
         .db
         .file_entries()
@@ -692,6 +732,9 @@ pub fn delete_for(
         if item.kind == "folder"
             && let Some(repo) = ctx.db.file_repos().id().find(item.id.clone())
         {
+            if ctx.db.native_repos().id().find(repo.id.clone()).is_some() {
+                return fail("forbidden");
+            }
             crate::history::drop_repo(ctx, &repo)?;
         }
         for version in ctx
@@ -779,7 +822,7 @@ pub fn empty_trash(ctx: &ReducerContext) -> Res<()> {
 
 // ---------- Uploads ----------
 
-fn valid_media_type(value: &str) -> bool {
+pub(crate) fn valid_media_type(value: &str) -> bool {
     let token = |s: &str| {
         !s.is_empty()
             && s.bytes()
@@ -808,6 +851,7 @@ pub fn begin_upload_for(
 ) -> Res<Upload> {
     opaque_id(id)?;
     opaque_id(file_id)?;
+    crate::conversion::unreserved(tx, file_id)?;
     if size.fract() != 0.0
         || !(0.0..=MAX_FILE_BYTES).contains(&size)
         || !valid_media_type(media_type)
@@ -936,6 +980,7 @@ pub fn finish_upload_for(
         return fail("conflict");
     }
     let existing = ctx.db.file_entries().id().find(upload.file_id.clone());
+    crate::conversion::unreserved(ctx, &upload.file_id)?;
     if upload.expected_revision > 0 {
         let existing = existing.as_ref().ok_or("notFound")?;
         writable(ctx, &existing.id, user_id, unlock)?;
@@ -1186,11 +1231,14 @@ fn dav(
         for part in &parts[..parts.len() - 1] {
             let clean = name_of(part)?;
             let found = find_key(tx, &key(&user.id, &parent_id, &clean));
-            let Some(found) = found
-                .filter(|f| !f.trashed && !is_locked_root(f) && f.kind == "folder")
+            let Some(found) =
+                found.filter(|f| !f.trashed && !is_locked_root(f) && f.kind == "folder")
             else {
                 return Ok((None, None));
             };
+            // A sync client must not see every path below a storage change
+            // turn into a successful listing of an empty directory or a 404.
+            allow_children(tx, &found.id)?;
             parent_id = found.id;
         }
         let leaf_name = name_of(parts[parts.len() - 1])?;
@@ -1203,7 +1251,11 @@ fn dav(
         if let Some(pair) = found {
             return Ok(pair);
         }
-        let last = raw.split('/').filter(|p| !p.is_empty()).next_back().unwrap_or("");
+        let last = raw
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .next_back()
+            .unwrap_or("");
         name_of(last)?;
         fail("conflict")
     };
@@ -1253,6 +1305,7 @@ fn dav(
             while index < pending.len() {
                 let (folder_id, folder_path) = pending[index].clone();
                 index += 1;
+                allow_children(tx, &folder_id)?;
                 for child in children(tx, &user.id, &folder_id) {
                     if found.len() >= 10_000 {
                         return fail("operationTooLarge");
@@ -1307,6 +1360,7 @@ fn dav(
             ..target.clone()
         });
         touch_folder(tx, &target.owner_id, &target.parent_id);
+        crate::desktop::changed(tx, &target.owner_id, &target.id, "updated");
         return Ok(json!({ "revision": target.revision + 1 }).to_string());
     }
     check_revision(&entry, expected_revision)?;

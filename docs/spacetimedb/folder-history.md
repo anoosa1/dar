@@ -1,5 +1,14 @@
 # Folder history
 
+This page covers writable tracked folders. [Native Git](../git.md#isolated-creation-pilot)
+uses the same folder ID and grants. Its authoritative directory is
+`<root>/repositories/<id>.git`. Cache rebuilds and pruning never touch it.
+
+Ordinary tracked folders remain eligible for [desktop sync](../desktop.md).
+Files mutations, including a Git push, record changes in the same transaction.
+Switching storage or rolling back invalidates the owner's desktop cursor.
+An archived child disappearing from a listing never counts as a deletion.
+
 Git-like history for a Files folder, built on Files' own entries, versions and
 blobs (maintainer decision, November 16, 2026). Scion-shaped: the server owns
 history and commits are reducers. Git clients clone, fetch and push over HTTPS
@@ -51,8 +60,9 @@ the safety net for anything not committed.
   Merge checks each file still has the revision the agent started from.
 - Limits: 2,000 files and depth 32 per tracked folder, 2,000 paths per changeset,
   10,000 changesets, 50 tracked folders per account, 2 KiB messages.
-- Backups (format v9) include history and its Git objects and refs; restores accept
-  versions kept by history. Backups from before Git support restore without them.
+- Since v9, backups preserve history and the file versions kept only by history.
+  Snapshots made before Git support lack Git objects and refs. From v14, backups
+  also include the [Git tracker](../git.md#issues-and-pull-requests).
 
 ## Git
 
@@ -88,14 +98,28 @@ an app password: Files read access clones and fetches, Files write access pushes
   differences), shallow pushes, packs over 4 GiB, objects over 256 KiB, and more
   than 5,000 commits or 50,000 changed paths in one push (push in parts). Pushed
   objects are checked with `git index-pack --strict`.
-- **Uploads:** like Files uploads, a push may take as long as it keeps moving: a body is
-  dropped after a minute without new bytes, below 16 KiB a minute, or after 6 hours
-  (`runtime/upload-pace.ts`). While Dar checks and stores a push it sends Git keep-alive
-  packets, so proxies do not time out. A push's new files are written in one batch and
-  made durable with one file-system flush (`sync --file-system`; each file is flushed
-  instead when there are fewer than 16 or that fails) and one directory flush.
+- **Uploads:** while applying a push, Dar sends a keep-alive every ten seconds when
+  the client negotiates side-band status reports. For each new blob, the
+  [runtime](../../crates/runtime/src/blobs.rs) flushes the temporary file, links it
+  into the blob store and flushes the directory. Existing content is reused.
+  See the [Git baseline](../git-baseline.md) for the cost of importing many files.
 
 ## API
+
+For native folders the overview identifies `storage` and the main `commit`.
+`GET /api/v1/files/history/<folderId>/tree?path=…` pins that commit. Pass the
+returned `commit` to subsequent subtree requests and to `/blob?path=…&commit=…`.
+Each read checks the current folder access and main ancestry. The History panel
+links to Git. Native folders reject changesets, restore and Stop tracking.
+For an `agent/<thread>` branch the existing merge and discard routes check
+the repository revision and use the [native Git transaction](../git.md#agent-review).
+Ordinary folders still stage Agent changes as Files versions.
+
+[Owner-approved conversion](../git.md#owner-choice) moves the former tree,
+versions and changesets into a private, read-only archive. Archived files leave
+current listings, search and app scans. DAV rejects traversal into native
+storage so clients cannot interpret the switch as an empty tree. Keep local
+drafts and move editing to a clone. Conversion never commits a dirty tree.
 
 Under `/api/v1/files/history/<folderId>`: `GET` overview (repository, status,
 branches, changesets in pages of 50), `POST` track or untrack, `POST /commits`,

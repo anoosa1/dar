@@ -1,6 +1,5 @@
 //! The Git app's API under `/api/v1/git` (`runtime/git/api.ts`, docs/git.md). Repositories are
-//! tracked folders; each read brings the folder's Git cache up to date under its lock and asks Git.
-//! Deleting a branch or tag goes through the same database push as `git push --delete`.
+//! opened under their folder lock. Branch and tag deletions follow the same path as pushes.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -14,8 +13,8 @@ use tokio_util::io::ReaderStream;
 
 use crate::error::{AppError, Result};
 use crate::git::{
-    EMPTY_TREE, GitState, MAIN_REF, RefCommand, ZERO, encode_component, git_command, git_full,
-    is_sha, lines, path_str, push_from_dar,
+    EMPTY_TREE, GitState, MAIN_REF, RefCommand, Storage, ZERO, encode_component, git_command,
+    git_full, is_sha, lines, path_str, push_from_dar,
 };
 use crate::http::{Api, json_response};
 
@@ -94,7 +93,7 @@ fn source_of(email: &str, subject: &str) -> &'static str {
     // Dar writes its own commits as <username>@dar.invalid; an Agent branch merge keeps its "Merge agent/…" message.
     if !email.ends_with("@dar.invalid") {
         "git"
-    } else if subject.starts_with("Merge agent/") {
+    } else if email == "agent@dar.invalid" || subject.starts_with("Merge agent/") {
         "agent"
     } else {
         "dar"
@@ -328,6 +327,19 @@ struct Git<'a> {
     r: &'a Api<'a>,
 }
 
+/// Only repository data is shared. Paths, permissions and tracker counts are per request.
+#[derive(Clone)]
+pub struct Summary {
+    storage: Storage,
+    generation: f64,
+    revision: f64,
+    modified_at: f64,
+    dirty: i64,
+    size: u64,
+    valid_until: f64,
+    detail: Value,
+}
+
 impl Git<'_> {
     fn session(&self) -> &str {
         self.r.session_id()
@@ -337,7 +349,7 @@ impl Git<'_> {
             .r
             .runtime
             .git
-            .call(self.session(), "repositories", json!({}))
+            .call(self.session(), "repositories", json!({ "brief": true }))
             .await?
             .as_array()
             .cloned()
@@ -372,23 +384,70 @@ impl Git<'_> {
             .await
     }
 
-    async fn summary(&self, row: &Value) -> Value {
-        let id = row["id"].as_str().unwrap_or_default();
+    async fn summary(&self, id: &str, listing: bool) -> Result<Value> {
+        let repos = &self.r.runtime.git;
+        let _guard = repos.lock(id).await;
+        let cached = repos.summaries.lock().expect("summaries").get(id).cloned();
+        let key = cached.as_ref().map_or(Value::Null, |c| {
+            json!({
+                "generation": c.generation, "revision": c.revision, "modifiedAt": c.modified_at
+            })
+        });
+        let mut state = repos.resolve_locked(self.session(), id, Some(key)).await?;
+        if state.actor != self.r.user_id() {
+            return Err(AppError::not_found());
+        }
+        let storage = state.storage;
+        let row = state.repository.take();
+        let dirty = state
+            .dirty
+            .or_else(|| cached.as_ref().map(|c| c.dirty))
+            .ok_or_else(AppError::internal)?;
+        let size = state
+            .size
+            .or_else(|| cached.as_ref().map(|c| c.size))
+            .ok_or_else(AppError::internal)?;
         let origin = &self.r.runtime.config.origin;
         let alias = if row["role"] == "owner" {
             git_alias(self.r.username(), row["path"].as_str().unwrap_or_default())
         } else {
             format!("/dav/git/{id}.git")
         };
-        let mut base = json!({ "id": id, "name": row["name"], "path": row["path"], "parentId": row["parentId"], "createdAt": row["createdAt"], "revision": row["revision"], "dirty": row["dirty"],
-            "agentBranches": row["agentBranches"], "size": row["size"], "role": row["role"], "openIssues": row["openIssues"], "openPulls": row["openPulls"],
+        let mut base = json!({ "id": id, "name": row["name"], "path": row["path"], "parentId": row["parentId"], "createdAt": row["createdAt"], "revision": row["revision"], "dirty": dirty,
+            "agentBranches": row["agentBranches"], "size": size, "role": row["role"], "openIssues": row["openIssues"], "openPulls": row["openPulls"],
             "clone": { "alias": format!("{origin}{alias}"), "id": format!("{origin}/dav/git/{id}.git") } });
+        if !state.native_generation.is_empty() {
+            base["storage"] = json!("native");
+            base["commit"] = json!(state.main);
+        }
         if !row["owner"].is_null() {
             base["owner"] = row["owner"].clone();
         }
         let detail = async {
-            let _guard = self.r.runtime.git.lock(id).await;
-            let (dir, state) = self.r.runtime.git.sync_locked(self.session(), id).await?;
+            let now = now_s();
+            if let Some(mut c) = cached
+                && c.storage == storage
+                && c.generation == state.generation
+                && c.revision == state.revision
+                && now < c.valid_until
+            {
+                let modified_at = state.modified_at;
+                // A cached summary must never hide a missing authoritative directory.
+                if storage == Storage::Native {
+                    repos.open_locked(self.session(), state).await?;
+                }
+                if c.modified_at != modified_at {
+                    c.dirty = dirty;
+                    c.modified_at = modified_at;
+                    repos
+                        .summaries
+                        .lock()
+                        .expect("summaries")
+                        .insert(id.into(), c.clone());
+                }
+                return Ok(c.detail);
+            }
+            let (dir, state) = repos.open_locked(self.session(), state).await?;
             let refs = lines(
                 &run(
                     &dir,
@@ -408,17 +467,23 @@ impl Git<'_> {
             } else {
                 0
             };
-            let since = now_s() - 84.0 * 86400.0;
+            const WEEK: f64 = 7.0 * 86400.0;
+            let since = now - 12.0 * WEEK;
+            let mut valid_until = now + WEEK;
             let mut weeks = [0u64; 12];
             let mut updated = row["createdAt"].as_f64().unwrap_or(0.0);
             if !refs.is_empty() {
                 let since_arg = format!("--since={}", since.floor() as i64);
                 for value in lines(&run(&dir, &["log", "--all", &since_arg, "--format=%ct"]).await?)
                 {
-                    let index =
-                        ((value.parse::<f64>().unwrap_or(0.0) - since) / (7.0 * 86400.0)).floor();
+                    let time = value.parse::<f64>().unwrap_or(0.0);
+                    let index = ((time - since) / WEEK).floor();
                     if (0.0..12.0).contains(&index) {
                         weeks[index as usize] += 1;
+                        // Expire as soon as a commit crosses a rolling weekly boundary.
+                        valid_until = valid_until.min(time + (12.0 - index) * WEEK);
+                    } else if time >= now {
+                        valid_until = valid_until.min(time);
                     }
                 }
                 let newest: f64 = text(&run(&dir, &["log", "--all", "-1", "--format=%ct"]).await?)
@@ -444,10 +509,26 @@ impl Git<'_> {
                     ));
                 }
             }
-            Ok::<Value, AppError>(
-                json!({ "description": description, "commits": commits, "branches": refs.iter().filter(|r| r.starts_with("refs/heads/")).count(),
-                "tags": refs.iter().filter(|r| r.starts_with("refs/tags/")).count(), "updatedAt": updated, "weeks": weeks }),
-            )
+            let detail = json!({ "description": description, "commits": commits, "branches": refs.iter().filter(|r| r.starts_with("refs/heads/")).count(),
+                "tags": refs.iter().filter(|r| r.starts_with("refs/tags/")).count(), "updatedAt": updated, "weeks": weeks });
+            let mut summaries = repos.summaries.lock().expect("summaries");
+            if summaries.len() >= 1024 {
+                summaries.clear();
+            }
+            summaries.insert(
+                id.into(),
+                Summary {
+                    storage,
+                    generation: state.generation,
+                    revision: state.revision,
+                    modified_at: state.modified_at,
+                    dirty,
+                    size,
+                    valid_until,
+                    detail: detail.clone(),
+                },
+            );
+            Ok::<Value, AppError>(detail)
         };
         match detail.await {
             Ok(Value::Object(extra)) => {
@@ -456,6 +537,7 @@ impl Git<'_> {
                 }
             }
             Ok(_) => {}
+            Err(cause) if storage == Storage::Native && !listing => return Err(cause),
             Err(cause) => {
                 for (k, v) in [
                     ("description", json!("")),
@@ -470,14 +552,31 @@ impl Git<'_> {
                 }
             }
         }
-        base
+        Ok(base)
     }
 
     async fn repositories(&self) -> Result<Value> {
         let rows = self.repo_rows().await?;
         let mut result = Vec::new();
         for row in &rows {
-            result.push(self.summary(row).await);
+            match self
+                .summary(row["id"].as_str().unwrap_or_default(), true)
+                .await
+            {
+                // A grant can disappear between discovery and the individual read.
+                Err(e) if e.status == 404 => continue,
+                // Recovery can block state resolution before summary() has a
+                // repository row. Retain only the authorized discovery fields.
+                Err(e) if e.code == "contentUnavailable" => {
+                    result.push(json!({
+                        "id":row["id"], "name":row["name"], "path":row["name"],
+                        "parentId":"", "role":"read", "createdAt":0, "updatedAt":0,
+                        "revision":0, "dirty":0, "clone":{"id":"","alias":""},
+                        "error":e.message
+                    }));
+                }
+                summary => result.push(summary?),
+            }
         }
         result.sort_by(|a, b| {
             b["updatedAt"]
@@ -486,14 +585,6 @@ impl Git<'_> {
                 .total_cmp(&a["updatedAt"].as_f64().unwrap_or(0.0))
         });
         Ok(Value::Array(result))
-    }
-
-    async fn row_of(&self, folder_id: &str) -> Result<Value> {
-        self.repo_rows()
-            .await?
-            .into_iter()
-            .find(|r| r["id"] == json!(folder_id))
-            .ok_or_else(AppError::not_found)
     }
 
     async fn activity(&self) -> Result<Value> {
@@ -580,6 +671,48 @@ impl Git<'_> {
     }
 }
 
+/// Files can browse only main and commits reachable from it. Each returned
+/// listing names the immutable commit used by its child links.
+pub(crate) async fn files_read(r: &Api<'_>, id: &str, content: bool) -> Result<Response> {
+    let repos = &r.runtime.git;
+    let _guard = repos.lock(id).await;
+    let (dir, state) = repos.sync_locked(r.session_id(), id).await?;
+    if state.storage != Storage::Native {
+        return Err(AppError::not_found());
+    }
+    let Some(main) = state.main.as_ref() else {
+        if content || r.query.contains_key("commit") {
+            return Err(AppError::not_found());
+        }
+        return Ok(json_response(
+            &json!({"storage":"native","ref":"main","sha":"","commit":null,"path":"","entries":[]}),
+            StatusCode::OK,
+        ));
+    };
+    let pin = r.query.get("commit").unwrap_or(main);
+    if !is_sha(pin)
+        || (pin != main
+            && plain(&dir, &["merge-base", "--is-ancestor", pin, main])
+                .await?
+                .code
+                != 0)
+    {
+        return Err(AppError::not_found());
+    }
+    let path = r.query.get("path");
+    if content {
+        if !r.query.contains_key("commit") {
+            return Err(AppError::invalid());
+        }
+        return blob(r, &dir, Some(pin), path).await;
+    }
+    let mut listing = tree(&dir, &state, Some(pin), path).await?;
+    listing["storage"] = json!("native");
+    listing["commit"] = json!(pin);
+    listing["ref"] = json!("main");
+    Ok(json_response(&listing, StatusCode::OK))
+}
+
 async fn tree(
     dir: &Path,
     state: &GitState,
@@ -608,7 +741,14 @@ async fn tree(
         .await?,
     );
     let folder = format!("{path}/");
-    let mut args = vec!["ls-tree", "-z", "-l", sha.as_str(), "--"];
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "-l",
+        sha.as_str(),
+        "--",
+    ];
     if !path.is_empty() {
         args.push(&folder);
     }
@@ -720,7 +860,7 @@ async fn tree(
 }
 
 /// Changed files between two trees, with line counts and, while they fit, unified hunks.
-async fn changes(dir: &Path, from: &str, to: &str, patches: bool) -> Result<Vec<Value>> {
+pub(crate) async fn changes(dir: &Path, from: &str, to: &str, patches: bool) -> Result<Vec<Value>> {
     let numstat = String::from_utf8_lossy(
         &run(dir, &["diff-tree", "-r", "-M", "--numstat", "-z", from, to]).await?,
     )
@@ -959,7 +1099,8 @@ async fn commits(dir: &Path, state: &GitState, params: &HashMap<String, String>)
         args.extend(revs.iter().map(String::as_str));
         let ordered = lines(&run(dir, &args).await?);
         let dar = ids(&["--author=@dar\\.invalid>"]).await?;
-        let agent = ids(&["--author=@dar\\.invalid>", "--grep=^Merge agent/"]).await?;
+        let mut agent = ids(&["--author=@dar\\.invalid>", "--grep=^Merge agent/"]).await?;
+        agent.extend(ids(&["--author=<agent@dar\\.invalid>"]).await?);
         let matching: Vec<String> = ordered
             .into_iter()
             .filter(|sha| match source.as_str() {
@@ -1210,9 +1351,22 @@ async fn blob(
     if path.is_empty() {
         return Err(AppError::not_found());
     }
-    let listed =
-        String::from_utf8_lossy(&run(dir, &["ls-tree", "-z", "-l", &full, "--", &path]).await?)
-            .into_owned();
+    let listed = String::from_utf8_lossy(
+        &run(
+            dir,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "-l",
+                &full,
+                "--",
+                &path,
+            ],
+        )
+        .await?,
+    )
+    .into_owned();
     let first = listed.split('\0').next().unwrap_or_default();
     let meta: Vec<&str> = first
         .split('\t')
@@ -1275,7 +1429,7 @@ async fn blob(
 }
 
 impl Git<'_> {
-    async fn branches(&self, folder_id: &str, dir: &Path) -> Result<Value> {
+    async fn branches(&self, state: &GitState, dir: &Path) -> Result<Value> {
         let format = format!(
             "--format=%(refname:short){UNIT}%(objectname){UNIT}%(contents:subject){UNIT}%(authorname){UNIT}%(authordate:unix)"
         );
@@ -1310,7 +1464,38 @@ impl Git<'_> {
                 .unwrap_or(0.0)
                 .total_cmp(&a["time"].as_f64().unwrap_or(0.0))
         });
-        let history = self.overview(folder_id).await?;
+        if state.storage == Storage::Native {
+            let mut agent = Vec::new();
+            let mut branches = Vec::new();
+            for branch in list {
+                if let Some(thread) = branch["name"]
+                    .as_str()
+                    .and_then(|n| n.strip_prefix("agent/"))
+                {
+                    let sha = branch["sha"].as_str().ok_or_else(AppError::internal)?;
+                    let changes = run(
+                        dir,
+                        &[
+                            "diff-tree",
+                            "--root",
+                            "--no-commit-id",
+                            "--name-only",
+                            "-r",
+                            "-z",
+                            sha,
+                        ],
+                    )
+                    .await?;
+                    agent.push(json!({"name":branch["name"],"threadId":thread,
+                        "message":branch["subject"],"author":branch["author"],"modifiedAt":branch["time"],
+                        "files":changes.iter().filter(|b| **b==0).count()}));
+                } else {
+                    branches.push(branch);
+                }
+            }
+            return Ok(json!({"main":main,"branches":branches,"agent":agent}));
+        }
+        let history = self.overview(&state.folder_id).await?;
         let agent: Vec<Value> = history["branches"]
             .as_array()
             .map(|b| b.iter().map(|b| json!({ "name": b["name"], "threadId": b["threadId"], "message": b["message"], "author": b["author"], "modifiedAt": b["modifiedAt"], "files": b["changes"].as_array().map_or(0, Vec::len) })).collect())
@@ -1361,7 +1546,8 @@ impl Git<'_> {
         }
         let repos = &self.r.runtime.git;
         let _guard = repos.lock(folder_id).await;
-        let (dir, _) = repos.sync_locked(self.session(), folder_id).await?;
+        let (dir, state) = repos.sync_locked(self.session(), folder_id).await?;
+        state.check_write()?;
         let base_ref = ref_of(&dir, Some(base), &["heads"]).await?;
         let head_ref = ref_of(&dir, Some(head), &["heads"]).await?;
         let current_base = text(&run(&dir, &["rev-parse", "--verify", &base_ref]).await?);
@@ -1381,6 +1567,7 @@ impl Git<'_> {
                 &format!("{base} already has every commit on {head}."),
             ));
         }
+        let staged = crate::git::Staging::new(&dir, state.storage).await?;
         let mut target = current_head.clone();
         if mode == "fast-forward" {
             if behind > 0 {
@@ -1393,7 +1580,7 @@ impl Git<'_> {
                 ));
             }
         } else {
-            let merged = plain(
+            let merged = git_full(
                 &dir,
                 &[
                     "merge-tree",
@@ -1403,6 +1590,10 @@ impl Git<'_> {
                     &current_base,
                     &current_head,
                 ],
+                &staged.env(),
+                b"",
+                true,
+                std::time::Duration::from_secs(300),
             )
             .await?;
             let output = String::from_utf8_lossy(&merged.stdout).into_owned();
@@ -1475,12 +1666,13 @@ impl Git<'_> {
                     .filter(|m| !m.is_empty())
                     .unwrap_or(&default)
             );
-            let env = [
+            let mut env = staged.env();
+            env.extend([
                 ("GIT_AUTHOR_NAME", name.as_str()),
                 ("GIT_AUTHOR_EMAIL", email.as_str()),
                 ("GIT_COMMITTER_NAME", name.as_str()),
                 ("GIT_COMMITTER_EMAIL", email.as_str()),
-            ];
+            ]);
             let out = git_full(
                 &dir,
                 &[
@@ -1515,8 +1707,15 @@ impl Git<'_> {
                 name: head_ref.clone(),
             });
         }
-        let results =
-            push_from_dar(self.r.runtime, self.session(), folder_id, &dir, &commands).await?;
+        let results = push_from_dar(
+            self.r.runtime,
+            self.session(),
+            &state,
+            &dir,
+            &commands,
+            &staged,
+        )
+        .await?;
         let error = results
             .get(&base_ref)
             .cloned()
@@ -1558,11 +1757,24 @@ impl Git<'_> {
         }
         let repos = &self.r.runtime.git;
         let _guard = repos.lock(folder_id).await;
-        let outcome = repos.call(self.session(), "push", json!({ "folderId": folder_id, "updates": [{ "name": name, "old": old, "new": ZERO }], "atomic": true, "commits": [], "tags": [], "blobs": [] })).await?;
-        let error = outcome["results"].as_array().and_then(|r| {
-            r.iter()
-                .find_map(|x| x["error"].as_str().map(str::to_owned))
-        });
+        let (dir, state) = repos.sync_locked(self.session(), folder_id).await?;
+        state.check_write()?;
+        let commands = [RefCommand {
+            name: name.into(),
+            old: old.into(),
+            new: ZERO.into(),
+        }];
+        let staged = crate::git::Staging::new(&dir, state.storage).await?;
+        let outcome = push_from_dar(
+            self.r.runtime,
+            self.session(),
+            &state,
+            &dir,
+            &commands,
+            &staged,
+        )
+        .await?;
+        let error = outcome.into_values().flatten().next();
         if let Some(error) = error {
             let message = if error == "fetch first" {
                 "It changed since you opened it. Reload and try again.".to_owned()
@@ -1571,12 +1783,11 @@ impl Git<'_> {
             };
             return Err(AppError::with("conflict", 409, &message));
         }
-        repos.sync_locked(self.session(), folder_id).await?;
         Ok(json!({ "deleted": name }))
     }
 
     /// A pull request's commits and files (open: the branches now; merged or closed: its tips).
-    async fn pull_changes(&self, folder_id: &str, pull: &Value) -> Result<Value> {
+    async fn pull_changes(&self, folder_id: &str, dir: &Path, pull: &Value) -> Result<Value> {
         if pull["agent"] == true {
             if pull["state"] != "open" {
                 return Ok(
@@ -1594,9 +1805,6 @@ impl Git<'_> {
                 json!({ "agent": { "changes": branch["changes"], "revision": history["repo"]["revision"], "threadId": branch["threadId"] } }),
             );
         }
-        let repos = &self.r.runtime.git;
-        let _guard = repos.lock(folder_id).await;
-        let (dir, _) = repos.sync_locked(self.session(), folder_id).await?;
         let (base, head) = (
             pull["base"].as_str().unwrap_or_default(),
             pull["head"].as_str().unwrap_or_default(),
@@ -1604,14 +1812,14 @@ impl Git<'_> {
         if pull["state"] == "open" {
             let tips = async {
                 Ok::<_, AppError>((
-                    ref_of(&dir, Some(base), &["heads"]).await?,
-                    ref_of(&dir, Some(head), &["heads"]).await?,
+                    ref_of(dir, Some(base), &["heads"]).await?,
+                    ref_of(dir, Some(head), &["heads"]).await?,
                 ))
             }
             .await;
             return match tips {
                 Ok((b, h)) => {
-                    Ok(json!({ "compare": compare_tips(&dir, &b, &h, base, head, true).await? }))
+                    Ok(json!({ "compare": compare_tips(dir, &b, &h, base, head, true).await? }))
                 }
                 Err(e) if e.code == "notFound" => Ok(
                     json!({ "note": format!("{head} or {base} no longer exists. Push the branch again to continue.") }),
@@ -1620,13 +1828,13 @@ impl Git<'_> {
             };
         }
         let have = async |sha: Option<&str>| match sha.filter(|s| !s.is_empty()) {
-            Some(s) => commit_of(&dir, s).await.is_ok(),
+            Some(s) => commit_of(dir, s).await.is_ok(),
             None => false,
         };
         let (base_sha, head_sha) = (pull["baseSha"].as_str(), pull["headSha"].as_str());
         if have(base_sha).await && have(head_sha).await {
             return Ok(
-                json!({ "compare": compare_tips(&dir, base_sha.unwrap_or_default(), head_sha.unwrap_or_default(), base, head, true).await? }),
+                json!({ "compare": compare_tips(dir, base_sha.unwrap_or_default(), head_sha.unwrap_or_default(), base, head, true).await? }),
             );
         }
         Ok(
@@ -1642,8 +1850,16 @@ impl Git<'_> {
         body: Body,
     ) -> Result<Option<(Value, StatusCode)>> {
         let method = self.r.method.clone();
+        let repos = &self.r.runtime.git;
         let call = async |operation: &str, mut document: Map<String, Value>| {
             document.insert("folderId".into(), json!(folder_id));
+            let _guard = repos.lock(folder_id).await;
+            let state = repos
+                .resolve_locked(self.session(), folder_id, None)
+                .await?;
+            if state.storage == Storage::Native {
+                repos.open_locked(self.session(), state).await?;
+            }
             self.tracker(operation, Value::Object(document)).await
         };
         let input = async |body: Body, extra: Map<String, Value>| -> Result<Map<String, Value>> {
@@ -1738,11 +1954,15 @@ impl Git<'_> {
                 StatusCode::CREATED,
             ))),
             ("/changes", Method::GET) => {
-                let pull = call("issue", one("number", number)).await?;
+                let _guard = repos.lock(folder_id).await;
+                let (dir, _) = repos.sync_locked(self.session(), folder_id).await?;
+                let pull = self
+                    .tracker("issue", json!({"folderId": folder_id, "number": number}))
+                    .await?;
                 if pull["kind"] != "pull" {
                     return Err(AppError::not_found());
                 }
-                ok(self.pull_changes(folder_id, &pull).await?)
+                ok(self.pull_changes(folder_id, &dir, &pull).await?)
             }
             _ => Ok(None),
         }
@@ -1755,7 +1975,15 @@ pub async fn handle(r: &Api<'_>, body: Body) -> Result<Response> {
     let method = r.method;
     let send = |v: Value| Ok(json_response(&v, StatusCode::OK));
     if path == "/api/v1/git/repositories" && *method == Method::GET {
+        if r.query.contains_key("creation") {
+            return send(json!({"native":crate::git::native::can_create(r)}));
+        }
         return send(g.repositories().await?);
+    }
+    if path == "/api/v1/git/repositories" && *method == Method::POST {
+        let input = r.body(body, 4096).await?;
+        let result = crate::git::native::create(r, Value::Object(input)).await?;
+        return Ok(json_response(&result, StatusCode::CREATED));
     }
     if path == "/api/v1/git/activity" && *method == Method::GET {
         return send(g.activity().await?);
@@ -1771,6 +1999,45 @@ pub async fn handle(r: &Api<'_>, body: Body) -> Result<Response> {
         return Err(AppError::not_found());
     }
     let (folder_id, tail) = rest.split_at(36);
+    if tail == "/conversion" && *method == Method::POST {
+        let mut input = r.body(body, 4096).await?;
+        input.insert("folderId".into(), json!(folder_id));
+        return send(
+            r.runtime
+                .git
+                .call(r.session_id(), "conversionChoice", Value::Object(input))
+                .await?,
+        );
+    }
+    if *method == Method::GET && matches!(tail, "/conversion" | "/conversion/archive") {
+        let archive = tail.ends_with("/archive");
+        let mut args = json!({"folderId":folder_id});
+        if let Some(id) = r.query.get("versionId").filter(|_| archive) {
+            args["versionId"] = json!(id);
+        }
+        let result = r
+            .runtime
+            .git
+            .call(
+                r.session_id(),
+                if archive {
+                    "conversionArchive"
+                } else {
+                    "conversion"
+                },
+                args,
+            )
+            .await?;
+        if archive && r.query.contains_key("versionId") {
+            let entry = serde_json::from_value(result).map_err(|_| AppError::internal())?;
+            return r
+                .runtime
+                .blobs
+                .download(method, r.headers, &entry, false)
+                .await;
+        }
+        return send(result);
+    }
     if ["/issues", "/labels", "/comments"]
         .iter()
         .any(|p| tail == *p || tail.starts_with(&format!("{p}/")))
@@ -1797,8 +2064,7 @@ pub async fn handle(r: &Api<'_>, body: Body) -> Result<Response> {
         None => return Err(AppError::not_found()),
     };
     if segment.is_empty() && *method == Method::GET {
-        let row = g.row_of(folder_id).await?;
-        return send(g.summary(&row).await);
+        return send(g.summary(folder_id, false).await?);
     }
     if segment == "refs" && *method == Method::DELETE {
         let input = r.body(body, 256 * 1024).await?;
@@ -1813,16 +2079,12 @@ pub async fn handle(r: &Api<'_>, body: Body) -> Result<Response> {
     }
     let repos = &r.runtime.git;
     if segment == "archive" {
-        let name = g.row_of(folder_id).await?["name"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
         let _guard = repos.lock(folder_id).await;
-        let (dir, _) = repos.sync_locked(g.session(), folder_id).await?;
+        let (dir, state) = repos.sync_locked(g.session(), folder_id).await?;
         return archive(
             &dir,
             &r.q_opt("ref").unwrap_or_else(|| "main".into()),
-            &name,
+            &state.name,
         )
         .await;
     }
@@ -1835,6 +2097,9 @@ pub async fn handle(r: &Api<'_>, body: Body) -> Result<Response> {
         ("tree", _) => tree(&dir, &state, r.query.get("ref"), r.query.get("path")).await?,
         ("commits", Some(sha)) => {
             let mut detail = commit_detail(&dir, &sha).await?;
+            if state.storage == Storage::Native {
+                return send(detail);
+            }
             let pin = repos
                 .call(
                     g.session(),
@@ -1849,7 +2114,7 @@ pub async fn handle(r: &Api<'_>, body: Body) -> Result<Response> {
             detail
         }
         ("commits", None) => commits(&dir, &state, r.query).await?,
-        ("branches", _) => g.branches(folder_id, &dir).await?,
+        ("branches", _) => g.branches(&state, &dir).await?,
         ("tags", _) => tags(&dir).await?,
         ("compare", _) => {
             let (b, h) = (r.q_opt("base"), r.q_opt("head"));

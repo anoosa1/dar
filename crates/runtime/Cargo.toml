@@ -14,7 +14,7 @@ tower = { version = "0.5", features = ["util"] }
 tokio = { workspace = true, features = ["fs", "io-util", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -43,3 +43,11 @@ dar-dav.workspace = true
 dar-oidc.workspace = true
 dar-notes.workspace = true
 dar-pdf.workspace = true
+# Torrents: the embedded BitTorrent engine (pure Rust; SHA-1 via ring through the patched
+# librqbit-sha1-wrapper, HTTPS trackers via rustls with the ring provider installed at startup).
+librqbit = { version = "9.1", default-features = false }
+librqbit-core = { version = "9.1", default-features = false, features = ["sha1-ring"] }
+libc = "0.2"
+nix = { version = "0.30", features = ["socket", "uio"] }
+# The engine's storage trait reports `anyhow` errors (already built for librqbit).
+anyhow = "1"

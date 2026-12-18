@@ -35,6 +35,9 @@ in phases.
   server-local; QuickTime dates are UTC), dimensions after orientation, camera,
   lens, exposure and GPS; ffprobe reads video codecs. Without a date the file's
   modified time is used.
+- **Access:** original and preview requests resolve the immutable blob through
+  the current account, album grant or public link. Revalidation checks access
+  even for cached thumbnails. Locked media uses `private, no-store`.
 - **Thumbnails:** libvips makes auto-rotated WebP thumbnails (420 px) and previews
   (1,800 px), ffmpeg a video poster, and RAW files use their embedded preview. They
   are generated on demand into `photo-cache/` under the storage root, keyed by

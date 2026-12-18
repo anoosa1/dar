@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
-      - run: nix build .#dar .#prayer-times .#chat-bridge .#checks.x86_64-linux.module-evaluation --no-link -L
+      - run: nix build .#dar .#dar-desktop .#dar-notes .#sample-app .#chat-bridge .#checks.x86_64-linux.module-evaluation --no-link -L
       - run: |
           set -euo pipefail
           dar_package=$(nix build .#dar --no-link --print-out-paths)

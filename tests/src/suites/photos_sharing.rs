@@ -118,7 +118,7 @@ pub async fn photos_sharing_and_links(t: &Ctx) -> Result<()> {
         assert_eq!(item_ids, expected_ab);
         assert!(items.iter().all(|i| i["owner"] == "Anas" && i["favorite"] != json!(true)));
         assert_eq!(photos_raw(&maryam, &format!("/assets/{a}/thumbnail"), "GET", None, &[]).await?.status, 200);
-        assert_eq!(photos_raw(&maryam, &format!("/assets/{a}/original"), "GET", None, &[]).await?.status, 200);
+        assert_eq!(photos_raw(&maryam, &format!("/assets/{a}/original"), "GET", None, &[]).await?.expect(200)?.body, media_a);
 
         let theirs = photos_call(&maryam, &format!("/assets/{a}"), "GET", None).await?;
         assert_eq!(theirs["parentId"], "");
@@ -158,8 +158,13 @@ pub async fn photos_sharing_and_links(t: &Ctx) -> Result<()> {
             .and_then(|x| x["userId"].as_str())
             .context("yusuf userId")?
             .to_owned();
+        let thumbnail = format!("/assets/{a}/thumbnail");
+        let cached = photos_raw(&yusuf, &thumbnail, "GET", None, &[]).await?.expect(200)?;
+        assert_eq!(cached.header("cache-control"), Some("private, no-cache"));
+        let tag = cached.header("etag").context("thumbnail tag")?;
         photos_call(&admin, &format!("/albums/{album_id}/members/{yusuf_id}"), "DELETE", None).await?;
-        assert_eq!(photos_raw(&yusuf, &format!("/assets/{a}/thumbnail"), "GET", None, &[]).await?.status, 404);
+        assert_eq!(photos_raw(&yusuf, &thumbnail, "GET", None, &[("if-none-match", tag)]).await?.status, 404);
+        assert_eq!(photos_raw(&yusuf, &format!("/assets/{a}/original"), "GET", None, &[("range", "bytes=0-1")]).await?.status, 404);
         assert_eq!(photos_raw(&yusuf, &format!("/assets?view=album&album={album_id}"), "GET", None, &[]).await?.status, 404);
         let maryam_id = photos_call(&admin, &format!("/albums/{album_id}/sharing"), "GET", None).await?["members"][0]["userId"]
             .as_str()

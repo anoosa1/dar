@@ -20,7 +20,7 @@ use crate::{Res, fail, from_session, now, run_json, service};
 type Doc = Map<String, Value>;
 
 const BLOB_MIGRATION: u32 = 1;
-const FORMATS: [&str; 12] = [
+const FORMATS: [&str; 16] = [
     "dar-backup-v1",
     "dar-backup-v2",
     "dar-backup-v3",
@@ -33,6 +33,10 @@ const FORMATS: [&str; 12] = [
     "dar-backup-v10",
     "dar-backup-v11",
     "dar-backup-v12",
+    "dar-backup-v13",
+    "dar-backup-v14",
+    "dar-backup-v15",
+    "dar-backup-v16",
 ];
 
 fn object(text: &str, max: usize) -> Res<Doc> {
@@ -122,7 +126,18 @@ pub fn service_git(
         service(tx)?;
         let user = from_session(tx, &sessionId)?;
         let password = tx.db.app_passwords().session_id().find(sessionId.clone());
-        let write = operation == "pushBegin" || operation == "push";
+        let write = matches!(
+            operation.as_str(),
+            "pushBegin" | "push" | "nativeBegin" | "nativePublish" | "nativeCreate"
+        );
+        if password.is_some()
+            && matches!(
+                operation.as_str(),
+                "nativeCreate" | "conversion" | "conversionChoice" | "conversionArchive"
+            )
+        {
+            return fail("forbidden");
+        }
         if password.is_some_and(|p| {
             p.revoked
                 || p.expires_at <= now(tx)
@@ -179,6 +194,7 @@ pub fn service_git_repos(ctx: &mut ProcedureContext) -> String {
             tx.db
                 .file_repos()
                 .iter()
+                .filter(|r| tx.db.native_repos().id().find(r.id.clone()).is_none())
                 .map(|r| json!({ "id": r.id, "generation": r.created_at }))
                 .collect(),
         ))
@@ -221,7 +237,10 @@ pub fn folder_choices(
             .list_key()
             .filter(crate::bounds(&range))
         {
-            if entry.kind == "folder" && !entry.trashed {
+            if entry.kind == "folder"
+                && !entry.trashed
+                && tx.db.native_repos().id().find(entry.id.clone()).is_none()
+            {
                 children
                     .push(json!({ "id": entry.id, "name": entry.name, "listKey": entry.list_key }));
             }
@@ -307,7 +326,8 @@ pub fn service_maintenance(ctx: &mut ProcedureContext) -> String {
                     .blob_id()
                     .filter(blob.id.as_str())
                     .next()
-                    .is_some();
+                    .is_some()
+                || crate::torrents::torrent_uses_blob(tx, &blob.id);
             if used {
                 tx.db.file_blobs().id().update(FileBlob {
                     state: "stored".into(),
@@ -537,7 +557,8 @@ pub fn service_migrate_blobs(ctx: &ReducerContext, hashed: String) -> Res<()> {
             ctx.db
                 .file_entries()
                 .id()
-                .update(FileEntry { blob_id, ..row });
+                .update(FileEntry { blob_id, ..row.clone() });
+            crate::desktop::reset(ctx, &row.owner_id);
         }
     }
     for row in ctx.db.backup_pins().iter().collect::<Vec<_>>() {
@@ -624,6 +645,9 @@ fn rows<T: serde::Serialize>(items: impl Iterator<Item = T>) -> Value {
 pub fn service_backup(ctx: &mut ProcedureContext, id: String) -> String {
     run_json(ctx, |tx| {
         service(tx)?;
+        if tx.db.native_writes().count() != 0 {
+            return fail("conflict");
+        }
         let history: Vec<Version> = tx.db.versions().iter().collect();
         let mut blob_ids: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
@@ -631,6 +655,7 @@ pub fn service_backup(ctx: &mut ProcedureContext, id: String) -> String {
             .iter()
             .map(|v| v.blob_id.clone())
             .chain(crate::chat::chat_blob_ids(tx))
+            .chain(crate::torrents::torrent_blob_ids(tx))
         {
             if seen.insert(b.clone()) {
                 blob_ids.push(b);
@@ -659,8 +684,22 @@ pub fn service_backup(ctx: &mut ProcedureContext, id: String) -> String {
             }
             blobs.push(v);
         }
+        let (torrents, torrent_committed_files) = crate::torrents::torrents_snapshot(tx);
         Ok(json!({
-            "format": "dar-backup-v12",
+            "format": FORMATS[FORMATS.len() - 1],
+            "nativeGit": tx.db.native_repos().iter().map(|r| {
+                let mut v=crate::row(&r);
+                v["converted"]=json!(tx.db.git_archives().id().find(r.id).is_some());
+                v
+            }).collect::<Vec<_>>(),
+            "gitArchives": crate::conversion::snapshot(tx)?,
+            "tracker": {
+                "issues": rows(tx.db.git_issues().iter()),
+                "comments": rows(tx.db.git_comments().iter()),
+                "labels": rows(tx.db.git_labels().iter()),
+            },
+            "torrents": torrents,
+            "torrentCommittedFiles": torrent_committed_files,
             "chat": crate::chat::chat_snapshot(tx),
             "books": crate::books::books_snapshot(tx),
             "history": crate::history::history_snapshot(tx),
@@ -677,7 +716,7 @@ pub fn service_backup(ctx: &mut ProcedureContext, id: String) -> String {
             "accounts": rows(tx.db.accounts().iter()),
             "quotas": tx.db.usage().iter().filter(|r| r.quota != 0.0).map(|r| json!({ "userId": r.user_id, "quota": r.quota })).collect::<Vec<_>>(),
             "files": rows(tx.db.file_entries().iter()),
-            "versions": rows(history.into_iter()),
+            "versions": rows(history.into_iter().filter(|v| !v.file_id.starts_with("archive:"))),
             "grants": rows(tx.db.grants().iter()),
             "publicShares": rows(tx.db.public_shares().iter()),
             "favorites": rows(tx.db.favorites().iter()),
@@ -776,12 +815,18 @@ pub fn service_restore(ctx: &ReducerContext, snapshot: String) -> Res<()> {
         (9, "history"),
         (10, "books"),
         (12, "chat"),
+        (13, "torrents"),
+        (14, "tracker"),
+        (15, "nativeGit"),
+        (15, "grants"),
+        (16, "gitArchives"),
     ];
     if version == 0 || required.iter().any(|(v, key)| version >= *v && !has(key)) {
         return fail("invalidInput");
     }
     for row in snapshot_rows::<Account>(&value, "accounts")? {
         let user_id = row.id.clone();
+        crate::desktop::reset(ctx, &user_id);
         ctx.db.accounts().insert(row);
         ctx.db.usage().insert(Usage {
             user_id,
@@ -832,6 +877,9 @@ pub fn service_restore(ctx: &ReducerContext, snapshot: String) -> Res<()> {
     // Versions of files deleted for good (or staged for a branch) remain while history uses them.
     let kept = crate::history::history_version_owners(value.get("history"));
     for row in snapshot_rows::<Version>(&value, "versions")? {
+        if row.file_id.starts_with("archive:") {
+            return fail("invalidInput");
+        }
         let entry = ctx.db.file_entries().id().find(row.file_id.clone());
         let owner_id = match &entry {
             Some(e) if e.kind == "file" => e.owner_id.clone(),
@@ -849,14 +897,19 @@ pub fn service_restore(ctx: &ReducerContext, snapshot: String) -> Res<()> {
         let used = meter.used + size;
         ctx.db.usage().user_id().update(Usage { used, ..meter });
     }
+    let mut grants = HashSet::new();
     for row in snapshot_rows::<GrantRow>(&value, "grants")? {
-        if ctx
+        let entry = ctx
             .db
             .file_entries()
             .id()
             .find(row.file_id.clone())
-            .is_none()
-            || ctx.db.accounts().id().find(row.user_id.clone()).is_none()
+            .ok_or("invalidInput")?;
+        if ctx.db.accounts().id().find(row.user_id.clone()).is_none()
+            || version >= 15
+                && (entry.owner_id == row.user_id
+                    || !matches!(row.role.as_str(), "read" | "write")
+                    || !grants.insert((row.file_id.clone(), row.user_id.clone())))
         {
             return fail("invalidInput");
         }
@@ -937,6 +990,17 @@ pub fn service_restore(ctx: &ReducerContext, snapshot: String) -> Res<()> {
         ctx.db.activity().insert(row);
     }
     crate::history::restore_history(ctx, value.get("history"))?;
+    if version >= 15 {
+        for row in snapshot_rows::<NativeRepo>(&value, "nativeGit")? {
+            crate::native_git::restore(ctx, row)?;
+        }
+    }
+    if version >= 14 {
+        crate::tracker::restore_tracker(ctx, &value["tracker"])?;
+    }
+    if version >= 16 {
+        crate::conversion::restore(ctx, &value)?;
+    }
     crate::pim::restore_pim(ctx, value.get("pim"))?;
     crate::identity::restore_identity(ctx, value.get("identity"))?;
     crate::workspace::restore_workspace(ctx, value.get("workspace"))?;
@@ -946,6 +1010,12 @@ pub fn service_restore(ctx: &ReducerContext, snapshot: String) -> Res<()> {
     crate::photos::restore_photos(ctx, value.get("photos"))?;
     crate::books::restore_books(ctx, value.get("books"))?;
     crate::chat::restore_chat(ctx, value.get("chat"))?;
+    // v13 adds torrents; earlier backups have none.
+    crate::torrents::restore_torrents(
+        ctx,
+        value.get("torrents"),
+        value.get("torrentCommittedFiles"),
+    )?;
     Ok(())
 }
 

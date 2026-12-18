@@ -21,7 +21,7 @@ const OWNCLOUD: &str = "http://owncloud.org/ns";
 /// Windows mount a server read-only unless it locks; a racing write keeps the earlier
 /// content as a version.
 const LOCK_SECONDS: u64 = 3600;
-pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

@@ -7,13 +7,40 @@
       eachSystem = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: import nixpkgs { inherit system; };
       runtimeFor = system: import ./nix/runtime.nix { pkgs = pkgsFor system; };
+      desktopApps = { pkgs, desktop }:
+      let
+        apps = [ "Notes" "Files" "Books" "Photos" "Contacts" "Calendar" "Tasks" "Mail" "Git" "News" "Agent" "Chat" "Prayers" "Torrents" ];
+        launcher = title:
+          let
+            app = pkgs.lib.toLower title;
+            name = "dar-${app}";
+            program = pkgs.writeShellScriptBin name ''
+              set -eu
+              ${pkgs.lib.optionalString (app == "notes") ''
+                if [ "$#" -gt 0 ]; then
+                  exec ${desktop}/bin/dar-desktop notes "$@"
+                fi
+                ${desktop}/bin/dar-desktop notes list >/dev/null
+              ''}
+              url=$(${desktop}/bin/dar-desktop launch ${app})
+              exec ${pkgs.xdg-utils}/bin/xdg-open "$url"
+            '';
+            entry = pkgs.makeDesktopItem {
+              inherit name;
+              desktopName = "Dar ${title}";
+              exec = "${program}/bin/${name}";
+              categories = [ "Network" ];
+            };
+          in { inherit name; value = pkgs.symlinkJoin { inherit name; paths = [ program entry ]; }; };
+      in builtins.listToAttrs (map launcher apps);
     in {
       packages = eachSystem (system: let pkgs = pkgsFor system; in {
         chat-bridge = pkgs.callPackage ./nix/chat-bridge.nix { };
         dar = pkgs.callPackage ./nix/package.nix { runtime = runtimeFor system; chatBridge = self.packages.${system}.chat-bridge; };
         sample-app = pkgs.callPackage ./nix/sample-app.nix { runtime = runtimeFor system; };
         default = self.packages.${system}.dar;
-      });
+        dar-desktop = self.packages.${system}.dar.desktop;
+      } // desktopApps { inherit pkgs; desktop = self.packages.${system}.dar-desktop; });
       apps = eachSystem (system: { default = { type = "app"; program = "${self.packages.${system}.dar}/bin/dar"; }; });
       devShells = eachSystem (system: let pkgs = pkgsFor system; runtime = runtimeFor system; in {
         default = pkgs.mkShell {
@@ -61,8 +88,22 @@
         }; } ]; };
         mailService = mailEnabled.config.systemd.services.dar;
         invalidMail = evaluated.extendModules { modules = [ { services.dar.mail.providers.broken = { name = "Broken"; auth = "oauth"; imap = { host = "x"; port = 993; }; smtp = { host = "x"; port = 465; }; }; } ]; };
+        torrentsCustom = evaluated.extendModules { modules = [ { services.dar.torrents = {
+          openFirewall = true; bindInterface = "wg0"; bindAddress = "fd00::1"; listenPort = 51414; allowPrivateTrackers = true;
+        }; } ]; };
+        torrentsService = torrentsCustom.config.systemd.services.dar;
+        vpnFirewall = torrentsCustom.config.networking.firewall;
+        torrentsPublic = evaluated.extendModules { modules = [ { services.dar.torrents = {
+          openFirewall = true; bindAddress = "192.0.2.1";
+        }; } ]; };
+        torrentsOff = evaluated.extendModules { modules = [ { services.dar.torrents = { enable = false; bindInterface = "wg0"; openFirewall = true; }; } ]; };
+        invalidTorrentPort = evaluated.extendModules { modules = [ { services.dar.torrents.listenPort = 4311; } ]; };
+        invalidTorrentNetwork = evaluated.extendModules { modules = [ { services.dar.torrents = {
+          openFirewall = true; listenPort = 0; bindAddress = "192.0.2.999";
+        }; } ]; };
       in { module-evaluation = assert service.serviceConfig.User == "dar";
         assert service.environment.DAR_ROOT == "/var/lib/dar";
+        assert !(service.environment ? DAR_DESKTOP_SOCKET);
         assert service.serviceConfig.ProtectSystem == "strict";
         assert service.serviceConfig.LoadCredential == [ "oidc-gitea:/run/secrets/dar-gitea" "oidc-photos:/run/secrets/dar-photos" ];
         assert evaluated.config.services.dar.oidc.clients.gitea.requirePkce == false;
@@ -92,6 +133,30 @@
         assert builtins.any (item: !item.assertion && nixpkgs.lib.hasPrefix "services.dar.mail.providers.broken " item.message) invalidMail.config.assertions;
         assert builtins.hasAttr "dar.example.test" evaluated.config.services.nginx.virtualHosts;
         assert builtins.elem "dar.example.test" evaluated.config.networking.hosts."127.0.0.1";
+        assert service.environment.DAR_TORRENTS_ENABLE == "1" && service.environment.DAR_TORRENTS_LISTEN_PORT == "51413";
+        assert service.environment.DAR_TORRENTS_ENABLE_DHT == "1" && service.environment.DAR_TORRENTS_ALLOW_PRIVATE_TRACKERS == "0";
+        assert service.environment.DAR_TORRENTS_MAX_ACTIVE == "4" && service.environment.DAR_TORRENTS_GLOBAL_DOWN_KIB == "0";
+        assert !(builtins.hasAttr "DAR_TORRENTS_BIND_INTERFACE" service.environment) && !(builtins.hasAttr "DAR_TORRENTS_BIND_ADDRESS" service.environment);
+        assert !(builtins.hasAttr "AmbientCapabilities" service.serviceConfig);
+        assert !(builtins.elem 51413 evaluated.config.networking.firewall.allowedTCPPorts);
+        assert torrentsService.environment.DAR_TORRENTS_BIND_INTERFACE == "wg0";
+        assert torrentsService.environment.DAR_TORRENTS_BIND_ADDRESS == "fd00::1";
+        assert torrentsService.environment.DAR_TORRENTS_LISTEN_PORT == "51414" && torrentsService.environment.DAR_TORRENTS_ALLOW_PRIVATE_TRACKERS == "1";
+        assert torrentsService.serviceConfig.AmbientCapabilities == [ "CAP_NET_RAW" ] && torrentsService.serviceConfig.CapabilityBoundingSet == [ "CAP_NET_RAW" ];
+        assert torrentsService.serviceConfig.NoNewPrivileges;
+        assert builtins.elem 443 vpnFirewall.allowedTCPPorts;
+        assert !(builtins.elem 51414 vpnFirewall.allowedTCPPorts || builtins.elem 51414 vpnFirewall.allowedUDPPorts);
+        assert builtins.elem 51414 vpnFirewall.interfaces.wg0.allowedTCPPorts && builtins.elem 51414 vpnFirewall.interfaces.wg0.allowedUDPPorts;
+        assert builtins.elem 51413 torrentsPublic.config.networking.firewall.allowedTCPPorts;
+        assert builtins.elem 51413 torrentsPublic.config.networking.firewall.allowedUDPPorts;
+        assert torrentsOff.config.systemd.services.dar.environment.DAR_TORRENTS_ENABLE == "0";
+        assert !(builtins.hasAttr "DAR_TORRENTS_LISTEN_PORT" torrentsOff.config.systemd.services.dar.environment);
+        assert !(builtins.hasAttr "AmbientCapabilities" torrentsOff.config.systemd.services.dar.serviceConfig);
+        assert !(builtins.elem 51413 torrentsOff.config.networking.firewall.allowedUDPPorts);
+        assert !(torrentsOff.config.networking.firewall.interfaces ? wg0);
+        assert builtins.any (item: !item.assertion && nixpkgs.lib.hasPrefix "services.dar.torrents.listenPort " item.message) invalidTorrentPort.config.assertions;
+        assert builtins.all (option: builtins.any (item: !item.assertion && nixpkgs.lib.hasPrefix "services.dar.torrents.${option} " item.message) invalidTorrentNetwork.config.assertions) [ "bindAddress" "openFirewall" ];
+        assert !builtins.any (item: !item.assertion && nixpkgs.lib.hasPrefix "services.dar.torrents" item.message) (evaluated.config.assertions ++ torrentsCustom.config.assertions ++ torrentsPublic.config.assertions);
         pkgs.runCommand "dar-module-evaluation" {} ''
           grep -F '/run/credentials/dar.service/oidc-photos' ${service.environment.DAR_OIDC_FILE}
           if grep -F '/run/secrets/dar-photos' ${service.environment.DAR_OIDC_FILE}; then exit 1; fi
@@ -102,11 +167,20 @@
           grep -F '127.0.0.1:4310/v1/database/dar/subscribe' ${nginxConfig}
           grep -F '127.0.0.1:4310/v1/identity/websocket-token' ${nginxConfig}
           grep -F 'proxy_set_header Host dar.example.test;' ${nginxConfig}
+          grep -F 'client_max_body_size 128g;' ${nginxConfig}
+          grep -F '= /api/v1/torrents/live' ${nginxConfig}
           mkdir $out
           cp ${nginxConfig} $out/nginx.conf
           ln -s ${pkgs.nginx}/bin/nginx $out/nginx
           ln -s ${pkgs.openssl}/bin/openssl $out/openssl
         '';
+        desktop-vm = import ./nix/desktop-vm.nix {
+          inherit pkgs;
+          module = self.nixosModules.default;
+          inherit (self.packages.${system}) dar;
+          desktop = self.packages.${system}.dar-desktop;
+          launchers = desktopApps { inherit pkgs; desktop = self.packages.${system}.dar-desktop; };
+        };
         nixos-vm = pkgs.testers.runNixOSTest {
           name = "dar-nixos-vm";
           nodes.machine = { ... }: {
@@ -125,6 +199,9 @@
             machine.wait_until_succeeds("curl -sf http://127.0.0.1:4311/api/v1/auth/status", timeout=90)
             status = json.loads(machine.succeed("curl -sf http://127.0.0.1:4311/api/v1/auth/status"))
             assert status == {"initialized": False}, f"unexpected auth status: {status}"
+            machine.succeed("test ! -e /run/dar-desktop/files")
+            for directory in ["blobs", "uploads", "workspaces", "agent-workspaces", "repositories", "torrents"]:
+                assert machine.succeed(f"stat -c '%U:%G %a' /var/lib/dar/{directory}").strip() == "dar:dar 700", directory
             html = machine.succeed("curl -sf http://127.0.0.1:4311/")
             assert "/rust/start." in html, "expected Rust client HTML"
             sdk = machine.succeed("curl -sf http://127.0.0.1:4311/sdk.js")

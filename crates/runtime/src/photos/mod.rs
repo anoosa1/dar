@@ -18,8 +18,8 @@ pub use public::handle_public;
 pub use runtime::PhotosRuntime;
 
 /// Dar's per-file size limit for Files, WebDAV and Immich uploads and imports (`shared/limits.ts`).
-pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-pub(crate) const MAX_FILE_LABEL: &str = "16 GiB";
+pub(crate) const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+pub(crate) const MAX_FILE_LABEL: &str = "128 GiB";
 
 /// Password-protected shared-link pass lifetime in days (`shared/photos.ts`).
 pub(crate) const PASSWORD_DAYS: f64 = 0.5;

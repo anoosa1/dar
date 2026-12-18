@@ -1068,17 +1068,18 @@ pub async fn tabs_and_side_by_side_notes(t: &Ctx) -> Result<()> {
     let alpha_editor = page.get_by_role("region", format!("Editor for {alpha}.md"));
     let alpha_source = ui::note_source(&alpha_editor).await?;
 
-    // Text not yet saved (the save fails once) stays with its tab while another one is shown:
-    // the background tab keeps its editor, so the same editor (and its undo history) comes back.
-    page.route("**/api/v1/files/uploads", Some(1), |route| async move {
-        route
-            .fulfill(Fulfill::json(
-                503,
-                &json!({ "error": { "message": "Simulated note save interruption" } }),
-            ))
-            .await
-    })
-    .await?;
+    // Keep the interruption active across tab switches. An automatic retry
+    // can otherwise save the edit before we exercise the unsaved-close prompt.
+    let interruption = page
+        .route("**/api/v1/files/uploads", None, |route| async move {
+            route
+                .fulfill(Fulfill::json(
+                    503,
+                    &json!({ "error": { "message": "Simulated note save interruption" } }),
+                ))
+                .await
+        })
+        .await?;
     ui::note_select(&alpha_source, None, None).await?;
     alpha_source.press_sequentially(" Kept edit.").await?;
     alpha_editor
@@ -1149,6 +1150,7 @@ pub async fn tabs_and_side_by_side_notes(t: &Ctx) -> Result<()> {
         .get_by_role("button", "Keep editing")
         .click()
         .await?;
+    page.unroute(interruption);
     alpha_editor
         .get_by_role("button", "Retry save")
         .click()

@@ -814,3 +814,119 @@ fn locked_folder_preferences_and_public_links() {
         Err("notFound".into())
     );
 }
+
+#[test]
+fn conversion_inspection_reports_dependencies_without_mutating_the_tree() {
+    let test = setup();
+    browser_account(&test, ACCOUNT, "amina", BROWSER, true);
+    tx(&test, |ctx| {
+        let id = crate::unused_uuid(ctx);
+        create_folder_for(ctx, ACCOUNT, &id, "", "docs", Unlock::Nobody)?;
+        let root = ctx.db.file_entries().id().find(id.clone()).unwrap();
+        let repo = ctx.db.file_repos().insert(FileRepo {
+            id: id.clone(),
+            owner_id: ACCOUNT.into(),
+            head_id: String::new(),
+            sequence: 0,
+            revision: 1,
+            created_at: crate::now(ctx),
+            modified_at: crate::now(ctx),
+        });
+        let nested = crate::unused_uuid(ctx);
+        create_folder_for(ctx, ACCOUNT, &nested, &id, "sub", Unlock::Nobody)?;
+        ctx.db.file_repos().insert(FileRepo {
+            id: nested.clone(),
+            ..repo.clone()
+        });
+        let upload = crate::unused_uuid(ctx);
+        let file = crate::unused_uuid(ctx);
+        begin_upload_for(
+            ctx,
+            ACCOUNT,
+            BROWSER,
+            &upload,
+            &file,
+            &id,
+            "draft",
+            5.0,
+            "text/plain",
+            0,
+            Unlock::Nobody,
+        )?;
+        let inspect = || crate::conversion::inspect(ctx, &root, &repo);
+        let first = inspect()?;
+        assert_eq!(first["uploads"], serde_json::json!([upload]));
+        assert_eq!(first["nested"], serde_json::json!([nested]));
+        assert!(
+            first["dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "Notes")
+        );
+        finish_upload_for(ctx, ACCOUNT, BROWSER, &upload, BLOB, Unlock::Nobody, 0.0)?;
+        let second = inspect()?;
+        assert_eq!(second["dirty"][0]["path"], "draft");
+        assert!(second["uploads"].as_array().unwrap().is_empty());
+        assert_eq!(second, inspect()?);
+        assert_eq!(ctx.db.file_changesets().count(), 0);
+        assert_eq!(ctx.db.file_git_objects().count(), 0);
+        assert_eq!(ctx.db.versions().count(), 1);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn conversion_fence_blocks_inflight_upload_and_ancestor_changes_but_allows_siblings() {
+    let test = setup();
+    browser_account(&test, ACCOUNT, "amina", BROWSER, true);
+    tx(&test, |ctx| {
+        let parent = crate::unused_uuid(ctx);
+        let repo = crate::unused_uuid(ctx);
+        create_folder_for(ctx, ACCOUNT, &parent, "", "Projects", Unlock::Nobody)?;
+        create_folder_for(ctx, ACCOUNT, &repo, &parent, "Repo", Unlock::Nobody)?;
+        let upload = crate::unused_uuid(ctx);
+        let file = crate::unused_uuid(ctx);
+        begin_upload_for(
+            ctx,
+            ACCOUNT,
+            BROWSER,
+            &upload,
+            &file,
+            &repo,
+            "draft",
+            5.0,
+            "text/plain",
+            0,
+            Unlock::Nobody,
+        )?;
+        ctx.db.git_conversions().insert(GitConversion {
+            id: repo.clone(),
+            owner_id: ACCOUNT.into(),
+            generation: crate::unused_uuid(ctx),
+            stage: "switching".into(),
+            source: "{}".into(),
+            backup_id: crate::unused_uuid(ctx),
+            verification: "null".into(),
+        });
+        assert!(writable(ctx, &parent, ACCOUNT, Unlock::Nobody).is_err());
+        assert!(destination(ctx, &repo, ACCOUNT, Unlock::Nobody).is_err());
+        assert_eq!(
+            finish_upload_for(ctx, ACCOUNT, BROWSER, &upload, BLOB, Unlock::Nobody, 0.0),
+            Err("conflict".into())
+        );
+        assert!(ctx.db.file_entries().id().find(file).is_none());
+        assert_eq!(ctx.db.versions().count(), 0);
+        create_folder_for(
+            ctx,
+            ACCOUNT,
+            &crate::unused_uuid(ctx),
+            &parent,
+            "Other",
+            Unlock::Nobody,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}

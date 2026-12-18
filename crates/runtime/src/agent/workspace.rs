@@ -11,13 +11,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::agent::codex::CodexConfig;
 use crate::agent::{CancelToken, O_NOFOLLOW, kill_process_group, slice_utf16, utf16_len};
-use crate::blobs::{BlobFile, is_blob_id};
+use crate::blobs::BlobFile;
 use crate::db::Database;
 use crate::error::{AppError, Result};
 use crate::root::create_durable_file;
@@ -48,6 +49,25 @@ pub struct SourceFile {
 pub struct Source {
     pub project: AgentProject,
     pub files: Vec<SourceFile>,
+    #[serde(default)]
+    pub native: Option<NativeBaseline>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeBaseline {
+    pub commit: Option<String>,
+    pub generation: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Review {
+    run: String,
+    // The displayed patch may be truncated or binary. Pin the complete bytes.
+    changes: BTreeMap<String, Option<String>>,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    crate::blobs::hex_sha256(&Sha256::digest(bytes))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -440,7 +460,7 @@ impl PreparedWorkspace {
         Ok(())
     }
 
-    pub async fn changes(&self) -> Result<(Vec<Value>, bool)> {
+    pub async fn changes(&self, finished_run: Option<&str>) -> Result<(Vec<Value>, bool)> {
         let after = scan(&self.workspace).await?;
         let mut before = BTreeMap::new();
         for row in &self.baseline.files {
@@ -457,6 +477,7 @@ impl PreparedWorkspace {
         }
 
         let mut changes = Vec::new();
+        let mut reviewed = BTreeMap::new();
         let mut remaining: usize = 180_000;
         let mut truncated = false;
 
@@ -521,6 +542,9 @@ impl PreparedWorkspace {
             };
 
             let mut obj = Map::new();
+            if self.source.native.is_some() {
+                reviewed.insert(name.clone(), next.map(|bytes| digest(bytes)));
+            }
             obj.insert("path".into(), json!(name));
             obj.insert("kind".into(), json!(kind));
             obj.insert("diff".into(), json!(diff));
@@ -537,11 +561,25 @@ impl PreparedWorkspace {
             changes.push(Value::Object(obj));
         }
 
+        if let Some(run) = finished_run
+            && self.source.native.is_some()
+        {
+            let review = Review {
+                run: run.into(),
+                changes: reviewed,
+            };
+            let path = self.workspace.parent().unwrap().join("review.json");
+            let bytes = serde_json::to_vec(&review).map_err(|_| AppError::internal())?;
+            tokio::task::spawn_blocking(move || crate::root::write_durable_file(&path, &bytes))
+                .await
+                .map_err(|_| AppError::internal())?
+                .map_err(|_| AppError::internal())?;
+        }
         Ok((changes, truncated))
     }
 }
 
-async fn read_baseline_nofollow(path: &Path) -> std::io::Result<Baseline> {
+async fn read_private<T: serde::de::DeserializeOwned>(path: &Path) -> std::io::Result<T> {
     let mut file = tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW)
@@ -560,24 +598,37 @@ pub async fn prepare_workspace(
     source: Source,
     config: &CodexConfig,
     db: &Database,
+    repositories: &crate::git::Repositories,
     session_id: &str,
     cancel: CancelToken,
 ) -> Result<PreparedWorkspace> {
-    let base = root.join("agent-workspaces");
-    let owner = base.join(user_id);
-    let thread = owner.join(thread_id);
+    let thread = crate::staging::directory(root, &["agent-workspaces", user_id, thread_id])?;
     let workspace = thread.join("work");
     let baseline_path = thread.join("baseline.json");
 
-    for dir in [&base, &owner, &thread] {
-        directory(dir).await?;
-    }
-
-    let baseline = match read_baseline_nofollow(&baseline_path).await {
+    // Check the pin and the complete ref map under the same gate as pushes,
+    // including on reuse. Release it before starting the provider.
+    let native = if let Some(pin) = &source.native {
+        let id = &source.project.source_ref;
+        let gate = repositories.lock(id).await;
+        let state = repositories.resolve_locked(session_id, id, None).await?;
+        if state.storage != crate::git::Storage::Native
+            || state.native_generation != pin.generation
+            || state.main != pin.commit
+        {
+            return Err(AppError::new("sourceChanged", 409));
+        }
+        let (dir, _) = repositories.open_locked(session_id, state).await?;
+        Some((gate, dir))
+    } else {
+        None
+    };
+    let baseline = match read_private::<Baseline>(&baseline_path).await {
         Ok(existing) => {
             directory(&workspace).await?;
             if existing.source.project.source_type != source.project.source_type
                 || existing.source.project.source_ref != source.project.source_ref
+                || existing.source.native != source.native
                 || (source.project.source_type == "files" && existing.source.files != source.files)
             {
                 return Err(AppError::with(
@@ -655,7 +706,14 @@ pub async fn prepare_workspace(
                 // Repository config is not execution authority. Only the isolated copy is filtered.
                 let _ = tokio::fs::remove_dir_all(workspace.join(".codex")).await;
             } else {
+                let mut remaining = source.files.iter().map(|file| file.size).sum::<u64>();
+                let mut space = repositories.blobs.space.reserve(root, remaining)?;
                 directory(&workspace).await?;
+                if let Some((_, dir)) = &native
+                    && let Some(tip) = source.native.as_ref().and_then(|pin| pin.commit.as_ref())
+                {
+                    materialize_native(dir, tip, &workspace, &cancel).await?;
+                }
                 for row in &source.files {
                     cancel.throw_if_cancelled()?;
                     let entry: BlobFile = serde_json::from_value(
@@ -674,38 +732,9 @@ pub async fn prepare_workspace(
                     if let Some(parent) = destination.parent() {
                         directory(parent).await?;
                     }
-                    if !is_blob_id(&entry.blob_id) {
-                        return Err(AppError::new("invalidBlobId", 400));
-                    }
-                    let blob = root.join("blobs").join(&entry.blob_id);
-                    let mut input = tokio::fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(O_NOFOLLOW)
-                        .open(&blob)
-                        .await
-                        .map_err(|_| AppError::new("contentUnavailable", 503))?;
-                    let stat = input
-                        .metadata()
-                        .await
-                        .map_err(|_| AppError::new("contentUnavailable", 503))?;
-                    if !stat.is_file() || stat.len() != row.size {
-                        return Err(AppError::new("contentUnavailable", 503));
-                    }
-                    let mut data = Vec::with_capacity(row.size as usize);
-                    input
-                        .read_to_end(&mut data)
-                        .await
-                        .map_err(|_| AppError::new("contentUnavailable", 503))?;
-                    let mut out = tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(&destination)
-                        .await
-                        .map_err(|_| AppError::new("unsafeWorkspace", 409))?;
-                    out.write_all(&data)
-                        .await
-                        .map_err(|_| AppError::internal())?;
+                    crate::staging::checkout(root, &entry, &destination).await?;
+                    remaining -= row.size;
+                    space.shrink(remaining);
                 }
                 git(&workspace, &["init", "-b", "agent"], cancel.clone()).await?;
                 git(&workspace, &["add", "--all"], cancel.clone()).await?;
@@ -758,6 +787,63 @@ pub async fn prepare_workspace(
     })
 }
 
+/// Only ordinary files enter the private workspace. Links and Git configuration
+/// remain data in the repository and are never followed by an Agent process.
+async fn materialize_native(
+    dir: &Path,
+    tip: &str,
+    work: &Path,
+    cancel: &CancelToken,
+) -> Result<()> {
+    use crate::git::{git as run, path_str};
+    let tree = run(dir, &["--git-dir", path_str(dir), "ls-tree", "-rlz", tip]).await?;
+    let mut total = 0u64;
+    for (i, row) in tree
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|r| !r.is_empty())
+        .enumerate()
+    {
+        cancel.throw_if_cancelled()?;
+        let invalid = || AppError::new("unsafeWorkspace", 409);
+        let (meta, name) = std::str::from_utf8(row)
+            .map_err(|_| invalid())?
+            .split_once('\t')
+            .ok_or_else(invalid)?;
+        let fields: Vec<_> = meta.split_whitespace().collect();
+        if fields.len() != 4
+            || fields[1] != "blob"
+            || fields[0] == "120000"
+            || name.split('/').any(|p| p == ".codex")
+        {
+            continue;
+        }
+        let size = fields[3].parse::<u64>().map_err(|_| invalid())?;
+        total = total.saturating_add(size);
+        if i >= 200 || size > 1024 * 1024 || total > 8 * 1024 * 1024 {
+            return Err(AppError::new("workspaceTooLarge", 413));
+        }
+        let path = work.join(safe_path(name)?);
+        directory(path.parent().unwrap()).await?;
+        let data = run(
+            dir,
+            &["--git-dir", path_str(dir), "cat-file", "blob", fields[2]],
+        )
+        .await?;
+        let mut out = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(if fields[0] == "100755" { 0o700 } else { 0o600 })
+            .open(path)
+            .await
+            .map_err(|_| invalid())?;
+        out.write_all(&data.stdout)
+            .await
+            .map_err(|_| AppError::internal())?;
+    }
+    Ok(())
+}
+
 pub struct BranchChange {
     pub path: String,
     pub kind: &'static str,
@@ -772,9 +858,12 @@ pub async fn branch_changes(
     root: &Path,
     user_id: &str,
     thread_id: &str,
-) -> Result<Vec<BranchChange>> {
+    folder_id: &str,
+    native: bool,
+    completed_run: Option<&str>,
+) -> Result<(Option<NativeBaseline>, Vec<BranchChange>)> {
     let thread = root.join("agent-workspaces").join(user_id).join(thread_id);
-    let baseline = match read_baseline_nofollow(&thread.join("baseline.json")).await {
+    let baseline = match read_private::<Baseline>(&thread.join("baseline.json")).await {
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(AppError::with(
@@ -785,9 +874,32 @@ pub async fn branch_changes(
         }
         Err(_) => return Err(AppError::new("unsafeWorkspace", 409)),
     };
-    if baseline.source.project.source_type != "files" {
-        return Err(AppError::invalid());
+    let project = &baseline.source.project;
+    if project.source_type != "files"
+        || project.source_ref != folder_id
+        || project.owner_id != user_id
+        || baseline.source.native.is_some() != native
+    {
+        return Err(AppError::new("sourceChanged", 409));
     }
+    let changed = || {
+        AppError::with(
+            "workspaceChanged",
+            409,
+            "The workspace no longer matches the completed run. Run the agent again and review its changes.",
+        )
+    };
+    let review = if native {
+        let review: Review = read_private(&thread.join("review.json"))
+            .await
+            .map_err(|_| changed())?;
+        if completed_run != Some(review.run.as_str()) {
+            return Err(changed());
+        }
+        Some(review)
+    } else {
+        None
+    };
     let after = scan(&thread.join("work")).await?;
     let mut before = BTreeMap::new();
     for row in &baseline.files {
@@ -813,7 +925,7 @@ pub async fn branch_changes(
             continue;
         }
         let file = baseline.source.files.iter().find(|row| row.path == name);
-        if old.is_some() && file.is_none() {
+        if old.is_some() && file.is_none() && baseline.source.native.is_none() {
             continue;
         }
         let kind = match (old, next) {
@@ -831,6 +943,12 @@ pub async fn branch_changes(
             }
             None => (None, None),
         };
+        // A review can revert files, but cannot silently include later edits.
+        if let Some(review) = &review
+            && review.changes.get(&name) != Some(&data.as_deref().map(digest))
+        {
+            return Err(changed());
+        }
         result.push(BranchChange {
             path: name,
             kind,
@@ -840,7 +958,7 @@ pub async fn branch_changes(
             expect_revision: file.map(|f| f.revision),
         });
     }
-    Ok(result)
+    Ok((baseline.source.native, result))
 }
 
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024;
@@ -958,7 +1076,7 @@ pub async fn revert_workspace_file(
 ) -> Result<Value> {
     let thread_dir = root.join("agent-workspaces").join(user_id).join(thread_id);
     let work = thread_dir.join("work");
-    let baseline = match read_baseline_nofollow(&thread_dir.join("baseline.json")).await {
+    let baseline = match read_private::<Baseline>(&thread_dir.join("baseline.json")).await {
         Ok(b) => b,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(AppError::with(

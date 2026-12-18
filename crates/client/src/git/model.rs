@@ -583,6 +583,8 @@ pub struct HistoryGitRef {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryOverview {
+    #[serde(default)]
+    pub storage: Option<String>,
     pub folder: HistoryFolder,
     pub tracked: bool,
     pub can_write: bool,

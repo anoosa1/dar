@@ -13,6 +13,7 @@ export {SettingsSheet,SettingRow,SettingSwitch,Segmented,SaveStatus} from "./rea
 export type {SaveState,SettingsNotice} from "./react/settings-sheet.tsx";
 export {Icon} from "./react/icons.tsx";
 export type {AppRecord};
+export {fileWorkspaces, type FileDraft, type FileWorkspaces} from "./workspaces.ts";
 export interface AppHost {
   id:string;session:BrowserSession;signal:AbortSignal;onError:(error:unknown)=>void;
   data:{get:<T>(key:string)=>Promise<AppRecord<T>|null>;put:<T>(key:string,value:T,revision:number,schemaVersion?:number)=>Promise<AppRecord<T>>;delete:(key:string,revision:number)=>Promise<void>;list:(cursor?:string)=>Promise<{items:AppRecord[];cursor:string|null}>};

@@ -158,7 +158,7 @@ fn SignedIn(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoVi
                 view! { <crate::lazy_apps::LoadApp app=app.expect("listed above") session=session on_signed_out=on_signed_out/> }.into_any()
             }
             "/news" | "/mail" | "/chat" | "/photos" | "/books" | "/git" | "/agent" | "/notes"
-            | "/tasks" | "/prayers" => {
+            | "/tasks" | "/prayers" | "/torrents" => {
                 let kind = path[1..].to_owned();
                 view! { <OptionalWorkspace kind=kind session=session on_signed_out=on_signed_out/> }
                     .into_any()

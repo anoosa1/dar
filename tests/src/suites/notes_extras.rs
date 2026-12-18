@@ -123,6 +123,11 @@ pub async fn random_note_and_base_blocks(t: &Ctx) -> Result<()> {
     let editor = page.get_by_role("region", format!("Editor for Shelf {tag}.md"));
     editor.wait_for().await?;
 
+    // A deep link can load the editor before the library index. All three
+    // notes must have the tag before we check that the folder excludes one.
+    page.get_by_role("button", format!("#book{tag}, 3 notes"))
+        .wait_for()
+        .await?;
     // The base block lists the books in the folder, with the base's columns, sort and notice.
     editor.get_by_role("button", "Reading").click().await?;
     let results = editor.get_by_role("group", "Query results");

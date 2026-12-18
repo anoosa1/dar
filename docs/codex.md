@@ -61,7 +61,17 @@ and the context meter. Success needs a completed-turn notification.
 - **Review and compaction** use `review/start` and `thread/compact/start`; usage
   limits come from `account/rateLimits/read`.
 - **Git:** Dar runs status, new branch and commit itself (`.git` is read-only to
-  Codex). Push and pull requests are disabled.
+  Codex). The provider cannot push or open pull requests.
+
+## Dar projects
+
+For either provider, select a Dar project through Files. Ordinary folders keep
+per-file Apply and tracked folders also support Folder History branches.
+For [native Git](git.md#agent-review), Dar checks out regular files from one
+main commit into a private repository per thread. Links and `.codex` directories
+are omitted. Publication rebuilds the reviewed changes against the pinned tree
+using a private index, preserving untouched entries and existing executable bits.
+The provider never needs access to the bare repository or a desktop mount.
 
 Dar pins every policy it relies on with `-c` flags (permission profile, network,
 MCP servers, approvals, notifications, hooks, plugins, apps) and refuses to run if

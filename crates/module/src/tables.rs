@@ -82,6 +82,37 @@ pub struct FileEntry {
     pub list_key: String,
 }
 
+// Device cursors and retries are invalid after restore.
+#[table(accessor = desktop_heads)]
+#[derive(Clone)]
+pub struct DesktopHead {
+    #[primary_key]
+    pub owner: String,
+    pub epoch: String,
+    pub sequence: u64,
+    pub floor: u64,
+    pub writes: u64,
+}
+
+#[table(accessor = desktop_retries)]
+pub struct DesktopRetry {
+    #[primary_key]
+    pub slot: String,
+    #[unique]
+    pub key: String,
+    pub request: String,
+    pub revision: u32,
+}
+
+#[table(accessor = desktop_changes)]
+pub struct DesktopChange {
+    #[primary_key]
+    pub key: String,
+    pub file_id: String,
+    pub action: String,
+    pub entry: String,
+}
+
 #[table(accessor = versions)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -585,6 +616,65 @@ pub struct FileRepo {
     pub revision: u32,
     pub created_at: f64,
     pub modified_at: f64,
+}
+
+/// A native folder still has a FileRepo for discovery and the tracker. Git owns
+/// the refs. This index can change only on completion of a recorded transaction.
+#[table(accessor = native_repos)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeRepo {
+    #[primary_key]
+    pub id: String,
+    pub generation: String,
+    pub refs: String,
+    pub used: f64,
+    pub completed: String,
+}
+
+/// Owner approval and the checked source are scoped to one conversion attempt.
+#[table(accessor = git_conversions)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitConversion {
+    #[primary_key]
+    pub id: String,
+    pub owner_id: String,
+    pub generation: String,
+    #[index(btree)]
+    pub stage: String,
+    pub source: String,
+    pub backup_id: String,
+    pub verification: String,
+}
+
+#[table(accessor = git_archives)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitArchive {
+    #[primary_key]
+    pub id: String,
+    pub document: String,
+}
+
+/// Reserve detached IDs against reuse by clients, including during rollback.
+#[table(accessor = git_archived_ids)]
+pub struct GitArchivedId {
+    #[primary_key]
+    pub id: String,
+    pub repo_id: String,
+}
+
+#[table(accessor = native_writes)]
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeWrite {
+    #[primary_key]
+    pub id: String,
+    pub operation_id: String,
+    pub actor: String,
+    pub reserved: f64,
+    pub plan: String,
 }
 
 #[table(accessor = file_changesets)]
@@ -1553,4 +1643,75 @@ pub struct MailMessage {
     pub unread_key: String,
     #[index(btree)]
     pub flagged_key: String,
+}
+
+/// A BitTorrent transfer into Files. The runtime's torrent worker owns the session; this row
+/// keeps what survives a restart. `revision` versions the user's choices (selection, options,
+/// state); the worker's progress and metadata updates leave it unchanged.
+#[table(accessor = torrents)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Torrent {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub owner_id: String,
+    /// Lowercase hex: 40 characters (v1) or 64 (v2).
+    #[index(btree)]
+    pub info_hash: String,
+    pub name: String,
+    /// "magnet" or "metainfo".
+    pub source_kind: String,
+    pub magnet_uri: String,
+    #[index(btree)]
+    pub metainfo_blob_id: String,
+    /// The runtime's file list (paths and sizes), once metadata is known.
+    #[index(btree)]
+    pub manifest_blob_id: String,
+    pub destination_folder_id: String,
+    pub destination_path: String,
+    /// The folder created for the torrent's files when `create_subfolder` is set.
+    pub root_entry_id: String,
+    pub create_subfolder: bool,
+    /// "metadata", "downloading", "committing", "seeding", "completed", "paused" or "error".
+    pub state: String,
+    pub private: bool,
+    pub total_bytes: f64,
+    pub selected_bytes: f64,
+    pub downloaded_bytes: f64,
+    pub uploaded_bytes: f64,
+    pub file_count: u32,
+    pub selected_count: u32,
+    pub committed_count: u32,
+    /// File index sets: "all", "none" or sorted ranges such as "0-11,15,20-400".
+    pub selected_spec: String,
+    pub high_priority_spec: String,
+    /// 0 for no limit.
+    pub ratio_limit: f64,
+    /// 0 for no limit.
+    pub seed_minutes_limit: u32,
+    pub sequential: bool,
+    pub error: String,
+    pub revision: u32,
+    pub created_at: f64,
+    pub completed_at: f64,
+}
+
+/// A torrent file committed to Files; its ID is `<torrent_id>:<file_index>`.
+#[table(accessor = torrent_committed_files)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentCommittedFile {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub torrent_id: String,
+    #[index(btree)]
+    pub owner_id: String,
+    pub file_index: u32,
+    pub relative_path: String,
+    pub size: f64,
+    #[index(btree)]
+    pub file_entry_id: String,
+    pub committed_at: f64,
 }

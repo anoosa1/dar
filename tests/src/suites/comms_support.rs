@@ -1756,7 +1756,7 @@ pub fn make_certificates(dir: &Path) -> Result<MailCerts> {
     })
 }
 
-fn tls_server_config(certs: &MailCerts) -> Arc<rustls::ServerConfig> {
+pub(super) fn tls_server_config(certs: &MailCerts) -> Arc<rustls::ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let chain = vec![
         CertificateDer::from(certs.leaf_der.clone()),

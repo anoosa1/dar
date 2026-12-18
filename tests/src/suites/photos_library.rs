@@ -623,6 +623,13 @@ pub async fn photos_library_features(t: &Ctx) -> Result<()> {
             photos_call(&session, &format!("/assets/{id_secret}"), "GET", None).await?["locked"],
             json!(true)
         );
+        for part in ["original", "thumbnail"] {
+            let url = format!("/assets/{id_secret}/{part}");
+            let response = photos_raw(&session, &url, "GET", None, &[])
+                .await?
+                .expect(200)?;
+            assert_eq!(response.header("cache-control"), Some("private, no-store"));
+        }
         let found = session.get_json("/api/v1/search?q=secret").await?;
         assert_eq!(found["items"].as_array().map(Vec::len), Some(0));
         assert_eq!(

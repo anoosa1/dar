@@ -210,6 +210,8 @@ impl Instance {
             ("DAR_ISSUER".into(), format!("{}/auth/issuer", self.base)),
             ("DAR_CLIENT_DIST".into(), path(&stack.artifacts.client)),
             ("DAR_SPACETIME_BIN".into(), path(&stack.artifacts.spacetime)),
+            ("DAR_TORRENTS_LISTEN_PORT".into(), "0".into()),
+            ("DAR_TORRENTS_ENABLE_DHT".into(), "0".into()),
         ];
         for (name, value) in [
             ("DAR_CHAT_BRIDGE", &c.chat_bridge),

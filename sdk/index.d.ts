@@ -4,6 +4,26 @@ export {jsx,jsxs} from "react/jsx-runtime";
 export type {JSX} from "react/jsx-runtime";
 export {createRoot} from "react-dom/client";
 export interface AppRecord<T=unknown>{key:string;revision:number;schemaVersion:number;value:T;modifiedAt:number}
+export interface FileDraft {
+  id: string;
+  revision: number;
+  fileId: string;
+  expectedRevision: number;
+  parentId: string;
+  name: string;
+  mediaType: string;
+  size: number;
+}
+export interface FileWorkspaces {
+  list(): Promise<FileDraft[]>;
+  checkout(fileId: string, expectedRevision: number): Promise<FileDraft>;
+  create(parentId: string, name: string, mediaType: string): Promise<FileDraft>;
+  read(draft: FileDraft): Promise<Blob>;
+  write(draft: FileDraft, content: Blob): Promise<FileDraft>;
+  publish(draft: FileDraft): Promise<{fileId: string; revision: number}>;
+  discard(draft: FileDraft): Promise<void>;
+}
+export function fileWorkspaces(host: AppHost): FileWorkspaces;
 export interface AppHost {
  id:string;session:{user:{id:string;username:string;displayName:string;administrator:boolean};csrfToken:string};signal:AbortSignal;onError:(error:unknown)=>void;
  data:{get:<T>(key:string)=>Promise<AppRecord<T>|null>;put:<T>(key:string,value:T,revision:number,schemaVersion?:number)=>Promise<AppRecord<T>>;delete:(key:string,revision:number)=>Promise<void>;list:(cursor?:string)=>Promise<{items:AppRecord[];cursor:string|null}>};

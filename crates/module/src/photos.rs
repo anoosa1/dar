@@ -1697,7 +1697,7 @@ pub fn photos_operation(
                 true,
             )?;
             Ok(
-                json!({ "id": f.row.file_id, "revision": f.entry.revision, "blobId": f.entry.blob_id, "indexedBlobId": f.row.blob_id, "kind": f.row.kind, "mediaType": f.entry.media_type,
+                json!({ "id": f.row.file_id, "revision": f.entry.revision, "blobId": f.entry.blob_id, "indexedBlobId": f.row.blob_id, "kind": f.row.kind, "mediaType": f.entry.media_type, "locked": f.state == State::Locked,
                 "name": f.entry.name, "thumbnail": f.row.thumbnail, "playback": f.row.playback, "audioCodec": exif_of(&f.row)["audioCodec"].as_str().unwrap_or_default(),
                 "duration": f.row.duration, "size": f.entry.size }),
             )

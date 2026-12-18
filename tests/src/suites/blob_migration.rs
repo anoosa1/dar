@@ -10,7 +10,7 @@ pub const SUITE: Suite = Suite {
     cases: &[case!(legacy_backup_migrates_to_digests, 60)],
 };
 
-/// Rewrites a v11 backup as Dar wrote backups before content addressing: content named by
+/// Rewrites a current backup as Dar wrote backups before content addressing: content named by
 /// upload ID. Returns each digest's new name.
 fn as_legacy_backup(directory: &Path) -> Result<HashMap<String, String>> {
     let mut snapshot: Value = serde_json::from_str(&dar_acceptance::read_to_string(
@@ -72,6 +72,7 @@ fn as_legacy_backup(directory: &Path) -> Result<HashMap<String, String>> {
         .unwrap_or_default();
     rename(&mut snapshot, &by_digest);
     let legacy = snapshot.as_object_mut().unwrap();
+    legacy.remove("tracker");
     legacy.insert("format".into(), json!("dar-backup-v10"));
     legacy.insert("versions".into(), versions);
     legacy.insert("blobs".into(), json!(blobs));
@@ -155,7 +156,7 @@ pub async fn legacy_backup_migrates_to_digests(t: &Ctx) -> Result<()> {
         );
     }
     let after = target.call("service_backup", json!([uuid()])).await?;
-    assert_eq!(after["format"], "dar-backup-v12");
+    assert_eq!(after["format"], support::BACKUP_FORMAT);
     let blob_of = |id: &str| {
         after["files"]
             .as_array()

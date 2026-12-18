@@ -89,37 +89,38 @@ pub fn app_operation(
     schema_version: u32,
     value: &str,
 ) -> Res<Value> {
-    let permissions: Vec<String> = if let Some(app) = ctx
-        .db
-        .installed_apps()
-        .id()
-        .find(app_id.to_owned())
-    {
-        if !app_enabled(ctx, app_id) {
-            return fail("notFound");
-        }
-        serde_json::from_str::<Value>(&app.document)
-            .ok()
-            .and_then(|d| {
-                d["permissions"].as_array().map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(str::to_owned))
-                        .collect()
+    let permissions: Vec<String> =
+        if let Some(app) = ctx.db.installed_apps().id().find(app_id.to_owned()) {
+            if !app_enabled(ctx, app_id) {
+                return fail("notFound");
+            }
+            serde_json::from_str::<Value>(&app.document)
+                .ok()
+                .and_then(|d| {
+                    d["permissions"].as_array().map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
                 })
-            })
-            .unwrap_or_default()
-    } else if app_id == "org.dar.prayer-times" && app_enabled(ctx, "prayers") {
-        vec!["ownUserData:read".into(), "ownUserData:write".into()]
-    } else {
-        return fail("notFound");
-    };
-    let needed = if operation == "put" || operation == "delete" {
+                .unwrap_or_default()
+        } else if app_id == "org.dar.prayer-times" && app_enabled(ctx, "prayers") {
+            vec!["ownUserData:read".into(), "ownUserData:write".into()]
+        } else {
+            return fail("notFound");
+        };
+    let needed = if operation == "workspace" {
+        "files:workspace"
+    } else if operation == "put" || operation == "delete" {
         "ownUserData:write"
     } else {
         "ownUserData:read"
     };
     if !permissions.iter().any(|p| p == needed) {
         return fail("forbidden");
+    }
+    if operation == "workspace" {
+        return workspace(ctx, user_id, key, value);
     }
     let owner_key = tuple(&[app_id, user_id]);
     let id = tuple(&[app_id, user_id, key]);
@@ -273,6 +274,7 @@ pub fn service_app_settings(
         }
         if ![
             "notes", "tasks", "agent", "news", "mail", "chat", "photos", "books", "git", "prayers",
+            "torrents",
         ]
         .contains(&appId.as_str())
             && !valid_app_id(&appId)
@@ -308,6 +310,103 @@ pub fn service_app_settings(
         }
         Ok(json!({ "revision": current + 1, "disabled": next }))
     })
+}
+
+/// Only service_app_data can supply a digest. Recheck the app, session,
+/// destination and base revision in the transaction that publishes it.
+fn workspace(ctx: &ReducerContext, owner: &str, action: &str, document: &str) -> Res<Value> {
+    use crate::files::{self, Unlock};
+    if action == "access" {
+        return Ok(json!({"owner":owner}));
+    }
+    let p: Value = serde_json::from_str(document).map_err(|_| "invalidInput")?;
+    let field = |k: &str| p[k].as_str().ok_or("invalidInput");
+    if field("owner")? != owner {
+        return fail("forbidden");
+    }
+    let file_id = field("fileId")?;
+    crate::opaque_id(file_id)?;
+    let expected = p["expectedRevision"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or("invalidInput")?;
+    let existing = ctx.db.file_entries().id().find(file_id.to_owned());
+    let visible = |e: &FileEntry| crate::desktop::visible(ctx, owner, e);
+    if action == "checkout" {
+        let file = existing
+            .filter(|e| e.kind == "file" && visible(e))
+            .ok_or("notFound")?;
+        files::check_revision(&file, expected)?;
+        return Ok(
+            json!({"id":file.id,"name":file.name,"parentId":file.parent_id,
+            "revision":file.revision,"mediaType":file.media_type,"size":file.size,"blobId":file.blob_id}),
+        );
+    }
+    let parent = field("parentId")?;
+    let name = field("name")?;
+    let media = field("mediaType")?;
+    if crate::name_of(name)? != name
+        || name.eq_ignore_ascii_case(".git")
+        || !files::valid_media_type(media)
+    {
+        return fail("invalidInput");
+    }
+    if files::find_key(ctx, &files::key(owner, "", ".git")).is_some()
+        || !parent.is_empty()
+            && !ctx
+                .db
+                .file_entries()
+                .id()
+                .find(parent.to_owned())
+                .is_some_and(|e| visible(&e))
+    {
+        return fail("notFound");
+    }
+    if files::destination(ctx, parent, owner, Unlock::Nobody)? != owner {
+        return fail("forbidden");
+    }
+    if action == "create" && expected == 0 {
+        if files::find_key(ctx, &files::key(owner, parent, name)).is_some() {
+            return fail("conflict");
+        }
+        return Ok(json!(true));
+    }
+    if action != "publish" {
+        return fail("invalidInput");
+    }
+    let blob = field("blobId")?;
+    let size = p["size"].as_u64().ok_or("invalidInput")? as f64;
+    if let Some(file) = existing {
+        if !visible(&file) || file.kind != "file" || file.parent_id != parent || file.name != name {
+            return fail("conflict");
+        }
+        // A crash can leave the draft after committing its version.
+        if file.revision == expected.saturating_add(1)
+            && file.blob_id == blob
+            && file.size == size
+            && file.media_type == media
+        {
+            return Ok(json!({"fileId":file.id, "revision":file.revision}));
+        }
+        files::check_revision(&file, expected)?;
+    }
+    let upload = crate::unused_uuid(ctx);
+    files::begin_upload_for(
+        ctx,
+        owner,
+        "workspace",
+        &upload,
+        file_id,
+        parent,
+        name,
+        size,
+        media,
+        expected,
+        Unlock::Nobody,
+    )?;
+    files::finish_upload_for(ctx, owner, "workspace", &upload, blob, Unlock::Nobody, 0.)?;
+    ctx.db.uploads().id().delete(upload);
+    Ok(json!({"fileId":file_id,"revision":expected + 1}))
 }
 
 #[allow(non_snake_case, clippy::too_many_arguments)]

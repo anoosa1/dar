@@ -47,6 +47,7 @@ fn app_icon(id: &str) -> &'static str {
         "tasks" => "check",
         "agent" => "agent",
         "prayers" => "clock",
+        "torrents" => "download",
         _ => "clock",
     }
 }

@@ -9,8 +9,54 @@ use dar_acceptance::stack::free_port;
 
 pub const SUITE: Suite = Suite {
     name: "backup",
-    cases: &[case!(consistent_backup_restore_and_byte_recovery, 90)],
+    cases: &[
+        case!(consistent_backup_restore_and_byte_recovery, 90),
+        case!(legacy_restore_reports_missing_tracker),
+    ],
 };
+
+async fn legacy_restore_reports_missing_tracker(t: &Ctx) -> Result<()> {
+    let instance = t.fixture().await?;
+    let source = instance.database()?;
+    let temporary = t.temp("dar-legacy-tracker")?;
+    let directory = temporary.join("backup");
+    support::backup(&source, instance.root(), &directory)?;
+    let path = directory.join("snapshot.json");
+    let mut snapshot: Value = serde_json::from_str(&dar_acceptance::read_to_string(&path)?)?;
+    snapshot
+        .as_object_mut()
+        .context("snapshot")?
+        .remove("tracker")
+        .context("tracker")?;
+    snapshot["format"] = json!("dar-backup-v13");
+    let text = snapshot.to_string();
+    std::fs::write(path, &text)?;
+    std::fs::write(
+        directory.join("complete.json"),
+        json!({"format": "dar-backup-v1", "snapshotDigest": dar_acceptance::sha256_hex(&text)})
+            .to_string(),
+    )?;
+
+    let name = format!("dar-v13-restore-{}", &uuid()[..8]);
+    instance::publish_module(&name, &instance.base)?;
+    let target = Database::new(&source.url, &name, &source.token_file)?;
+    let (stdout, warning) = support::operator_output(
+        Some(&target),
+        Some(&temporary.join("restored")),
+        &[],
+        &["restore", &directory.to_string_lossy()],
+    )?;
+    assert!(serde_json::from_str::<Value>(&stdout)?["blobs"].is_number());
+    assert!(warning.contains("dar-backup-v13") && warning.contains("Git tracker"));
+    let pin = uuid();
+    let after = target.call("service_backup", json!([pin])).await?;
+    target.call("service_release_backup", json!([pin])).await?;
+    assert_eq!(
+        after["tracker"],
+        json!({"issues": [], "labels": [], "comments": []})
+    );
+    Ok(())
+}
 
 pub async fn consistent_backup_restore_and_byte_recovery(t: &Ctx) -> Result<()> {
     let instance = t.fixture().await?;
@@ -336,7 +382,7 @@ pub async fn consistent_backup_restore_and_byte_recovery(t: &Ctx) -> Result<()> 
     assert!(!regex::Regex::new("verifier|csrfDigest|signing-key")?.is_match(&manifest_raw));
 
     let saved = dar_acceptance::read_to_string(directory.join("snapshot.json"))?;
-    assert!(saved.contains("dar-backup-v12"));
+    assert!(saved.contains(support::BACKUP_FORMAT));
     assert!(
         !regex::Regex::new(r#""providerModels"|"provisioningTokens"|"identityProofs""#)?
             .is_match(&saved)

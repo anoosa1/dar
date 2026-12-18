@@ -17,12 +17,13 @@ use crate::apps::{InventoryItem, Package, Registry, content_type};
 use crate::db::Database;
 use crate::error::{AppError, Result};
 
-const BUILT_IN: [&str; 13] = [
+const BUILT_IN: [&str; 14] = [
     "files", "photos", "books", "contacts", "calendar", "notes", "tasks", "news", "mail", "chat",
-    "agent", "git", "prayers",
+    "agent", "git", "prayers", "torrents",
 ];
-const TOGGLES: [&str; 10] = [
+const TOGGLES: [&str; 11] = [
     "notes", "tasks", "news", "mail", "chat", "photos", "books", "agent", "git", "prayers",
+    "torrents",
 ];
 const STARTUP_FAILED: &str = "App startup failed. Disable or replace the package, then restart.";
 
@@ -75,6 +76,15 @@ impl Installed {
             item.status = "Ready".into();
         }
         state.apps.insert(id.to_owned(), app.clone());
+    }
+
+    pub fn allows(&self, app: &str, permission: &str) -> Result<()> {
+        let state = self.state.read().expect("apps");
+        let package = state.apps.get(app).ok_or_else(AppError::not_found)?;
+        if !package.manifest.permissions.iter().any(|p| p == permission) {
+            return Err(AppError::new("forbidden", 403));
+        }
+        Ok(())
     }
 
     fn descriptors(&self) -> Value {

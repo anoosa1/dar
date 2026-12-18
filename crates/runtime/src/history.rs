@@ -105,6 +105,19 @@ pub async fn handle(r: &Api<'_>, body: Body) -> Result<Response> {
         && *method == Method::POST
     {
         let p = input(body, &["name", "revision"]).await?;
+        if let Some(name) = p["name"].as_str().filter(|n| n.starts_with("agent/"))
+            && let Some(result) = crate::git::native::finish_agent(
+                r.runtime,
+                session_id,
+                folder_id,
+                name,
+                &p["revision"],
+                action == "merge",
+            )
+            .await?
+        {
+            return send(result, StatusCode::OK);
+        }
         return send(call(action, p).await?, StatusCode::OK);
     }
     if let Some(version) = rest
@@ -122,14 +135,12 @@ pub async fn handle(r: &Api<'_>, body: Body) -> Result<Response> {
             .download(method, r.headers, &entry, false)
             .await;
     }
+    if matches!(rest, "/tree" | "/blob") && *method == Method::GET {
+        return crate::git_api::files_read(r, folder_id, rest == "/blob").await;
+    }
     // The same commits a clone gets (docs/spacetimedb/folder-history.md#git).
     if rest == "/bundle" && *method == Method::GET {
-        let overview = call("overview", json!({})).await?;
-        let name = overview["folder"]["name"]
-            .as_str()
-            .unwrap_or("folder")
-            .to_owned();
-        return r.runtime.git.bundle(session_id, folder_id, &name).await;
+        return r.runtime.git.bundle(session_id, folder_id).await;
     }
     Err(AppError::not_found())
 }

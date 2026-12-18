@@ -486,11 +486,12 @@ pub fn service_revoke_app_password(ctx: &ReducerContext, sessionId: String, id: 
         revoked: true,
         ..password
     });
+    crate::desktop::reset(ctx, &user.id);
     Ok(())
 }
 
 /// The live app password with this digest, for `username`.
-fn protocol_password(
+pub(crate) fn protocol_password(
     tx: &ReducerContext,
     username: &str,
     digest: &str,

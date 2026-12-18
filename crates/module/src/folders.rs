@@ -165,6 +165,7 @@ pub fn own_folder(
             if existing.kind != "folder" || existing.trashed || is_locked_root(&existing) {
                 return fail("conflict");
             }
+            crate::files::allow_children(ctx, &existing.id)?;
             parent_id = existing.id;
             continue;
         }
@@ -203,6 +204,7 @@ pub fn photos_folder(
             if existing.kind != "folder" || existing.trashed {
                 return fail("conflict");
             }
+            crate::files::allow_children(ctx, &existing.id)?;
             parent_id = existing.id;
             continue;
         }

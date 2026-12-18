@@ -128,7 +128,12 @@ pub fn open_root(root: &Path) -> io::Result<PathBuf> {
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|v| v["format"].as_str().map(str::to_owned));
-            if !m.is_file() || format.as_deref() != Some("dar-spacetime-v1") {
+            if !m.is_file()
+                || !matches!(
+                    format.as_deref(),
+                    Some("dar-spacetime-v1" | "dar-spacetime-v2")
+                )
+            {
                 return Err(other("Unsupported storage root."));
             }
         }
@@ -144,10 +149,13 @@ pub fn open_root(root: &Path) -> io::Result<PathBuf> {
         "secrets",
         "blobs",
         "uploads",
+        "workspaces",
         "agent-workspaces",
         "photo-cache",
         "book-cache",
         "git",
+        "repositories",
+        "torrents",
     ] {
         let directory = root.join(name);
         match fs::DirBuilder::new().mode(0o700).create(&directory) {

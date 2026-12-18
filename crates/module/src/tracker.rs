@@ -2,7 +2,7 @@
 //! read the folder opens issues and comments; people who can write also label, open, close and
 //! merge pull requests. Git pushes call `pulls_after_push` in the same transaction.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 use spacetimedb::{ReducerContext, Table};
@@ -171,11 +171,8 @@ fn body(value: Option<&Value>) -> Res<String> {
     }
 }
 
-fn branch_name(value: Option<&Value>) -> Res<String> {
-    let Some(s) = value.and_then(Value::as_str) else {
-        return fail("invalidInput");
-    };
-    let bad = s.is_empty()
+fn valid_branch_name(s: &str) -> bool {
+    !(s.is_empty()
         || utf16(s) > 200
         || s.chars()
             .any(|c| (c as u32) <= 0x20 || c as u32 == 0x7f || "~^:?*[\\".contains(c))
@@ -185,12 +182,15 @@ fn branch_name(value: Option<&Value>) -> Res<String> {
         || s.starts_with('/')
         || s.ends_with('/')
         || s.ends_with('.')
-        || s.split('/').any(|part| part.ends_with(".lock"));
-    if bad {
-        fail("invalidInput")
-    } else {
-        Ok(s.to_owned())
-    }
+        || s.split('/').any(|part| part.ends_with(".lock")))
+}
+
+fn valid_branches(base: &str, head: &str) -> bool {
+    valid_branch_name(base)
+        && valid_branch_name(head)
+        && base != head
+        && !agent_head(base)
+        && (!agent_head(head) || base == "main")
 }
 
 fn person(ctx: &ReducerContext, user_id: &str) -> String {
@@ -228,6 +228,11 @@ fn label_list(value: &str) -> Vec<String> {
 
 /// A branch's tip as the database has it: main follows the folder's history; agent branches have none.
 fn tip_of(ctx: &ReducerContext, repo: &FileRepo, name: &str) -> Option<String> {
+    if let Some(native) = ctx.db.native_repos().id().find(repo.id.clone()) {
+        return crate::native_git::refs(&native)
+            .ok()?
+            .remove(&format!("refs/heads/{name}"));
+    }
     if name == "main" {
         if repo.head_id.is_empty() {
             return None;
@@ -251,7 +256,7 @@ fn tip_of(ctx: &ReducerContext, repo: &FileRepo, name: &str) -> Option<String> {
 }
 
 fn branch_exists(ctx: &ReducerContext, repo: &FileRepo, name: &str) -> bool {
-    if agent_head(name) {
+    if agent_head(name) && ctx.db.native_repos().id().find(repo.id.clone()).is_none() {
         return ctx
             .db
             .file_branches()
@@ -463,7 +468,15 @@ fn summary(ctx: &ReducerContext, row: &GitIssue) -> Value {
     if row.kind == "pull" {
         v["base"] = json!(row.base);
         v["head"] = json!(row.head);
-        v["agent"] = json!(agent_head(&row.head));
+        v["agent"] = json!(
+            agent_head(&row.head)
+                && ctx
+                    .db
+                    .native_repos()
+                    .id()
+                    .find(row.repo_id.clone())
+                    .is_none()
+        );
     }
     v
 }
@@ -535,6 +548,14 @@ fn detail(
     v
 }
 
+fn known_label(ctx: &ReducerContext, repo: &FileRepo, id: &str) -> bool {
+    ctx.db
+        .git_labels()
+        .id()
+        .find(id.to_owned())
+        .is_some_and(|label| label.repo_id == repo.id)
+}
+
 fn chosen_labels(ctx: &ReducerContext, repo: &FileRepo, value: Option<&Value>) -> Res<Vec<String>> {
     let Some(list) = value
         .and_then(Value::as_array)
@@ -542,13 +563,9 @@ fn chosen_labels(ctx: &ReducerContext, repo: &FileRepo, value: Option<&Value>) -
     else {
         return fail("invalidInput");
     };
-    let known: Vec<String> = label_rows(ctx, &repo.id)
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
     let mut out: Vec<String> = Vec::new();
     for id in list {
-        let Some(id) = id.as_str().filter(|id| known.iter().any(|k| k == id)) else {
+        let Some(id) = id.as_str().filter(|id| known_label(ctx, repo, id)) else {
             return fail("invalidInput");
         };
         if !out.iter().any(|o| o == id) {
@@ -596,6 +613,202 @@ pub fn open_counts(ctx: &ReducerContext, repo_id: &str) -> Value {
     json!({ "openIssues": issues, "openPulls": pulls })
 }
 
+fn valid_tip(sha: &str) -> bool {
+    crate::git::valid_sha(sha) && sha.bytes().any(|b| b != b'0')
+}
+
+// Closed pulls can outlive their refs and even the objects themselves. Agent branches
+// have no Git tips, and an open pull follows the branch instead of pinning it.
+fn valid_pull_fields(row: &GitIssue, native: bool) -> bool {
+    let no_tips = row.base_sha.is_empty() && row.head_sha.is_empty() && row.merged_sha.is_empty();
+    match row.kind.as_str() {
+        "issue" => row.state != "merged" && row.base.is_empty() && row.head.is_empty() && no_tips,
+        "pull" if valid_branches(&row.base, &row.head) => {
+            if row.state == "open" || agent_head(&row.head) && !native {
+                return no_tips;
+            }
+            if !row.base_sha.is_empty() && !valid_tip(&row.base_sha) {
+                return false;
+            }
+            if row.state == "merged" {
+                valid_tip(&row.head_sha) && valid_tip(&row.merged_sha)
+            } else {
+                // A manual close can precede the first Git export of main.
+                row.merged_sha.is_empty()
+                    && (valid_tip(&row.head_sha) || row.head == "main" && row.head_sha.is_empty())
+            }
+        }
+        _ => false,
+    }
+}
+
+// Event data is flattened into the API response. Only accept the fields each event writes.
+fn valid_timeline_item(ctx: &ReducerContext, issue: &GitIssue, item: &GitComment) -> bool {
+    if item.kind == "comment" {
+        return item.data.is_empty()
+            && !item.body.trim_end_matches(js_space).is_empty()
+            && utf16(&item.body) <= BODY
+            && !item.body.contains('\0');
+    }
+    if !item.body.is_empty() || item.edited_at != 0.0 {
+        return false;
+    }
+    let Ok(data) = serde_json::from_str::<Doc>(&item.data) else {
+        return false;
+    };
+    let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
+    let pull = issue.kind == "pull";
+    match item.kind.as_str() {
+        "reopened" => data.is_empty(),
+        "closed" if data.is_empty() => true,
+        "closed" | "referenced" => {
+            let Some(n) = data
+                .get("number")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+            else {
+                return false;
+            };
+            data.len() == 1
+                && n != issue.number
+                && ctx
+                    .db
+                    .git_issues()
+                    .id()
+                    .find(issue_id(&issue.repo_id, n))
+                    .is_some_and(|other| {
+                        item.kind == "referenced" || (!pull && other.state == "merged")
+                    })
+        }
+        "labeled" | "unlabeled" => data.len() == 1 && !text("label").is_empty(),
+        "renamed" => data.len() == 2 && !text("from").is_empty() && !text("to").is_empty(),
+        "branchDeleted" => pull && data.len() == 1 && text("from") == issue.head,
+        "pushed" => pull && data.len() == 2 && valid_tip(text("from")) && valid_tip(text("to")),
+        "merged" if issue.state == "merged" => {
+            if issue.merged_sha.is_empty() {
+                data.is_empty()
+            } else {
+                data.len() == 1 && text("sha") == issue.merged_sha
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Restore after history. Insert the saved rows directly so revisions, numbering and
+/// timeline links survive without replaying mentions or merge side effects.
+pub(crate) fn restore_tracker(ctx: &ReducerContext, value: &Value) -> Res<()> {
+    #[derive(serde::Deserialize)]
+    struct Tracker {
+        labels: Vec<GitLabel>,
+        issues: Vec<GitIssue>,
+        comments: Vec<GitComment>,
+    }
+    if !value.is_object() {
+        return fail("invalidInput");
+    }
+    let tracker: Tracker = serde::Deserialize::deserialize(value).map_err(|_| "invalidInput")?;
+    let account = |id: &str| ctx.db.accounts().id().find(id.to_owned()).is_some();
+    let mut names = HashMap::<String, HashSet<String>>::new();
+    for label in tracker.labels {
+        crate::opaque_id(&label.id)?;
+        let repo_names = names.entry(label.repo_id.clone()).or_default();
+        if ctx
+            .db
+            .file_repos()
+            .id()
+            .find(label.repo_id.clone())
+            .is_none()
+            || ctx.db.git_labels().id().find(label.id.clone()).is_some()
+            || label.name.is_empty()
+            || squash(&label.name) != label.name
+            || utf16(&label.name) > LABEL_NAME
+            || utf16(&label.description) > LABEL_DESCRIPTION
+            || !COLORS.contains(&label.color.as_str())
+            || repo_names.len() >= LABELS
+            || !repo_names.insert(label.name.to_lowercase())
+        {
+            return fail("invalidInput");
+        }
+        ctx.db.git_labels().insert(label);
+    }
+    let mut open_pulls = HashSet::new();
+    let mut numbering = HashMap::<String, (u32, u32)>::new();
+    for row in tracker.issues {
+        let Some(repo) = ctx.db.file_repos().id().find(row.repo_id.clone()) else {
+            return fail("invalidInput");
+        };
+        let open = row.state == "open";
+        if row.id != issue_id(&row.repo_id, row.number)
+            || row.number == 0
+            || row.number as usize > ITEMS
+            || ctx.db.git_issues().id().find(row.id.clone()).is_some()
+            || matches!(row.revision, 0 | u32::MAX)
+            || !account(&row.author_id)
+            || !matches!(row.state.as_str(), "open" | "closed" | "merged")
+            || (open && (row.closed_at != 0.0 || !row.closed_by.is_empty()))
+            || (!open && (row.closed_at <= 0.0 || !account(&row.closed_by)))
+            || row.title.is_empty()
+            || squash(&row.title) != row.title
+            || utf16(&row.title) > TITLE
+            || utf16(&row.body) > BODY
+            || row.body.contains('\0')
+            || !valid_pull_fields(
+                &row,
+                ctx.db
+                    .native_repos()
+                    .id()
+                    .find(row.repo_id.clone())
+                    .is_some(),
+            )
+        {
+            return fail("invalidInput");
+        }
+        let labels = label_list(&row.labels);
+        let mut seen = HashSet::new();
+        if labels.len() > LABELS_PER_ITEM
+            || labels.join(" ") != row.labels
+            || labels
+                .iter()
+                .any(|id| !seen.insert(id) || !known_label(ctx, &repo, id))
+        {
+            return fail("invalidInput");
+        }
+        if open && row.kind == "pull" {
+            let pair = (row.repo_id.clone(), row.base.clone(), row.head.clone());
+            if !branch_exists(ctx, &repo, &row.head) || !open_pulls.insert(pair) {
+                return fail("invalidInput");
+            }
+        }
+        let (count, last) = numbering.entry(row.repo_id.clone()).or_default();
+        *count += 1;
+        *last = (*last).max(row.number);
+        ctx.db.git_issues().insert(row);
+    }
+    // Issues and pulls share one gapless sequence. Individual comments can be deleted.
+    if numbering.values().any(|(count, last)| count != last) {
+        return fail("invalidInput");
+    }
+    let mut sequences = HashSet::new();
+    for item in tracker.comments {
+        crate::opaque_id(&item.id)?;
+        let Some(issue) = ctx.db.git_issues().id().find(item.issue_id.clone()) else {
+            return fail("invalidInput");
+        };
+        if item.repo_id != issue.repo_id
+            || !account(&item.author_id)
+            || ctx.db.git_comments().id().find(item.id.clone()).is_some()
+            || matches!(item.sequence, 0 | u32::MAX)
+            || !sequences.insert((item.issue_id.clone(), item.sequence))
+            || !valid_timeline_item(ctx, &issue, &item)
+        {
+            return fail("invalidInput");
+        }
+        ctx.db.git_comments().insert(item);
+    }
+    Ok(())
+}
+
 /// Removes a repository's issues, pull requests and labels with it.
 pub fn drop_tracker(ctx: &ReducerContext, repo_id: &str) {
     for row in ctx
@@ -640,7 +853,10 @@ pub fn pulls_after_push(
         .filter(repo.id.as_str())
         .collect::<Vec<_>>()
     {
-        if row.kind != "pull" || row.state != "open" || agent_head(&row.head) {
+        if row.kind != "pull"
+            || row.state != "open"
+            || (agent_head(&row.head) && ctx.db.native_repos().id().find(repo.id.clone()).is_none())
+        {
             continue;
         }
         let head_before = tip(&row.head, false);
@@ -767,6 +983,14 @@ pub fn tracker_operation(
     p: &Doc,
 ) -> Res<Value> {
     let (repo, role) = repo_for(ctx, files, p)?;
+    let write = !matches!(operation, "list" | "issue" | "labels");
+    crate::conversion::access(ctx, &repo.id, write)?;
+    if write {
+        crate::conversion::written(ctx, &repo.id);
+    }
+    if ctx.db.native_writes().id().find(repo.id.clone()).is_some() {
+        return fail("conflict");
+    }
     let at = now(ctx);
     let need_write = || {
         if writer(role) {
@@ -855,9 +1079,10 @@ pub fn tracker_operation(
             let (mut base, mut head) = (String::new(), String::new());
             if kind == "pull" {
                 need_write()?;
-                base = branch_name(p.get("base"))?;
-                head = branch_name(p.get("head"))?;
-                if base == head || agent_head(&base) || agent_head(&head) && base != "main" {
+                let name = |key: &str| p.get(key).and_then(Value::as_str).ok_or("invalidInput");
+                base = name("base")?.into();
+                head = name("head")?.into();
+                if !valid_branches(&base, &head) {
                     return fail("invalidInput");
                 }
                 if !branch_exists(ctx, &repo, &base) || !branch_exists(ctx, &repo, &head) {
@@ -982,7 +1207,15 @@ pub fn tracker_operation(
                 }
                 if state == "closed" {
                     // A closed pull request keeps the tips it had, so its commits stay readable while they exist.
-                    if row.kind == "pull" && !agent_head(&row.head) {
+                    if row.kind == "pull"
+                        && (!agent_head(&row.head)
+                            || ctx
+                                .db
+                                .native_repos()
+                                .id()
+                                .find(row.repo_id.clone())
+                                .is_some())
+                    {
                         row.base_sha = tip_of(ctx, &repo, &row.base).unwrap_or_default();
                         row.head_sha = tip_of(ctx, &repo, &row.head).unwrap_or_default();
                     }

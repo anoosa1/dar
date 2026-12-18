@@ -4,9 +4,9 @@
 //! runtime (`DAR_ROOT`, `DAR_DATABASE_URL`, `DAR_DATABASE_NAME`, `DAR_DATABASE_TOKEN_FILE`).
 //!
 //! Backups are directories: a consistent database snapshot (`snapshot.json`), the content it
-//! names under `blobs/` (each copy checked against its size and SHA-256), the instance keys,
-//! and `complete.json` with the snapshot's digest, written last. The format is unchanged, so
-//! backups made by the TypeScript stack restore here and the other way round.
+//! names under `blobs/`, checksummed native Git bundles, the instance keys,
+//! and `complete.json` with the snapshot's digest, written last. Older snapshots, including
+//! backups made by the TypeScript stack, still restore here.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::db::Database;
+use crate::git::native;
 use crate::root::{RootLock, create_durable_file, libc_nofollow, open_root, sync_directory};
 
 type Outcome = Result<String, String>;
 
-const SNAPSHOT_FORMATS: [&str; 12] = [
+const SNAPSHOT_FORMATS: [&str; 16] = [
     "dar-backup-v1",
     "dar-backup-v2",
     "dar-backup-v3",
@@ -34,6 +35,10 @@ const SNAPSHOT_FORMATS: [&str; 12] = [
     "dar-backup-v10",
     "dar-backup-v11",
     "dar-backup-v12",
+    "dar-backup-v13",
+    "dar-backup-v14",
+    "dar-backup-v15",
+    "dar-backup-v16",
 ];
 
 fn required(name: &str) -> Result<String, String> {
@@ -141,10 +146,10 @@ fn has_oidc_keyring(format: &str) -> bool {
 }
 
 /// A consistent database snapshot pins its content until independent durable copies exist.
-async fn backup(db: &Database, root: &Path, destination: &Path) -> Outcome {
+pub(crate) async fn backup(db: &Database, root: &Path, destination: &Path) -> Outcome {
     let id = crate::root::uuid();
     private_directory(destination)?;
-    let snapshot = call(db, "service_backup", json!([id])).await?;
+    // Record the release token before the database can pin anything.
     create_durable_file(
         &destination.join("pending.json"),
         json!({ "format": "dar-backup-v1", "id": id })
@@ -152,6 +157,20 @@ async fn backup(db: &Database, root: &Path, destination: &Path) -> Outcome {
             .as_bytes(),
     )
     .map_err(|e| e.to_string())?;
+    let (snapshot, text) = {
+        let _lock = native::barrier(root, true).await.map_err(|e| e.message)?;
+        if !native::recover(db, root).await.map_err(|e| e.message)? {
+            return Err("A native Git repository requires repair before backup.".into());
+        }
+        let mut snapshot = call(db, "service_backup", json!([id])).await?;
+        native::backup::capture(root, destination, &mut snapshot)
+            .await
+            .map_err(|e| e.message)?;
+        let text = snapshot.to_string();
+        create_durable_file(&destination.join("snapshot.json"), text.as_bytes())
+            .map_err(|e| e.to_string())?;
+        (snapshot, text)
+    };
     private_directory(&destination.join("blobs"))?;
     let blobs = blob_list(&snapshot)?;
     for (blob, size, digest) in &blobs {
@@ -179,9 +198,6 @@ async fn backup(db: &Database, root: &Path, destination: &Path) -> Outcome {
             None,
         )?;
     }
-    let text = snapshot.to_string();
-    create_durable_file(&destination.join("snapshot.json"), text.as_bytes())
-        .map_err(|e| e.to_string())?;
     sync_directory(&destination.join("blobs")).map_err(|e| e.to_string())?;
     let complete = json!({ "format": "dar-backup-v1", "snapshotDigest": hex(&Sha256::digest(text.as_bytes())) });
     create_durable_file(
@@ -196,8 +212,12 @@ async fn backup(db: &Database, root: &Path, destination: &Path) -> Outcome {
     Ok(json!({ "id": id, "blobs": blobs.len() }).to_string())
 }
 
-/// Restores only into empty content and identity storage; browser sessions are never restored.
-async fn restore(db: &Database, source: &Path, root: &Path) -> Outcome {
+fn read_snapshot(source: &Path) -> Result<(String, Value), String> {
+    if !fs::symlink_metadata(source).is_ok_and(|m| m.is_dir())
+        || !fs::symlink_metadata(source.join("blobs")).is_ok_and(|m| m.is_dir())
+    {
+        return Err("Unsafe backup directory.".into());
+    }
     for name in ["snapshot.json", "complete.json"] {
         if !fs::symlink_metadata(source.join(name)).is_ok_and(|m| m.is_file()) {
             return Err("Unsafe backup manifest.".into());
@@ -220,6 +240,48 @@ async fn restore(db: &Database, source: &Path, root: &Path) -> Outcome {
     if !SNAPSHOT_FORMATS.contains(&format) {
         return Err("Unsupported backup format.".into());
     }
+    Ok((text, snapshot))
+}
+
+/// Read back every backup payload before relying on it for conversion.
+pub(crate) fn verify_backup(
+    source: &Path,
+    root: &Path,
+    expected_id: &str,
+) -> Result<Value, String> {
+    let (_, snapshot) = read_snapshot(source)?;
+    if snapshot["id"] != expected_id
+        || snapshot["format"] != SNAPSHOT_FORMATS[SNAPSHOT_FORMATS.len() - 1]
+    {
+        return Err("A fresh backup from this operation is required.".into());
+    }
+    let digest = |file: &Path| native::backup::digest(file).map_err(|e| e.message);
+    for key in [
+        "signing-key.json",
+        "identity-keyring.key",
+        "oidc-keyring.json",
+    ] {
+        if digest(&source.join(key))? != digest(&root.join("secrets").join(key))? {
+            return Err("The backup does not match this instance.".into());
+        }
+    }
+    for (id, size, want) in blob_list(&snapshot)? {
+        let path = blob_path(source, &id)?;
+        if id != want
+            || digest(&path)? != want
+            || fs::symlink_metadata(path).map_err(|e| e.to_string())?.len() != size
+        {
+            return Err("Backup content failed verification.".into());
+        }
+    }
+    native::backup::verify_bundles(source, &snapshot).map_err(|e| e.message)?;
+    Ok(snapshot)
+}
+
+/// Restores only into empty content and identity storage; browser sessions are never restored.
+async fn restore(db: &Database, source: &Path, root: &Path) -> Outcome {
+    let (text, snapshot) = read_snapshot(source)?;
+    let format = snapshot["format"].as_str().unwrap_or_default();
     let root = open_root(root).map_err(|e| e.to_string())?;
     let _lock = RootLock::acquire(&root).map_err(|e| e.to_string())?;
     let empty = |dir: &str, allowed: &[&str]| {
@@ -232,10 +294,19 @@ async fn restore(db: &Database, source: &Path, root: &Path) -> Outcome {
             .unwrap_or(true)
     };
     if !empty("blobs", &[])
+        || !empty("repositories", &[])
         || !empty("agent-workspaces", &[])
+        || !empty("workspaces", &[])
+        || !empty("torrents", &[])
         || !empty("secrets", &["bootstrap-token", "database-token"])
     {
         return Err("Restore requires an empty content and identity root.".into());
+    }
+    let _barrier = native::barrier(&root, true).await.map_err(|e| e.message)?;
+    if matches!(format, "dar-backup-v15" | "dar-backup-v16") {
+        native::backup::restore(&root, source, &snapshot)
+            .await
+            .map_err(|e| e.message)?;
     }
     let blobs = blob_list(&snapshot)?;
     for (blob, size, digest) in &blobs {
@@ -266,6 +337,24 @@ async fn restore(db: &Database, source: &Path, root: &Path) -> Outcome {
     sync_directory(&root.join("blobs")).map_err(|e| e.to_string())?;
     sync_directory(&secrets).map_err(|e| e.to_string())?;
     call(db, "service_restore", json!([text])).await?;
+    if format == "dar-backup-v16"
+        && snapshot["gitArchives"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+    {
+        create_durable_file(
+            &root.join("restore-receipt.json"),
+            json!({"id":snapshot["id"],"digest":hex(&Sha256::digest(text.as_bytes()))})
+                .to_string()
+                .as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if SNAPSHOT_FORMATS[..13].contains(&format) {
+        eprintln!(
+            "Warning: {format} did not include the Git tracker. Issues, pull requests, comments and labels cannot be recovered from this backup. Take a fresh backup from the original instance before conversion."
+        );
+    }
     Ok(json!({ "blobs": blobs.len() }).to_string())
 }
 
@@ -363,6 +452,7 @@ const USAGE: &str = "Usage: dar-runtime backup|restore <directory>, export-files
 pub async fn run(args: &[String]) -> Option<i32> {
     let name = args.first()?.as_str();
     let known = [
+        "git-convert",
         "backup",
         "restore",
         "export-files",
@@ -384,6 +474,8 @@ pub async fn run(args: &[String]) -> Option<i32> {
         // Only the commands that touch stored content need the root.
         let root = || required("DAR_ROOT").map(PathBuf::from);
         match (name, argument, args.get(2).map(String::as_str)) {
+            ("git-convert", _, _) => native::conversion::run(&db,&root()?,&args[1..]).await
+                .map(|v|v.to_string()).map_err(|e|e.message),
             ("backup", Some(dir), _) => backup(&db, &root()?, Path::new(dir)).await,
             ("restore", Some(dir), _) => restore(&db, Path::new(dir), &root()?).await,
             ("export-files", Some(user), Some(dir)) => export_files(&db, &root()?, user, Path::new(dir)).await,
@@ -410,6 +502,7 @@ pub async fn run(args: &[String]) -> Option<i32> {
             }
             ("deliver-reminders", _, _) => crate::maintenance::deliver_reminders(&db).await.map(|_| "Due reminders delivered.".into()).map_err(|e| e.to_string()),
             ("reconcile-storage" | "sweep-orphans", _, _) => {
+                if name=="reconcile-storage" {native::backup::reconcile(&db,&root()?).await.map_err(|e|e.message)?;}
                 let blobs = crate::blobs::Blobs::open(&root()?).map_err(|e| e.to_string())?;
                 let count = if name == "reconcile-storage" { crate::maintenance::reconcile_storage(&db, &blobs).await } else { crate::maintenance::sweep_orphans(&db, &blobs).await };
                 count.map(|n| json!({ "count": n }).to_string()).map_err(|e| e.to_string())
@@ -428,4 +521,48 @@ pub async fn run(args: &[String]) -> Option<i32> {
             1
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversion_requires_matching_backup_and_rechecks_payloads() {
+        let root = std::env::temp_dir().join(crate::root::uuid());
+        let source = root.join("backup");
+        private_directory(&root).unwrap();
+        private_directory(&source).unwrap();
+        private_directory(&source.join("blobs")).unwrap();
+        private_directory(&root.join("secrets")).unwrap();
+        for name in [
+            "signing-key.json",
+            "identity-keyring.key",
+            "oidc-keyring.json",
+        ] {
+            for dir in [root.join("secrets"), source.clone()] {
+                create_durable_file(&dir.join(name), b"fixture").unwrap();
+            }
+        }
+        let data = b"retained version";
+        let digest = hex(&Sha256::digest(data));
+        let blob = blob_path(&source, &digest).unwrap();
+        create_durable_file(&blob, data).unwrap();
+        let id = crate::root::uuid();
+        let snapshot = json!({"format": SNAPSHOT_FORMATS.last().unwrap(), "id": id,
+            "blobs":[{"id":digest,"digest":digest,"size":data.len()}], "nativeGit":[], "gitArchives":[]});
+        let text = snapshot.to_string();
+        let complete = json!({"format":"dar-backup-v1", "snapshotDigest":hex(&Sha256::digest(text.as_bytes()))});
+        create_durable_file(&source.join("snapshot.json"), text.as_bytes()).unwrap();
+        create_durable_file(
+            &source.join("complete.json"),
+            complete.to_string().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(verify_backup(&source, &root, &id).unwrap(), snapshot);
+        assert!(verify_backup(&source, &root, &crate::root::uuid()).is_err());
+        fs::write(blob, b"modified version").unwrap();
+        assert!(verify_backup(&source, &root, &id).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

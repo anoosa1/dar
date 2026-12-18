@@ -498,6 +498,13 @@ pub fn agent_operation(
             else {
                 return fail("notFound");
             };
+            crate::conversion::access(ctx, &root.id, false)?;
+            if let Some(native) = ctx.db.native_repos().id().find(root.id.clone()) {
+                crate::native_git::idle(ctx, &root.id)?;
+                return Ok(json!({"project":row(&parent),"files":[],"native":{
+                    "commit":crate::native_git::refs(&native)?.get("refs/heads/main"),
+                    "generation":native.generation}}));
+            }
             let mut folders: Vec<(FileEntry, String, u32)> = vec![(root, String::new(), 0)];
             let mut files = Vec::new();
             let (mut bytes, mut scanned) = (0.0, 0);
@@ -709,6 +716,7 @@ pub fn agent_operation(
                     if folder.is_none_or(|f| f.kind != "folder" || !can_read(&f)) {
                         return fail("notFound");
                     }
+                    crate::conversion::writable(ctx, &source_ref)?;
                 }
                 "scratch" => {
                     if source_ref != "scratch" {
@@ -840,6 +848,15 @@ pub fn agent_operation(
                 return fail("invalidInput");
             }
             let run_id = id(p.get("id"))?;
+            if let Some(project) = ctx
+                .db
+                .agent_projects()
+                .id()
+                .find(current.project_id.clone())
+                && project.source_type == "files"
+            {
+                crate::conversion::writable(ctx, &project.source_ref)?;
+            }
             let message_id = id(p.get("messageId"))?;
             let content = text(p.get("content"), MESSAGE_BYTES)?;
             let model = text(p.get("model"), 120)?;
@@ -1279,6 +1296,7 @@ pub fn agent_worker(
             return fail("forbidden");
         };
         if project.source_type == "files" {
+            crate::conversion::writable(ctx, &project.source_ref)?;
             let folder = ctx.db.file_entries().id().find(project.source_ref.clone());
             if folder.is_none_or(|f| {
                 f.kind != "folder" || access(ctx, &f, &r.owner_id, Unlock::Caller).is_none()

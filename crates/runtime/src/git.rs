@@ -1,8 +1,8 @@
 //! Git over HTTPS for tracked folders (`runtime/files/git.ts`, docs/spacetimedb/folder-history.md#git).
-//! The database keeps the history; each tracked folder has a bare repository under `<root>/git` as
-//! a cache, rebuilt from the database when missing. Clones and fetches run `git upload-pack` on it.
-//! Pushes are received into a quarantine, read with Git, and applied by the database in one
-//! transaction before Git reports success.
+//! Folder History rebuilds its disposable cache under `<root>/git` from the database.
+//! Native reads require an intact bare repository under `<root>/repositories`.
+//! Pushes enter quarantine. Native publication journals the expected ref transaction
+//! before Git changes any tip and confirms the database effects before reporting success.
 //!
 //! Objects are written with `git hash-object` and request bodies inflated with `gzip`, so the
 //! runtime needs no SHA-1 or zlib code of its own.
@@ -21,6 +21,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use futures_util::{Stream, StreamExt, stream};
 use serde::Deserialize;
+pub(crate) mod native;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout};
@@ -33,13 +34,20 @@ use crate::error::{AppError, Result};
 pub const ZERO: &str = "0000000000000000000000000000000000000000";
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 pub const MAIN_REF: &str = "refs/heads/main";
-const READ_OPERATIONS: [&str; 5] = ["state", "export", "repositories", "resolve", "changesetOf"];
+const READ_OPERATIONS: [&str; 6] = [
+    "state",
+    "export",
+    "repositories",
+    "resolve",
+    "changesetOf",
+    "nativePublish",
+];
 const PACK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const OBJECT_BYTES: usize = 256 * 1024;
 const COMMITS: usize = 5000;
 const CHANGES: usize = 50_000;
 const MESSAGE_UNITS: usize = 1024;
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 
@@ -197,11 +205,10 @@ impl ObjectWriter {
     }
     /// A stored blob as a Git blob, returning its ID.
     async fn write_blob(&self, file: &Path, size: f64) -> Result<String> {
-        let length = tokio::fs::metadata(file)
+        let meta = tokio::fs::symlink_metadata(file)
             .await
-            .map_err(|_| AppError::new("contentUnavailable", 503))?
-            .len();
-        if length as f64 != size {
+            .map_err(|_| AppError::new("contentUnavailable", 503))?;
+        if !meta.is_file() || meta.len() as f64 != size {
             return Err(AppError::new("contentUnavailable", 503));
         }
         Ok(git(
@@ -435,14 +442,81 @@ pub struct RefRow {
     pub sha: String,
 }
 
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Storage {
+    #[default]
+    Folder,
+    Native,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Role {
+    Read,
+    Write,
+    Owner,
+}
+
 #[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct GitState {
+    pub folder_id: String,
+    pub name: String,
+    pub actor: String,
+    pub role: Role,
+    #[serde(default)]
+    pub storage: Storage,
+    #[serde(default)]
+    pub native_generation: String,
+    #[serde(default)]
+    pub used: u64,
+    #[serde(default)]
+    pub pulls: Vec<native::Pull>,
     pub revision: f64,
     pub generation: f64,
+    pub modified_at: f64,
+    #[serde(default)]
+    pub repository: Value,
+    pub dirty: Option<i64>,
+    pub size: Option<u64>,
     pub main: Option<String>,
     base: Option<String>,
     pending: Vec<ExportCommit>,
     pub refs: Vec<RefRow>,
+}
+
+impl GitState {
+    pub fn check_write(&self) -> Result<()> {
+        if self.role == Role::Read
+            || (self.storage == Storage::Native && self.native_generation.is_empty())
+        {
+            return Err(AppError::new("forbidden", 403));
+        }
+        Ok(())
+    }
+}
+
+fn recovery_required() -> AppError {
+    AppError::with(
+        "contentUnavailable",
+        503,
+        "This Git repository is missing or inconsistent. Restore it from a verified backup.",
+    )
+}
+
+/// Only the Folder History path is allowed to prepare or repair a repository.
+async fn check_repository(base: &Path, dir: &Path, state: &GitState) -> Result<()> {
+    native::check_layout(base, dir, &state.native_generation)?;
+    if !state.pending.is_empty()
+        || native::actual_refs(dir)
+            .await
+            .map_err(|_| recovery_required())?
+            != native::indexed(state)
+    {
+        return Err(recovery_required());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -456,6 +530,7 @@ struct GitExport {
 
 #[derive(Deserialize)]
 struct TagRow {
+    sha: String,
     raw: String,
 }
 
@@ -530,13 +605,15 @@ struct Materialized {
     blobs: Vec<Value>,
 }
 
-/// Per-folder repositories under `<root>/git`, one operation at a time per folder.
+/// One gate per folder. Only the cache under `git/` is disposable.
 pub struct Repositories {
     db: Database,
     base: PathBuf,
+    repositories: PathBuf,
+    pub summaries: Mutex<HashMap<String, crate::git_api::Summary>>,
     pub blobs: Blobs,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Folders whose repository may have new objects since the last maintenance.
+    /// Disposable caches opened since the last maintenance.
     touched: Mutex<HashSet<String>>,
 }
 
@@ -547,6 +624,8 @@ impl Repositories {
         Repositories {
             db,
             base: root.join("git"),
+            repositories: root.join("repositories"),
+            summaries: Mutex::new(HashMap::new()),
             blobs,
             locks: Mutex::new(HashMap::new()),
             touched: Mutex::new(HashSet::new()),
@@ -559,10 +638,6 @@ impl Repositories {
 
     /// The folder's lock; work on its repository holds it.
     pub async fn lock(&self, folder_id: &str) -> Guard {
-        self.touched
-            .lock()
-            .expect("touched")
-            .insert(folder_id.to_owned());
         let lock = {
             let mut locks = self.locks.lock().expect("locks");
             locks.retain(|_, l| Arc::strong_count(l) > 1);
@@ -583,7 +658,10 @@ impl Repositories {
     }
 
     async fn prepare(&self, dir: &Path, generation: f64) -> Result<LocalState> {
-        if let Ok(text) = tokio::fs::read(dir.join("dar-state.json")).await
+        if tokio::fs::symlink_metadata(dir)
+            .await
+            .is_ok_and(|m| m.is_dir())
+            && let Ok(text) = tokio::fs::read(dir.join("dar-state.json")).await
             && let Ok(state) = serde_json::from_slice::<LocalState>(&text)
             && state.generation == generation
         {
@@ -762,6 +840,74 @@ impl Repositories {
         })
     }
 
+    /// Rebuild from immutable content. The caller decides whether to persist new IDs.
+    async fn rebuild(&self, dir: &Path, all: GitExport) -> Result<(Option<String>, Materialized)> {
+        let mut shas = HashMap::new();
+        let by_id: HashMap<String, ExportCommit> = all
+            .commits
+            .iter()
+            .map(|c| (c.id.clone(), c.clone()))
+            .collect();
+        let mut ordered: Vec<ExportCommit> = Vec::new();
+        let mut done: HashSet<String> = HashSet::from([String::new()]);
+        for commit in &all.commits {
+            let mut stack = vec![commit.id.clone()];
+            while let Some(top) = stack.last().cloned() {
+                if done.contains(&top) {
+                    stack.pop();
+                    continue;
+                }
+                if stack.len() > by_id.len() + 1 {
+                    return Err(history_unavailable());
+                }
+                let item = &by_id[&top];
+                let parent = by_id.get(&item.parent_id);
+                if !item.parent_id.is_empty() && parent.is_none() {
+                    return Err(history_unavailable());
+                }
+                if let Some(parent) = parent
+                    && !done.contains(&parent.id)
+                {
+                    stack.push(parent.id.clone());
+                    continue;
+                }
+                done.insert(top.clone());
+                ordered.push(item.clone());
+                stack.pop();
+            }
+        }
+        for commit in &ordered {
+            if let Some(sha) = commit.sha.as_ref().filter(|s| !s.is_empty()) {
+                shas.insert(commit.id.clone(), sha.clone());
+            }
+        }
+        let made = self
+            .materialize(dir, &mut ordered, &mut HashMap::new(), &mut shas)
+            .await?;
+        let objects = ObjectWriter {
+            dir: dir.to_owned(),
+        };
+        for tag in &all.tags {
+            let sha = objects
+                .write(
+                    "tag",
+                    &base64::engine::general_purpose::STANDARD
+                        .decode(&tag.raw)
+                        .map_err(|_| mismatch())?,
+                )
+                .await?;
+            if sha != tag.sha {
+                return Err(mismatch());
+            }
+        }
+        let main = if all.head_id.is_empty() {
+            None
+        } else {
+            Some(shas.remove(&all.head_id).ok_or_else(history_unavailable)?)
+        };
+        Ok((main, made))
+    }
+
     async fn pin(&self, session_id: &str, folder_id: &str, result: Materialized) -> Result<()> {
         let count = result.pins.len().max(result.blobs.len());
         let mut i = 0;
@@ -802,41 +948,74 @@ impl Repositories {
             .into_iter()
             .filter_map(|l| l.split_once(' ').map(|(s, n)| (n.to_owned(), s.to_owned())))
             .collect();
-        let mut input = String::new();
+        let mut commands = Vec::new();
         for (name, sha) in wanted {
             if have.get(name) != Some(sha) {
-                input += &format!("update {name} {sha}\n");
+                commands.push(RefCommand {
+                    name: name.clone(),
+                    old: have.get(name).cloned().unwrap_or_else(|| ZERO.into()),
+                    new: sha.clone(),
+                });
             }
         }
-        for name in have.keys() {
-            if !wanted.contains_key(name) {
-                input += &format!("delete {name}\n");
+        for (name, old) in have {
+            if !wanted.contains_key(&name) {
+                commands.push(RefCommand {
+                    name,
+                    old,
+                    new: ZERO.into(),
+                });
             }
         }
-        if !input.is_empty() {
-            git_in(
-                dir,
-                &["--git-dir", path_str(dir), "update-ref", "--stdin"],
-                input.as_bytes(),
-            )
-            .await?;
-        }
-        Ok(())
+        update_refs(dir, &commands).await
     }
 
-    /// Brings a folder's repository up to date with its history. The caller holds the lock.
+    /// Resolve access and storage under the folder's gate before opening either directory.
     pub async fn sync_locked(
         &self,
         session_id: &str,
         folder_id: &str,
     ) -> Result<(PathBuf, GitState)> {
-        let state: GitState = serde_json::from_value(
-            self.call(session_id, "state", json!({ "folderId": folder_id }))
-                .await?,
-        )
-        .map_err(|_| history_unavailable())?;
+        let state = self.resolve_locked(session_id, folder_id, None).await?;
+        self.open_locked(session_id, state).await
+    }
+
+    pub async fn resolve_locked(
+        &self,
+        session_id: &str,
+        folder_id: &str,
+        summary: Option<Value>,
+    ) -> Result<GitState> {
+        let mut request = json!({ "folderId": folder_id });
+        if let Some(cached) = summary {
+            request["summary"] = cached;
+        }
+        let state: GitState =
+            serde_json::from_value(self.call(session_id, "state", request).await?)
+                .map_err(|_| history_unavailable())?;
+        if state.folder_id != folder_id || !uuid_like(folder_id) {
+            return Err(AppError::not_found());
+        }
+        Ok(state)
+    }
+
+    pub async fn open_locked(
+        &self,
+        session_id: &str,
+        state: GitState,
+    ) -> Result<(PathBuf, GitState)> {
+        let folder_id = state.folder_id.as_str();
+        if state.storage == Storage::Native {
+            let dir = self.repositories.join(format!("{folder_id}.git"));
+            check_repository(&self.repositories, &dir, &state).await?;
+            return Ok((dir, state));
+        }
         let dir = self.dir_of(folder_id);
         let local = self.prepare(&dir, state.generation).await?;
+        self.touched
+            .lock()
+            .expect("touched")
+            .insert(folder_id.to_owned());
         if local.revision == state.revision && state.pending.is_empty() {
             return Ok((dir, state));
         }
@@ -860,61 +1039,9 @@ impl Repositories {
                     .await?,
             )
             .map_err(|_| history_unavailable())?;
-            let by_id: HashMap<String, ExportCommit> = all
-                .commits
-                .iter()
-                .map(|c| (c.id.clone(), c.clone()))
-                .collect();
-            let mut ordered: Vec<ExportCommit> = Vec::new();
-            let mut done: HashSet<String> = HashSet::from([String::new()]);
-            for commit in &all.commits {
-                let mut stack = vec![commit.id.clone()];
-                while let Some(top) = stack.last().cloned() {
-                    if done.contains(&top) {
-                        stack.pop();
-                        continue;
-                    }
-                    let item = &by_id[&top];
-                    let parent = by_id.get(&item.parent_id);
-                    if !item.parent_id.is_empty() && parent.is_none() {
-                        return Err(history_unavailable());
-                    }
-                    if let Some(parent) = parent
-                        && !done.contains(&parent.id)
-                    {
-                        stack.push(parent.id.clone());
-                        continue;
-                    }
-                    done.insert(top.clone());
-                    ordered.push(item.clone());
-                    stack.pop();
-                }
-            }
-            for commit in &ordered {
-                if let Some(sha) = commit.sha.as_ref().filter(|s| !s.is_empty()) {
-                    shas.insert(commit.id.clone(), sha.clone());
-                }
-            }
-            let made = self
-                .materialize(&dir, &mut ordered, &mut HashMap::new(), &mut shas)
-                .await?;
+            let (head, made) = self.rebuild(&dir, all).await?;
             self.pin(session_id, folder_id, made).await?;
-            let objects = ObjectWriter { dir: dir.clone() };
-            for tag in &all.tags {
-                objects
-                    .write(
-                        "tag",
-                        &base64::engine::general_purpose::STANDARD
-                            .decode(&tag.raw)
-                            .map_err(|_| mismatch())?,
-                    )
-                    .await?;
-            }
-            main = if all.head_id.is_empty() {
-                None
-            } else {
-                shas.get(&all.head_id).cloned()
-            };
+            main = head;
         } else if !state.pending.is_empty() {
             let mut pending = state.pending.clone();
             let mut trees: HashMap<String, Arc<TreeNode>> = HashMap::new();
@@ -957,7 +1084,10 @@ impl Repositories {
 
     /// `git gc --auto` with low thresholds; unreachable objects go at once (the repository is a cache).
     async fn compact(&self, dir: &Path) {
-        if !dir.exists() {
+        if !tokio::fs::symlink_metadata(dir)
+            .await
+            .is_ok_and(|m| m.is_dir())
+        {
             return;
         }
         let args = [
@@ -1019,16 +1149,12 @@ impl Repositories {
                 self.compact(&self.dir_of(folder)).await;
             }
         }
-        // lock() marks each folder it runs for; packing is not a change.
-        let mut touched = self.touched.lock().expect("touched");
-        for folder in &folders {
-            touched.remove(folder);
-        }
     }
 
     /// main and every branch and tag as a Git bundle, for the History tab's download.
-    pub async fn bundle(&self, session_id: &str, folder_id: &str, name: &str) -> Result<Response> {
-        let (dir, state) = self.sync(session_id, folder_id).await?;
+    pub async fn bundle(&self, session_id: &str, folder_id: &str) -> Result<Response> {
+        let _guard = self.lock(folder_id).await;
+        let (dir, state) = self.sync_locked(session_id, folder_id).await?;
         if state.main.is_none() && state.refs.is_empty() {
             return Err(AppError::with(
                 "nothingToExport",
@@ -1066,7 +1192,8 @@ impl Repositories {
             .await
             .map_err(|_| AppError::internal())?
             .len();
-        let cleaned: String = name
+        let cleaned: String = state
+            .name
             .chars()
             .filter(|c| c.is_alphanumeric() || *c == '_' || " .-".contains(*c))
             .collect::<String>()
@@ -1498,7 +1625,13 @@ pub async fn handle_http(
             .iter()
             .map(|m| (MAIN_REF.to_owned(), m.clone()))
             .collect();
-        refs.extend(state.refs.iter().map(|r| (r.name.clone(), r.sha.clone())));
+        refs.extend(
+            state
+                .refs
+                .iter()
+                .filter(|r| !r.name.starts_with("refs/dar/"))
+                .map(|r| (r.name.clone(), r.sha.clone())),
+        );
         let capabilities = "report-status delete-refs side-band-64k quiet atomic ofs-delta object-format=sha1 agent=dar";
         let mut out = pkt(b"# service=git-receive-pack\n");
         out.extend_from_slice(FLUSH);
@@ -1543,7 +1676,9 @@ async fn upload_pack(
     headers: &HeaderMap,
     body: Body,
 ) -> Result<Response> {
-    let (dir, _) = repos.sync(session_id, folder_id).await?;
+    let gate = repos.lock(folder_id).await;
+    let (dir, state) = repos.sync_locked(session_id, folder_id).await?;
+    let gate = (state.storage == Storage::Native).then_some(gate);
     let mut args = vec!["upload-pack", "--stateless-rpc"];
     if advertise {
         args.push("--http-backend-info-refs");
@@ -1578,12 +1713,15 @@ async fn upload_pack(
         prefix.extend(pkt(b"# service=git-upload-pack\n"));
         prefix.extend_from_slice(FLUSH);
     }
-    let output = stream::once(async move { Ok::<_, io::Error>(Bytes::from(prefix)) }).chain(
-        with_exit(
+    let output =
+        stream::once(async move { Ok::<_, io::Error>(Bytes::from(prefix)) }).chain(with_exit(
             ReaderStream::with_capacity(stdout, crate::blobs::STREAM_BUF_SIZE),
             child,
-        ),
-    );
+        ));
+    let output = output.chain(stream::once(async move {
+        drop(gate);
+        Ok(Bytes::new())
+    }));
     let kind = if advertise {
         "application/x-git-upload-pack-advertisement"
     } else {
@@ -1592,11 +1730,50 @@ async fn upload_pack(
     Ok(([(header::CONTENT_TYPE, kind)], Body::from_stream(output)).into_response())
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, Deserialize)]
 pub struct RefCommand {
     pub old: String,
     pub new: String,
     pub name: String,
+}
+
+/// Compare every expected tip, including absence on create, before publishing any ref.
+/// Explicit commit prevents a truncated stdin from applying a prefix of the batch.
+async fn update_refs(dir: &Path, commands: &[RefCommand]) -> Result<()> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let mut input = String::from("start\0");
+    for RefCommand { name, old, new } in commands {
+        if !name.starts_with("refs/") || name.contains('\0') || !is_sha(old) || !is_sha(new) {
+            return Err(AppError::invalid());
+        }
+        if new == ZERO {
+            if old == ZERO {
+                return Err(AppError::invalid());
+            }
+            input += &format!("delete {name}\0{old}\0");
+        } else {
+            input += &format!("update {name}\0{new}\0{old}\0");
+        }
+    }
+    input += "prepare\0commit\0";
+    git_in(
+        dir,
+        &[
+            "--git-dir",
+            path_str(dir),
+            "-c",
+            "core.fsync=reference",
+            "update-ref",
+            "--no-deref",
+            "--stdin",
+            "-z",
+        ],
+        input.as_bytes(),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Database refusals as the pusher sees them.
@@ -1699,7 +1876,21 @@ async fn receive_pack(
     let side_band = capabilities.contains("side-band-64k");
     let report = capabilities.contains("report-status");
     let atomic = capabilities.contains("atomic");
-    let (dir, _) = runtime.git.sync(session_id, folder_id).await?;
+    let (dir, state) = {
+        let repos = &runtime.git;
+        let _guard = repos.lock(folder_id).await;
+        let state = repos.resolve_locked(session_id, folder_id, None).await?;
+        state.check_write()?;
+        if state.storage == Storage::Native {
+            // No tip is used during unpack. Compare the full map under the
+            // publication lock once the client has finished sending the pack.
+            let dir = repos.repositories.join(format!("{folder_id}.git"));
+            native::check_layout(&repos.repositories, &dir, &state.native_generation)?;
+            (dir, state)
+        } else {
+            repos.open_locked(session_id, state).await?
+        }
+    };
     let quarantine = dir
         .join("objects")
         .join(format!("incoming-{}", crate::auth::uuid()));
@@ -1714,13 +1905,20 @@ async fn receive_pack(
             let env = quarantine_env(&dir, &quarantine);
             let env_ref: Vec<(&str, &str)> =
                 env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            let mut child = git_command(
-                &dir,
-                &["index-pack", "--stdin", "--fix-thin", &strict, &max],
-                &env_ref,
-            )
-            .spawn()
-            .map_err(|_| unavailable())?;
+            let mut args = Vec::new();
+            if state.storage == Storage::Native {
+                // Quarantined files are explicitly flushed before installation.
+                args.extend([
+                    "-c",
+                    "pack.writeReverseIndex=false",
+                    "-c",
+                    "core.fsync=-pack,-pack-metadata",
+                ]);
+            }
+            args.extend(["index-pack", "--stdin", "--fix-thin", &strict, &max]);
+            let mut child = git_command(&dir, &args, &env_ref)
+                .spawn()
+                .map_err(|_| unavailable())?;
             let mut stdin = child.stdin.take().expect("stdin");
             let mut rest = reader.rest();
             let feeding = async {
@@ -1773,7 +1971,7 @@ async fn receive_pack(
             match apply_push(
                 &runtime2,
                 &session,
-                &folder,
+                &state,
                 &dir,
                 &env,
                 &commands2,
@@ -2149,7 +2347,7 @@ async fn batch_check(dir: &Path, env: &[(&str, &str)], shas: &[String]) -> Resul
 async fn apply_push(
     runtime: &crate::http::Runtime,
     session_id: &str,
-    folder_id: &str,
+    initial: &GitState,
     dir: &Path,
     env: &[(String, String)],
     commands: &[RefCommand],
@@ -2157,11 +2355,35 @@ async fn apply_push(
     quarantine: &Path,
 ) -> Result<Outcome> {
     let repos = &runtime.git;
+    let folder_id = initial.folder_id.as_str();
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let run = async |args: &[&str], input: &[u8]| {
         git_full(dir, args, &env, input, false, Duration::from_secs(300)).await
     };
-    let (_, state) = repos.sync_locked(session_id, folder_id).await?;
+    // A receive can outlive the grant or the original tracked folder while unpacking.
+    let state = if initial.storage == Storage::Native {
+        native::writing_state(repos, session_id, folder_id).await?
+    } else {
+        repos.resolve_locked(session_id, folder_id, None).await?
+    };
+    state.check_write()?;
+    if state.actor != initial.actor
+        || state.generation != initial.generation
+        || state.storage != initial.storage
+    {
+        return Err(AppError::new("conflict", 409));
+    }
+    if state.storage == Storage::Native {
+        if initial.native_generation != state.native_generation {
+            return Err(AppError::new("conflict", 409));
+        }
+        native::check_layout(&repos.repositories, dir, &state.native_generation)?;
+        return native::publish(
+            runtime, session_id, &state, dir, &env, commands, atomic, quarantine, false,
+        )
+        .await;
+    }
+    let (_, state) = repos.open_locked(session_id, state).await?;
     let mut results: HashMap<String, Option<String>> = HashMap::new();
     let mut messages: Vec<String> = Vec::new();
     let mut tips: Vec<String> = Vec::new();
@@ -2555,38 +2777,120 @@ async fn apply_push(
     Ok(Outcome { results, messages })
 }
 
+/// Web and Agent commands can create objects before quota and access are
+/// rechecked. Native repositories keep these loose objects in quarantine too.
+pub struct Staging {
+    path: PathBuf,
+    env: Vec<(String, String)>,
+}
+
+impl Staging {
+    pub async fn new(dir: &Path, storage: Storage) -> Result<Self> {
+        let path = dir
+            .join("objects")
+            .join(format!("incoming-{}", crate::root::uuid()));
+        create_private_dir(&path.join("pack")).await?;
+        let env = if storage == Storage::Native {
+            quarantine_env(dir, &path)
+        } else {
+            vec![("GIT_DIR".into(), path_str(dir).into())]
+        };
+        Ok(Self { path, env })
+    }
+    pub fn env(&self) -> Vec<(&str, &str)> {
+        self.env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+}
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// A ref change made in Dar, such as a merge from the Git app: checked and applied exactly like a
 /// push of the same refs, atomically. The caller holds the folder's lock.
 pub async fn push_from_dar(
     runtime: &crate::http::Runtime,
     session_id: &str,
-    folder_id: &str,
+    state: &GitState,
     dir: &Path,
     commands: &[RefCommand],
+    staged: &Staging,
 ) -> Result<HashMap<String, Option<String>>> {
-    let quarantine = dir
-        .join("objects")
-        .join(format!("incoming-{}", crate::auth::uuid()));
-    create_private_dir(&quarantine.join("pack")).await?;
-    let env = vec![("GIT_DIR".to_owned(), path_str(dir).to_owned())];
     let result = apply_push(
         runtime,
         session_id,
-        folder_id,
+        state,
         dir,
-        &env,
+        &staged.env,
         commands,
         true,
-        &quarantine,
+        &staged.path,
     )
     .await;
-    let _ = tokio::fs::remove_dir_all(&quarantine).await;
     Ok(result?.results)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stale_tip_rejects_the_whole_ref_transaction() {
+        let dir = std::env::temp_dir().join(format!("dar-refs-{}", crate::root::uuid()));
+        git(
+            &dir,
+            &["init", "--bare", "-q", "-b", "main", path_str(&dir)],
+        )
+        .await
+        .unwrap();
+        let hash = async |data: &[u8]| {
+            git_in(
+                &dir,
+                &["--git-dir", path_str(&dir), "hash-object", "-w", "--stdin"],
+                data,
+            )
+            .await
+            .unwrap()
+            .text()
+        };
+        let first = hash(b"one").await;
+        let second = hash(b"two").await;
+        let change = |tag: &str, old: &str, new: &str| RefCommand {
+            name: format!("refs/tags/{tag}"),
+            old: old.into(),
+            new: new.into(),
+        };
+        update_refs(
+            &dir,
+            &[change("a", ZERO, &first), change("b", ZERO, &second)],
+        )
+        .await
+        .unwrap();
+        let stale = [change("a", &first, &second), change("b", &first, ZERO)];
+        assert!(update_refs(&dir, &stale).await.is_err());
+        let refs = async || {
+            git(&dir, &["--git-dir", path_str(&dir), "show-ref"])
+                .await
+                .unwrap()
+                .text()
+        };
+        assert_eq!(
+            refs().await,
+            format!("{first} refs/tags/a\n{second} refs/tags/b")
+        );
+        update_refs(
+            &dir,
+            &[change("a", &first, &second), change("b", &second, ZERO)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(refs().await, format!("{second} refs/tags/a"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn addresses_and_packets() {

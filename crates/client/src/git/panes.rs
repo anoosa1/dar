@@ -73,6 +73,14 @@ pub fn NewRepository(
     let error = RwSignal::new(String::new());
     let name_id = unique_id();
     let csrf = StoredValue::new(session.csrf_token);
+    let native = RwSignal::new(false);
+    spawn_local(async move {
+        if let Ok(options) =
+            api::get::<serde_json::Value>("/api/v1/git/repositories?creation").await
+        {
+            native.try_set(options["native"] == true);
+        }
+    });
 
     let valid = Memo::new(move |_| {
         if mode.get() == "existing" {
@@ -85,10 +93,14 @@ pub fn NewRepository(
     let dirty = Signal::derive(move || !name.with(String::is_empty) && !busy.get());
 
     let mode_options = Signal::derive(move || {
-        vec![
+        let mut options = vec![
             ("new".to_owned(), "New folder".to_owned()),
             ("existing".to_owned(), "Existing folder".to_owned()),
-        ]
+        ];
+        if native.get() {
+            options.push(("native".to_owned(), "Native Git".to_owned()));
+        }
+        options
     });
 
     let submit = move |event: web_sys::SubmitEvent| {
@@ -106,6 +118,15 @@ pub fn NewRepository(
 
         spawn_local(async move {
             let result: Result<String, String> = async {
+                if current_mode == "native" {
+                    let parent = current_place.map(|s| s.id).unwrap_or_default();
+                    let response = api::send::<serde_json::Value>(
+                        "/api/v1/git/repositories", "POST",
+                        Some(json!({"name":title,"parentId":parent})), &token,
+                    ).await.map_err(|e| e.message)?;
+                    return response["id"].as_str().map(str::to_owned)
+                        .ok_or_else(|| "The repository could not be opened.".to_owned());
+                }
                 if current_mode == "existing" {
                     let target_id = current_place
                         .map(|s| s.id)
@@ -207,7 +228,7 @@ pub fn NewRepository(
                     on_change=Callback::new(move |val| mode.set(val))
                 />
                 {move || {
-                    if mode.get() == "new" {
+                    if mode.get() != "existing" {
                         let nid = name_id_sv.get_value();
                         let nid_for = nid.clone();
                         view! {
@@ -241,18 +262,22 @@ pub fn NewRepository(
                                         });
                                         let trimmed = name.with(|n| n.trim().to_owned());
                                         let folder_name = if trimmed.is_empty() { "name".to_owned() } else { trimmed };
-                                        format!("Creates {where_name} \u{203a} {folder_name} in Files and keeps its history.")
+                                        if mode.get() == "native" {
+                                            format!("Creates an empty Git repository in {where_name}. Push to main to see its files here. Files opens them read-only.")
+                                        } else {
+                                            format!("Creates {where_name} \u{203a} {folder_name} in Files and keeps its history.")
+                                        }
                                     }}
                                 </small>
                             </div>
-                            <label class="git-check">
+                            {move || (mode.get() == "new").then(|| view! { <label class="git-check">
                                 <input
                                     type="checkbox"
                                     prop:checked=move || readme.get()
                                     on:change=move |ev| readme.set(event_target_checked(&ev))
                                 />
                                 "Add a README.md and make the first commit"
-                            </label>
+                            </label>})}
                         }.into_any()
                     } else {
                         view! {
@@ -283,7 +308,7 @@ pub fn NewRepository(
                         {move || {
                             if busy.get() {
                                 "Creating\u{2026}".to_owned()
-                            } else if mode.get() == "new" {
+                            } else if mode.get() != "existing" {
                                 "Create".to_owned()
                             } else {
                                 "Keep history".to_owned()

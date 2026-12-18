@@ -166,24 +166,19 @@ pub fn folder_of(
     Ok((entry, role))
 }
 
-fn tracked_ancestor(ctx: &ReducerContext, entry: &FileEntry) -> bool {
-    let mut parent = entry.parent_id.clone();
+/// The nearest tracked folder, starting with the folder itself.
+pub(crate) fn containing_repo(ctx: &ReducerContext, folder_id: &str) -> Option<FileRepo> {
+    let mut parent = folder_id.to_owned();
     for _ in 0..128 {
         if parent.is_empty() {
-            return false;
+            break;
         }
-        if ctx.db.file_repos().id().find(parent.clone()).is_some() {
-            return true;
+        if let Some(repo) = ctx.db.file_repos().id().find(parent.clone()) {
+            return Some(repo);
         }
-        parent = ctx
-            .db
-            .file_entries()
-            .id()
-            .find(parent)
-            .map(|e| e.parent_id)
-            .unwrap_or_default();
+        parent = ctx.db.file_entries().id().find(parent)?.parent_id;
     }
-    false
+    None
 }
 
 /// Live files under a tracked folder by path. Tracked folders inside it keep their own history.
@@ -739,6 +734,7 @@ fn folder_for(
             if existing.kind != "folder" {
                 return fail("conflict");
             }
+            crate::files::allow_children(ctx, &existing.id)?;
             parent_id = existing.id;
             continue;
         }
@@ -884,6 +880,17 @@ fn drop_branch(ctx: &ReducerContext, repo: &FileRepo, branch: &FileBranch) {
 
 /// Deletes a folder's history. Versions of live files stay; versions only history kept are released.
 pub fn drop_repo(ctx: &ReducerContext, repo: &FileRepo) -> Res<()> {
+    crate::conversion::writable(ctx, &repo.id)?;
+    // Cancel first so the operator can safely remove this generation's stage.
+    if ctx
+        .db
+        .git_conversions()
+        .id()
+        .find(repo.id.clone())
+        .is_some()
+    {
+        return fail("conflict");
+    }
     crate::tracker::drop_tracker(ctx, &repo.id);
     for branch in ctx
         .db
@@ -981,7 +988,7 @@ pub fn history_keeps(ctx: &ReducerContext, version_id: &str) -> bool {
     referenced(ctx, version_id)
 }
 
-fn agent_thread(
+pub(crate) fn agent_thread(
     ctx: &ReducerContext,
     user_id: &str,
     value: Option<&Value>,
@@ -1046,11 +1053,39 @@ pub fn history_operation(
 ) -> Res<Value> {
     let write = !READ_OPERATIONS.contains(&operation);
     let (root, role) = folder_of(ctx, files, p.get("folderId"), write)?;
+    crate::conversion::access(ctx, &root.id, write)?;
+    if write {
+        crate::conversion::writable(ctx, &root.id)?;
+    }
     let repo = ctx.db.file_repos().id().find(root.id.clone());
+    if let Some(native) = ctx.db.native_repos().id().find(root.id.clone()) {
+        crate::native_git::idle(ctx, &root.id)?;
+        if operation == "branch" {
+            let thread = agent_thread(ctx, user_id, p.get("threadId"), &root.id)?;
+            let name = format!("agent/{}", thread.id);
+            let branch = crate::native_git::refs(&native)?
+                .get(&format!("refs/heads/{name}"))
+                .map(|tip| json!({"name":name,"threadId":thread.id,"sha":tip,"changes":[]}));
+            return Ok(
+                json!({"storage":"native","branch":branch,"revision":repo.ok_or("notFound")?.revision}),
+            );
+        }
+        if operation != "overview" {
+            return fail("forbidden");
+        }
+        let repo = repo.ok_or("notFound")?;
+        return Ok(
+            json!({"folder":{"id":root.id,"name":root.name}, "storage":"native",
+            "tracked":true, "canWrite":false, "owner":role==Role::Owner, "repo":{"revision":repo.revision,
+            "headId":"","sequence":0,"createdAt":repo.created_at},
+            "commit":crate::native_git::refs(&native)?.get("refs/heads/main"),
+            "branches":[], "gitRefs":[], "changesets":[], "nextBefore":null, "status":{"changes":[],"token":""}}),
+        );
+    }
     if operation == "track" || operation == "overview" {
         let blocked = if files.in_locked(ctx, &root) {
             Some("locked")
-        } else if tracked_ancestor(ctx, &root) {
+        } else if containing_repo(ctx, &root.parent_id).is_some() {
             Some("nested")
         } else if ctx
             .db
@@ -1173,6 +1208,8 @@ pub fn history_operation(
             }
             revision(&repo, p.get("revision"))?;
             drop_repo(ctx, &repo)?;
+            // An enclosing history now sees this entire subtree in its status scan.
+            crate::git::working_tree_changed(ctx, &root.parent_id);
             Ok(json!({ "tracked": false }))
         }
         "commit" => {
@@ -1528,7 +1565,7 @@ pub fn history_operation(
                         id: upload_id.clone(),
                         session_id: upload_key.into(),
                         owner_id: root.owner_id.clone(),
-                        parent_id: String::new(),
+                        parent_id: root.id.clone(),
                         file_id: String::new(),
                         name: String::new(),
                         size,
@@ -1618,6 +1655,7 @@ pub fn history_operation(
                         upload.filter(|u| {
                             u.session_id == upload_key
                                 && u.state == "uploading"
+                                && (u.parent_id.is_empty() || u.parent_id == root.id)
                                 && u.owner_id == root.owner_id
                         }),
                         digest,

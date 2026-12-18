@@ -4,6 +4,7 @@
 pub mod editor;
 mod folder_upload;
 pub mod locked;
+mod native;
 pub mod picker;
 pub mod preview;
 pub mod types;
@@ -151,6 +152,8 @@ struct FilesOverview {
     root_folders: Vec<RootFolder>,
     folder_counts: HashMap<String, usize>,
     tracked_folder_ids: HashSet<String>,
+    #[serde(default)]
+    native_folder_ids: HashSet<String>,
     shared_ids: HashSet<String>,
     trash_parents: HashMap<String, String>,
     counts: OverviewCounts,
@@ -499,7 +502,10 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             parent_id.get()
         }
     });
-    let writable_here = Memo::new(move |_| section.get() == "files" || locked_open.get());
+    let native_here =
+        Memo::new(move |_| folder.with(|id| overview.with(|o| o.native_folder_ids.contains(id))));
+    let writable_here =
+        Memo::new(move |_| !native_here.get() && (section.get() == "files" || locked_open.get()));
     let connected = Memo::new(move |_| {
         connection.with(Option::is_some) && state.get() == ConnectionState::Ready
     });
@@ -1548,10 +1554,32 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
     });
     // Refresh sidebar folder tree, counts, Git folder badges, and trash metadata.
     let overview_loaded = StoredValue::new(false);
+    // An empty or filtered folder can change storage without a visible row
+    // changing. A collaborator's usage also stays unchanged on conversion.
+    let refresh_storage = RwSignal::new(());
+    let check_storage = move || {
+        if !document().hidden() {
+            refresh_storage.try_set(());
+        }
+    };
+    listen(&window(), "focus", false, move |_| check_storage());
+    Effect::new(move |_| {
+        if connected.get()
+            && section.get() == "files"
+            && !folder.with(String::is_empty)
+            && rows.with(Vec::is_empty)
+            && !native_here.get()
+            && let Ok(handle) =
+                set_interval_with_handle(check_storage, std::time::Duration::from_secs(20))
+        {
+            on_cleanup(move || handle.clear());
+        }
+    });
     Effect::new(move |_| {
         if connection.with(Option::is_none) || state.get() != ConnectionState::Ready {
             return;
         }
+        refresh_storage.track();
         rows.track();
         usage.track();
         let seq = overview_seq.get_untracked() + 1;
@@ -1571,6 +1599,28 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 overview.try_set(next);
             }
         });
+    });
+    // A storage switch replaces the listing, including when the tab was in
+    // a subfolder. Keep the editor mounted with its unsaved recovery draft.
+    Effect::new(move |_| {
+        if section.get() != "files" {
+            return;
+        }
+        let crumbs = path.get();
+        let Some(index) = overview.with(|o| {
+            crumbs
+                .iter()
+                .position(|c| o.native_folder_ids.contains(&c.id))
+        }) else {
+            return;
+        };
+        if index + 1 < crumbs.len() {
+            navigate("files", crumbs[index].id.clone(), crumbs[..=index].to_vec());
+        }
+        selected.set(HashSet::new());
+        preview_entry.set(None);
+        details.set(None);
+        detail_sequence.update(|s| *s += 1);
     });
     // Open details follow the row's revision.
     Effect::new(move |_| {
@@ -2363,7 +2413,15 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         let owned = !shared_with_me;
         let can_drag = writable_here.get_untracked() && owned && !entry.trashed;
         let e = StoredValue::new(entry.clone());
-        let item_count = move || overview.with(|o| o.folder_counts.get(&count_id).copied().unwrap_or(0));
+        let item_count = move || {
+            overview.with(|o| {
+                if o.native_folder_ids.contains(&count_id) {
+                    return "Read-only".to_owned();
+                }
+                let n = o.folder_counts.get(&count_id).copied().unwrap_or(0);
+                format!("{n} {}", if n == 1 { "item" } else { "items" })
+            })
+        };
         let git_tracked = move || overview.with(|o| o.tracked_folder_ids.contains(&git_id));
         view! {
             <div class=move || {
@@ -2411,7 +2469,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 <div class="folder-tile-body">
                     <button class="folder-tile-open" on:click=move |_| open_entry(e.get_value())>{entry.name.clone()}</button>
                     <div class="folder-tile-meta">
-                        <span>{move || { let n = item_count(); format!("{n} {}", if n == 1 { "item" } else { "items" }) }}</span>
+                        <span>{item_count}</span>
                         {move || git_tracked().then(|| view! { <span class="folder-git-badge" title="Git history tracked"><Icon name="branch"/>"Git"</span> })}
                     </div>
                 </div>
@@ -2601,6 +2659,9 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
     };
 
     let listing = move || {
+        if native_here.get() {
+            return view! {<native::NativeFiles folder_id=folder.get()/>}.into_any();
+        }
         match listing_mode.get() {
         ListingMode::LockedForm => view! { <UnlockForm folder=locked description="Enter your password to open it. Files here are hidden from All files, search, sharing, WebDAV and other apps, including Photos’ library." on_unlocked=Callback::new(move |_| error.set(String::new()))/> }.into_any(),
         ListingMode::LockedChecking => view! { <p class="muted" role="status">{move || { let e = locked.error.get(); if e.is_empty() { "Checking the Locked folder…".to_owned() } else { e } }}</p> }.into_any(),
@@ -3122,7 +3183,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                             {(undo_trash.with(Option::is_some) && notice.get().ends_with("moved to deleted files.")).then(|| view! { <button class="text-button" on:click=move |_| undo_last_trash()>"Undo"</button> })}
                             <button class="icon-button" aria-label="Dismiss notification" on:click=move |_| notice.set(String::new())><Icon name="close"/></button></div>
                     })}
-                    {move || (!(in_locked.get() && !locked_open.get()) && !(section.get() == "trash" && visible.with(Vec::is_empty))).then(|| {
+                    {move || (!native_here.get() && !(in_locked.get() && !locked_open.get()) && !(section.get() == "trash" && visible.with(Vec::is_empty))).then(|| {
                         let sort_label = move || {
                             let dir = if sort_asc.get() { "↑" } else { "↓" };
                             let name = match sort_field.get() {

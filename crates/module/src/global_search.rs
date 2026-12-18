@@ -472,6 +472,24 @@ pub fn global_search(
             }
         }
     }
+    if app_enabled(ctx, "torrents") {
+        for t in ctx.db.torrents().owner_id().filter(user_id) {
+            if !s.visit() {
+                break;
+            }
+            if s.matches(&t.name) || s.matches(&t.destination_path) {
+                let detail = if t.destination_path.is_empty() {
+                    "Torrent".to_owned()
+                } else {
+                    t.destination_path.clone()
+                };
+                s.add(
+                    "Torrents",
+                    hit(&t.id, &t.name, &detail, &format!("/torrents?id={}", t.id)),
+                );
+            }
+        }
+    }
     for (app_id, name, href) in [
         ("files", "Files", "/"),
         ("contacts", "Contacts", "/contacts"),
@@ -483,6 +501,7 @@ pub fn global_search(
         ("mail", "Mail", "/mail"),
         ("photos", "Photos", "/photos"),
         ("prayers", "Prayer Times", "/prayers"),
+        ("torrents", "Torrents", "/torrents"),
         ("settings", "Settings", "/settings"),
     ] {
         if app_enabled(ctx, app_id) && s.matches(name) {

@@ -426,6 +426,51 @@ pub fn merge(
     );
     put("chatFormatMarkdown", flag("chatFormatMarkdown", true)?);
     put("chatShowEmoji", flag("chatShowEmoji", true)?);
+    let within = |key: &str, max: i64, fallback: i64| -> Result<Value> {
+        let value = get(key, json!(fallback));
+        match whole(&value) {
+            Some(v) if (0..=max).contains(&v) => Ok(json!(v)),
+            _ => Err(invalid(&format!("Invalid {key}."))),
+        }
+    };
+    put(
+        "torrentsFolder",
+        folder(
+            "torrentsFolder",
+            "downloads",
+            "Choose a Files folder like downloads, without control characters.",
+        )?,
+    );
+    put(
+        "torrentsCreateSubfolder",
+        flag("torrentsCreateSubfolder", true)?,
+    );
+    let ratio_limit = get("torrentsRatioLimit", json!(2.0));
+    match ratio_limit.as_f64() {
+        Some(r) if r.is_finite() && (0.0..=100.0).contains(&r) => {
+            put("torrentsRatioLimit", json!(r))
+        }
+        _ => return Err(invalid("Invalid torrentsRatioLimit.")),
+    }
+    put(
+        "torrentsSeedMinutes",
+        within("torrentsSeedMinutes", 525_600, 0)?,
+    );
+    for (key, fallback) in [
+        ("torrentsDownLimitKib", 0),
+        ("torrentsUpLimitKib", 0),
+        ("torrentsAltDownLimitKib", 2048),
+        ("torrentsAltUpLimitKib", 512),
+    ] {
+        put(key, within(key, 10_000_000, fallback)?);
+    }
+    put("torrentsAltSpeed", flag("torrentsAltSpeed", false)?);
+    put("torrentsDht", flag("torrentsDht", true)?);
+    put("torrentsQuotaGuard", flag("torrentsQuotaGuard", true)?);
+    put(
+        "torrentsAutoCommitFiles",
+        flag("torrentsAutoCommitFiles", true)?,
+    );
 
     let app_launcher = get("appLauncher", json!({ "order": [], "categories": [] }));
     let launcher_obj = app_launcher
@@ -803,6 +848,43 @@ mod tests {
         assert_eq!(defaults["chatSendKey"], "enter");
         assert_eq!(defaults["chatFormatMarkdown"], true);
         assert_eq!(defaults["chatShowEmoji"], true);
+
+        let torrents = merge(
+            &empty,
+            &serde_json::from_value(json!({
+                "torrentsFolder": " media / iso ",
+                "torrentsRatioLimit": 1.5,
+                "torrentsSeedMinutes": 120,
+                "torrentsDownLimitKib": 4096.0,
+                "torrentsAltSpeed": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(torrents["torrentsFolder"], "media/iso");
+        assert_eq!(torrents["torrentsRatioLimit"], 1.5);
+        assert_eq!(torrents["torrentsSeedMinutes"], 120);
+        assert_eq!(torrents["torrentsDownLimitKib"], 4096);
+        assert_eq!(torrents["torrentsAltSpeed"], true);
+        assert_eq!(defaults["torrentsFolder"], "downloads");
+        assert_eq!(defaults["torrentsCreateSubfolder"], true);
+        assert_eq!(defaults["torrentsRatioLimit"], 2.0);
+        assert_eq!(defaults["torrentsAltDownLimitKib"], 2048);
+        assert_eq!(defaults["torrentsAltUpLimitKib"], 512);
+        assert_eq!(defaults["torrentsDht"], true);
+        assert_eq!(defaults["torrentsQuotaGuard"], true);
+        assert_eq!(defaults["torrentsAutoCommitFiles"], true);
+        for bad in [
+            json!({ "torrentsFolder": "../x" }),
+            json!({ "torrentsRatioLimit": 100.5 }),
+            json!({ "torrentsSeedMinutes": 525_601 }),
+            json!({ "torrentsUpLimitKib": -1 }),
+            json!({ "torrentsAltDownLimitKib": 1.5 }),
+            json!({ "torrentsDht": "yes" }),
+        ] {
+            let map: Map<String, Value> = serde_json::from_value(bad).unwrap();
+            assert!(merge(&empty, &map).is_err());
+        }
 
         for bad in [
             json!({ "chatDensity": "cozy" }),

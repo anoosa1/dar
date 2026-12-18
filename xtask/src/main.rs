@@ -349,7 +349,7 @@ fn runtime(profile: Profile) -> Result {
     // The fast runtime is built with the acceptance suite: one feature resolution for the
     // dependencies they share, so neither build invalidates the other.
     let packages: &[&str] = match profile {
-        Profile::Fast => &["-p", "dar-runtime", "-p", "dar-acceptance"],
+        Profile::Fast => &["-p", "dar-runtime", "-p", "dar-acceptance", "-p", "dar-desktop"],
         Profile::Release => &["-p", "dar-runtime"],
     };
     step(&format!("runtime ({})", profile.native()), || {
@@ -400,7 +400,7 @@ fn verify(args: &[String]) -> Result {
     let unit = !args.iter().any(|a| a == "--no-unit") && only.is_empty();
     build(profile)?;
     step("acceptance suite (build)", || {
-        let mut command = runtime_command(&["-p", "dar-runtime", "-p", "dar-acceptance"], profile);
+        let mut command = runtime_command(&["-p", "dar-runtime", "-p", "dar-acceptance", "-p", "dar-desktop"], profile);
         run(&mut command)
     })?;
     let mut results: Vec<(String, bool, f64)> = Vec::new();

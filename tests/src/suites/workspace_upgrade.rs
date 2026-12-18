@@ -142,7 +142,7 @@ pub async fn identity_v3_upgrade_and_restore(t: &Ctx) -> Result<()> {
     assert_eq!(users[0]["revision"], 1);
 
     let upgraded = db.call("service_backup", json!([uuid()])).await?;
-    assert_eq!(upgraded["format"], "dar-backup-v12");
+    assert_eq!(upgraded["format"], support::BACKUP_FORMAT);
     assert_eq!(upgraded["pim"]["collections"][0]["id"], collection_id);
 
     let restored_name = format!("dar-v3-restore-{}", &uuid()[..8]);

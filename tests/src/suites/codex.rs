@@ -37,7 +37,7 @@ async fn agent_req(
     Reply::from(req.send().await?).await
 }
 
-async fn call_agent(
+pub(super) async fn call_agent(
     session: &Session,
     route: &str,
     value: Option<&Value>,
@@ -54,7 +54,7 @@ async fn call_agent(
     reply.json()
 }
 
-async fn wait_run<F>(session: &Session, id: &str, expected: &str, ready: F) -> Result<Value>
+pub(super) async fn wait_run<F>(session: &Session, id: &str, expected: &str, ready: F) -> Result<Value>
 where
     F: Fn(&Value) -> bool,
 {

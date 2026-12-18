@@ -1,8 +1,10 @@
 # Dar
 
-A self-hosted personal cloud for Linux: Files, Contacts, Calendar, Notes, Tasks,
-an Agent, and installable apps such as Prayer Times. Dar also
-provides OIDC sign-in and SCIM provisioning for other applications.
+Dar is a self-hosted personal cloud for Linux. Run it on a server or your PC.
+The [desktop service](docs/desktop.md) syncs selected folders, mounts Files on
+demand through FUSE, and keeps Git clones separately. [Torrents](docs/torrents.md),
+Agent and [installed apps](docs/apps.md) can work privately before publishing
+their changes. Dar also provides OIDC sign-in and SCIM provisioning.
 
 ## Screenshots
 
@@ -37,7 +39,9 @@ first account. An existing instance's data folder and database are taken over in
 
 ## Deploy
 
-`nix build .#dar` and the NixOS module; see the [deployment guide](docs/deployment.md).
+Build the server with `nix build .#dar` or use the [NixOS module](docs/deployment.md).
+For a desktop, see [installation and setup](docs/desktop.md) for `dar-desktop`
+and the individual app launchers.
 
 ## Develop
 

@@ -830,14 +830,14 @@ pub async fn photos_immich_api_and_connector(t: &Ctx) -> Result<()> {
         assert_eq!(sign_in("someone@example.org", &photos_secret).await?.status, 401);
 
         // The connector: Immich has one new photo (a favorite) and one Dar already has, in an album.
-        // A video over Dar's 16 GiB limit and a photo with a bogus capture year must not stop the import.
+        // A video over Dar's 128 GiB limit and a photo with a bogus capture year must not stop the import.
         let remote_id = uuid();
         let same_id = uuid();
         let mut undated_bytes = solo.clone();
         undated_bytes.push(0);
         let started_fake = FakeImmich::start(
             vec![
-                FakeAsset { id: uuid(), bytes: wave.clone(), name: "huge.mov".into(), content_type: "video/quicktime".into(), favorite: false, created_at: "2023-01-01T00:00:00.000Z".into(), size: Some(17 * 1024 * 1024 * 1024) },
+                FakeAsset { id: uuid(), bytes: wave.clone(), name: "huge.mov".into(), content_type: "video/quicktime".into(), favorite: false, created_at: "2023-01-01T00:00:00.000Z".into(), size: Some(129 * 1024 * 1024 * 1024) },
                 FakeAsset { id: uuid(), bytes: undated_bytes, name: "undated.jpg".into(), content_type: "image/jpeg".into(), favorite: false, created_at: "0001-01-01T00:00:00.000Z".into(), size: None },
                 FakeAsset { id: remote_id.clone(), bytes: remote_bytes.clone(), name: "remote.jpg".into(), content_type: "image/jpeg".into(), favorite: true, created_at: "2023-08-01T12:00:00.000Z".into(), size: None },
                 FakeAsset { id: same_id.clone(), bytes: beach.clone(), name: "beach.jpg".into(), content_type: "image/jpeg".into(), favorite: false, created_at: "2024-03-05T10:00:00.000Z".into(), size: None },
@@ -890,7 +890,7 @@ pub async fn photos_immich_api_and_connector(t: &Ctx) -> Result<()> {
             status["lastError"]
                 .as_str()
                 .unwrap_or_default()
-                .starts_with("1 file could not be imported (huge.mov: it is larger than 16 GiB"),
+                .starts_with("1 file could not be imported (huge.mov: it is larger than 128 GiB"),
             "lastError={}",
             status["lastError"]
         );

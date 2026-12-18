@@ -981,6 +981,10 @@ pub fn FolderHistory(
         };
 
         let fid = folder_id.get_untracked();
+        if overview.storage.as_deref() == Some("native") {
+            let username = session_sv.with_value(|s| s.user.username.clone());
+            return view! {<div class="history-panel"><GitCard folder_id=fid refs=Vec::new() username=username/></div>}.into_any();
+        }
         if !overview.tracked {
             let blocked = overview.blocked.clone();
             let owner = overview.owner;

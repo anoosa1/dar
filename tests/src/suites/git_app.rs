@@ -135,6 +135,37 @@ pub async fn git_app_repositories_trees_and_refs(t: &Ctx) -> Result<()> {
         .sum();
     assert_eq!(week_sum, 1);
 
+    // A nested Files edit invalidates dirty status without advancing the repository.
+    let nested = uuid();
+    reducer(|done| {
+        db.reducers
+            .create_folder_then(nested.clone(), folder_id.clone(), "drafts".into(), done)
+    })
+    .await?;
+    let route = format!("/repositories/{folder_id}");
+    assert_eq!(get_status(&route, 200).await?, repo);
+    let draft = upload_with(
+        &session,
+        "draft.txt",
+        "work in progress",
+        Upload {
+            parent_id: &nested,
+            ..Upload::default()
+        },
+    )
+    .await?;
+    let dirty = get_status(&route, 200).await?;
+    assert_eq!(dirty["dirty"], 1);
+    for field in ["commits", "revision", "size", "weeks"] {
+        assert_eq!(dirty[field], repo[field], "{field}");
+    }
+    reducer(|done| {
+        db.reducers
+            .move_entry_then(draft.file_id, projects_id.clone(), 1, None, done)
+    })
+    .await?;
+    assert_eq!(get_status(&route, 200).await?, repo);
+
     // Clone by alias; the alias belongs to its user only.
     let alias = repo["clone"]["alias"]
         .as_str()

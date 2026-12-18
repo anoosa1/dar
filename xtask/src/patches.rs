@@ -59,6 +59,33 @@ const PATCHES: &[Patch] = &[
             "\n[lints.rust]\nunexpected_cfgs = \"allow\"\ndead_code = \"allow\"\nmismatched_lifetime_syntaxes = \"allow\"\n",
         )),
     },
+    // librqbit-sha1-wrapper's `sha1-ring` feature switched from `ring` to `aws-lc-rs` (which
+    // pulls aws-lc-sys + cmake into the Nix build). Point it back at `ring` 0.17, which
+    // dar-runtime already builds for Mail TLS and provides hardware-accelerated SHA-1/SHA-256.
+    Patch {
+        name: "librqbit-sha1-wrapper",
+        version: "9.1.0",
+        sha256: "4633bfa4c77dd7153be92584947d669a0ff8f61b82bb8bf283ff5f11ddee75be",
+        revision: 1,
+        edits: &[
+            (
+                "Cargo.toml",
+                "sha1-ring = [\"aws-lc-rs\"]",
+                "sha1-ring = [\"ring\"]",
+            ),
+            (
+                "Cargo.toml",
+                "[dependencies.aws-lc-rs]\nversion = \"1.12\"",
+                "[dependencies.ring]\nversion = \"0.17\"",
+            ),
+            (
+                "src/lib.rs",
+                "use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY as SHA1, SHA256};",
+                "use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY as SHA1, SHA256};",
+            ),
+        ],
+        append: None,
+    },
 ];
 
 pub fn prepare() -> Result {

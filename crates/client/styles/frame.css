@@ -230,6 +230,7 @@
 .app-tint-agent{background:light-dark(#e8e0f8,rgba(140,114,214,.28));color:light-dark(#4d348a,#ddd1ff)}
 .app-tint-git{background:light-dark(#f1e6f7,rgba(206,162,218,.19));color:light-dark(#733982,#dfb7ea)}
 .app-tint-prayers{background:light-dark(#faebd9,rgba(255,196,147,.18));color:light-dark(#854913,#ffc493)}
+.app-tint-torrents{background:light-dark(#dff1f4,rgba(145,214,224,.18));color:light-dark(#155e6b,#97dcdf)}
 .app-tint-other{background:var(--hover);color:var(--accent)}
 
 /* Upgraded Desktop User Menu Popover. */

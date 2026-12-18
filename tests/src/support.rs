@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+pub const BACKUP_FORMAT: &str = "dar-backup-v16";
+
 /// The service credential's view of a database: procedures and reducers over SpacetimeDB's
 /// HTTP API, as the runtime calls them. The owner token stays in the test process.
 #[derive(Debug, Clone)]
@@ -217,6 +219,16 @@ pub fn operator_env(
     env: &[(&str, &str)],
     args: &[&str],
 ) -> Result<String> {
+    operator_output(db, root, env, args).map(|(stdout, _)| stdout)
+}
+
+/// Keep stderr separate from the operator's JSON when checking warnings.
+pub fn operator_output(
+    db: Option<&Database>,
+    root: Option<&Path>,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Result<(String, String)> {
     let mut command = Command::new(&stack().artifacts.runtime);
     command.args(args).stdin(Stdio::null());
     if let Some(db) = db {
@@ -247,7 +259,7 @@ pub fn operator_env(
             }
         );
     }
-    Ok(stdout)
+    Ok((stdout, stderr))
 }
 
 /// Applies an OIDC client file to the database, as the runtime does with `DAR_OIDC_FILE`.

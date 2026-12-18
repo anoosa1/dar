@@ -1,4 +1,4 @@
-{ lib, stdenv, stdenvNoCC, fetchurl, runCommand, buildNpmPackage, rustPlatform, cargo, rustc, lld, wasm-bindgen-cli, binaryen, brotli, gzip, bash, coreutils, gnugrep, curl, git, exiftool, vips, ffmpeg-headless, libarchive, makeWrapper, runtime, chatBridge }:
+{ lib, stdenv, stdenvNoCC, fetchurl, runCommand, buildNpmPackage, rustPlatform, cargo, rustc, lld, wasm-bindgen-cli, binaryen, brotli, gzip, bash, coreutils, gnugrep, curl, cacert, git, exiftool, vips, ffmpeg-headless, libarchive, makeWrapper, runtime, chatBridge }:
 let
   fs = lib.fileset;
   wasmSplit = import ./wasm-split.nix { inherit rustPlatform fetchurl; };
@@ -55,14 +55,22 @@ let
       url = "https://static.crates.io/crates/brotli/brotli-3.5.0.crate";
       sha256 = "d640d25bc63c50fb1f0b545ffd80207d2e10a4c965530809b40ba3386825c391";
     }} $out/brotli-3.5.0.crate
+    cp ${fetchurl {
+      url = "https://static.crates.io/crates/librqbit-sha1-wrapper/librqbit-sha1-wrapper-9.1.0.crate";
+      sha256 = "4633bfa4c77dd7153be92584947d669a0ff8f61b82bb8bf283ff5f11ddee75be";
+    }} $out/librqbit-sha1-wrapper-9.1.0.crate
   '';
 
-  # The Cargo workspace (every member's manifest is needed to load it) and the xtask.
-  workspaceSource = fs.toSource {
+  # Cargo discovers every member and its targets, but each package only builds
+  # its own crates. Keep acceptance fixtures out of the release inputs.
+  workspaceSource = sources: fs.toSource {
     root = ../.;
     fileset = fs.difference
-      # The client's stylesheet order also names an SDK stylesheet (crates/client/styles/order.txt).
-      (fs.unions [ ../Cargo.toml ../Cargo.lock ../.cargo ../crates ../tests ../xtask/Cargo.toml ../xtask/Cargo.lock ../xtask/src ../sdk/react/global-search.css ])
+      (fs.unions (sources ++ [
+        ../Cargo.toml ../Cargo.lock ../.cargo ../tests/Cargo.toml ../tests/src/main.rs
+        ../xtask/Cargo.toml ../xtask/Cargo.lock ../xtask/src
+        (fs.fileFilter (file: builtins.elem file.name [ "Cargo.toml" "lib.rs" "main.rs" ]) ../crates)
+      ]))
       (fs.unions [ (fs.maybeMissing ../crates/bindings/src/generated) (fs.maybeMissing ../crates/runtime/serve.sh) ]);
   };
   workspaceDeps = rustPlatform.importCargoLock { lockFile = ../Cargo.lock; };
@@ -80,7 +88,7 @@ let
   darModule = stdenv.mkDerivation {
     pname = "dar-module";
     version = "0.1.0";
-    src = workspaceSource;
+    src = workspaceSource [ ../crates/module ];
     cargoDeps = workspaceDeps;
     nativeBuildInputs = [ rustPlatform.cargoSetupHook cargo rustc lld ];
     buildPhase = ''
@@ -99,7 +107,10 @@ let
   darClient = stdenv.mkDerivation {
     pname = "dar-client";
     version = "0.1.0";
-    src = workspaceSource;
+    src = workspaceSource [
+      ../crates/client ../crates/bindings ../crates/notes ../crates/pdf ../crates/pdf-worker
+      ../sdk/react/global-search.css
+    ];
     cargoDeps = workspaceDeps;
     nativeBuildInputs = [ rustPlatform.cargoSetupHook cargo rustc lld wasm-bindgen-cli wasmSplit binaryen brotli gzip runtime.spacetime ];
     buildPhase = ''
@@ -129,13 +140,44 @@ let
   darRuntime = rustPlatform.buildRustPackage {
     pname = "dar-runtime";
     version = "0.1.0";
-    src = workspaceSource;
+    src = workspaceSource [ ../crates/runtime ../crates/dav ../crates/oidc ../crates/notes ../crates/pdf ];
     cargoLock.lockFile = ../Cargo.lock;
     preBuild = prepareWorkspace;
     RUSTFLAGS = "-C strip=symbols";
     cargoBuildFlags = [ "-p" "dar-runtime" ];
     cargoTestFlags = [ "-p" "dar-runtime" "-p" "dar-oidc" "-p" "dar-dav" ];
     nativeCheckInputs = [ git gzip ];
+    # Building a rustls client loads trust roots even for loopback HTTP tests.
+    preCheck = ''
+      export SSL_CERT_FILE=${cacert}/etc/ssl/certs/ca-bundle.crt
+    '';
+  };
+
+  desktop = rustPlatform.buildRustPackage {
+    pname = "dar-desktop";
+    version = "0.1.0";
+    src = workspaceSource [ ../crates/desktop ../crates/notes ];
+    cargoLock.lockFile = ../Cargo.lock;
+    preBuild = prepareWorkspace;
+    cargoBuildFlags = [ "-p" "dar-desktop" ];
+    cargoTestFlags = [ "-p" "dar-desktop" ];
+    nativeBuildInputs = [ makeWrapper ];
+    postInstall = ''
+      wrapProgram $out/bin/dar-desktop --prefix PATH : "/run/wrappers/bin:${lib.makeBinPath [ git ]}"
+      mkdir -p $out/lib/systemd/user
+      cat >$out/lib/systemd/user/dar-desktop.service <<EOF
+      [Unit]
+      Description=Dar desktop files
+
+      [Service]
+      ExecStart=$out/bin/dar-desktop serve
+      UMask=0077
+      Restart=on-failure
+
+      [Install]
+      WantedBy=default.target
+      EOF
+    '';
   };
 in
 stdenvNoCC.mkDerivation {
@@ -178,11 +220,12 @@ case "$cmd" in
     shift
     exec "$runtime" "$cmd" "$DAR_ROOT" "$@"
     ;;
-  backup|restore|export-files|release-backup|enable-user|disable-user|recover-password|configure-oidc|deliver-reminders|reconcile-storage|sweep-orphans)
+  git-convert|backup|restore|export-files|release-backup|enable-user|disable-user|recover-password|configure-oidc|deliver-reminders|reconcile-storage|sweep-orphans)
+    export PATH="${git}/bin:$PATH"
     exec "$runtime" "$@"
     ;;
   *)
-    echo "Usage: dar-operator backup|restore <directory>, export-files <username> <directory>, release-backup <id>, enable-user|disable-user <username>, recover-password <username> <protected-password-file>, configure-oidc <file> [optional], deliver-reminders, reconcile-storage, sweep-orphans, or apps-list|apps-install|apps-enable|apps-disable|apps-uninstall [argument]" >&2
+    echo "Usage: dar-operator git-convert <step> <folder-id> [backup-directory] [restored-root], backup|restore <directory>, export-files <username> <directory>, release-backup <id>, enable-user|disable-user <username>, recover-password <username> <protected-password-file>, configure-oidc <file> [optional], deliver-reminders, reconcile-storage, sweep-orphans, or apps-list|apps-install|apps-enable|apps-disable|apps-uninstall [argument]" >&2
     exit 2
     ;;
 esac
@@ -195,7 +238,7 @@ EOF
     runtime = darRuntime;
     module = darModule;
     client = darClient;
-    inherit jsAssets;
+    inherit jsAssets desktop;
   };
   meta = {
     description = "Self-hosted personal cloud with SpacetimeDB";

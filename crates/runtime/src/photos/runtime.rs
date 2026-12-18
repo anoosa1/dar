@@ -15,7 +15,7 @@ use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use crate::auth::{self, KeyBox, secrets_dir};
-use crate::blobs::is_blob_id;
+use crate::blobs::media_source;
 use crate::db::Database;
 use crate::digests::Sha1;
 use crate::error::{AppError, Result};
@@ -313,15 +313,8 @@ impl PhotosRuntime {
     }
 }
 
-fn blob_path(root: &Path, blob_id: &str) -> Result<PathBuf> {
-    if !is_blob_id(blob_id) {
-        return Err(AppError::new("invalidBlobId", 400));
-    }
-    Ok(root.join("blobs").join(blob_id))
-}
-
 async fn run_thumbnail(inner: &Arc<Inner>, blob_id: &str, kind: &str, size: &str) -> bool {
-    let Ok(source) = blob_path(&inner.root, blob_id) else {
+    let Ok(source) = media_source(&inner.root, blob_id) else {
         return false;
     };
     let key = format!("{blob_id}-{size}");
@@ -361,7 +354,7 @@ async fn run_thumbnail(inner: &Arc<Inner>, blob_id: &str, kind: &str, size: &str
 }
 
 async fn index_job(inner: &Arc<Inner>, job: &PhotoJob) -> Result<()> {
-    let source = blob_path(&inner.root, &job.blob_id)?;
+    let source = media_source(&inner.root, &job.blob_id)?;
     let facts_fut = async {
         let _permit = inner
             .slots
@@ -481,7 +474,7 @@ async fn video_loop(inner: Arc<Inner>, cancel_rx: watch::Receiver<bool>) {
         if inner.closing.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(source) = blob_path(&inner.root, &request.blob_id) else {
+        let Ok(source) = media_source(&inner.root, &request.blob_id) else {
             inner.videos.lock().expect("videos").insert(
                 request.blob_id,
                 VideoEntry {

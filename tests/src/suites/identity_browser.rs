@@ -627,7 +627,8 @@ pub async fn identity_browser_journey(t: &Ctx) -> Result<()> {
         page.screenshot(t.screenshot("identity-consent-phone.png"), true)
             .await?;
         assert_eq!(
-            page.evaluate("() => document.documentElement.scrollWidth > innerWidth")
+            page.get_by_role("heading", "Review requested access")
+                .evaluate("el => el.ownerDocument.documentElement.scrollWidth > innerWidth", Value::Null)
                 .await?,
             json!(false)
         );

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod suites;
 
 fn main() -> ExitCode {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("fixture") {
         return suites::fixture(&args[1..]);

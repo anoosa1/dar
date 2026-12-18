@@ -467,7 +467,7 @@ async fn agent_sources_and_lifecycle(ctx: &Ctx) -> Result<()> {
     let snapshot = db.call("service_backup", json!([pin])).await?;
     db.call("service_release_backup", json!([pin])).await?;
     ensure!(
-        snapshot["format"] == "dar-backup-v12",
+        snapshot["format"] == support::BACKUP_FORMAT,
         "unexpected backup format: {}",
         snapshot["format"]
     );

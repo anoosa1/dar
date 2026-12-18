@@ -18,7 +18,6 @@ use super::formats::{BookFormat, book_format, percent_decode_utf8, unsupported_b
 use super::runtime::BooksRuntime;
 
 const BOOKS_READ_OPERATIONS: &[&str] = &["detail"];
-const CACHED: &str = "private, max-age=86400";
 
 // Book documents may style themselves and load their own images and fonts, never scripts, forms,
 // popups or other origins. The sandbox keeps allow-scripts only so the reader's own listeners
@@ -53,20 +52,27 @@ fn build_bytes_response(
     headers: &HeaderMap,
     data: Vec<u8>,
     content_type: &str,
-    blob_id: &str,
+    entry: &BlobFile,
     csp: Option<&str>,
 ) -> Response {
     let len = data.len();
-    let etag = format!("\"{blob_id}-{len}\"");
+    let etag = format!("\"{}-{len}\"", entry.blob_id);
+    // A 304 updates the cached document's headers. Keep the reader policy
+    // on both responses or the site's default will block the chapter frame.
+    let response = Response::builder()
+        .header(header::ETAG, &etag)
+        .header(header::CACHE_CONTROL, crate::blobs::private_cache(entry.locked))
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            csp.unwrap_or("default-src 'none'; sandbox"),
+        );
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         == Some(etag.as_str())
     {
-        return Response::builder()
+        return response
             .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, &etag)
-            .header(header::CACHE_CONTROL, CACHED)
             .body(Body::empty())
             .expect("304 response");
     }
@@ -75,17 +81,11 @@ fn build_bytes_response(
     } else {
         Body::from(data)
     };
-    Response::builder()
+    response
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, len)
-        .header(header::ETAG, &etag)
-        .header(header::CACHE_CONTROL, CACHED)
         .header("x-content-type-options", "nosniff")
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            csp.unwrap_or("default-src 'none'; sandbox"),
-        )
         .body(body)
         .expect("bytes response")
 }
@@ -128,7 +128,6 @@ pub async fn handle_http(
         .db
         .read("service_download", json!([session_id, id, ""]))
         .await?;
-    let locked = raw_entry.get("locked") != Some(&Value::Bool(false));
     let entry: BlobFile = serde_json::from_value(raw_entry).map_err(|_| AppError::internal())?;
 
     let Some(format) = book_format(&entry.name) else {
@@ -190,7 +189,7 @@ pub async fn handle_http(
             return Err(AppError::not_found());
         };
         let tag = format!("\"{}-cover\"", entry.blob_id);
-        let cache = if !locked { CACHED } else { "private, no-store" };
+        let cache = crate::blobs::private_cache(entry.locked);
         return send_file(method, headers, &file, "image/webp", &tag, cache).await;
     }
 
@@ -213,12 +212,7 @@ pub async fn handle_http(
             return Err(AppError::not_found());
         };
         return Ok(build_bytes_response(
-            method,
-            headers,
-            data,
-            mime,
-            &entry.blob_id,
-            None,
+            method, headers, data, mime, &entry, None,
         ));
     }
 
@@ -246,12 +240,7 @@ pub async fn handle_http(
         let csp = (mime.contains("xhtml") || mime.contains("html") || mime.contains("svg"))
             .then_some(DOCUMENT_POLICY);
         return Ok(build_bytes_response(
-            method,
-            headers,
-            data,
-            mime,
-            &entry.blob_id,
-            csp,
+            method, headers, data, mime, &entry, csp,
         ));
     }
 

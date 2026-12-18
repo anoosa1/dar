@@ -1644,7 +1644,7 @@ async fn dispatch(
                         &file,
                         "image/webp",
                         &format!("\"{}-{size}\"", info.blob_id),
-                        "private, max-age=86400",
+                        crate::blobs::private_cache(info.locked),
                     )
                     .await
                     .map_err(|_| AppError::internal());
@@ -1662,7 +1662,7 @@ async fn dispatch(
                         &path,
                         &info.media_type,
                         &format!("\"{}\"", info.blob_id),
-                        "private, max-age=86400",
+                        crate::blobs::private_cache(info.locked),
                     )
                     .await
                     .map_err(|_| AppError::new("contentUnavailable", 503));
@@ -1703,7 +1703,7 @@ async fn dispatch(
                             &file,
                             "video/mp4",
                             &format!("\"{}-v\"", info.blob_id),
-                            "private, max-age=86400",
+                            crate::blobs::private_cache(info.locked),
                         )
                         .await
                         .map_err(|_| AppError::internal());

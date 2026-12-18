@@ -28,6 +28,8 @@ Apps; data is kept). Layout follows [mock A](spacetimedb/books-mocks.html) (Nove
   (`docs/books` by default, set in Books settings). Its top folders are libraries; hidden
   and deleted files are skipped. Books stores no bytes: Files keeps versions, quotas,
   sharing, deleted files, DAV and backups.
+  The server authorizes the selected file before opening its immutable blob
+  or returning cached content. A matching ETag still requires current access.
 - **Metadata** (title, authors, series, language, publisher, date, description, subjects,
   pages, cover, reading direction) comes from the EPUB package document, `ComicInfo.xml`
   or the PDF info (via `dar-pdf` in an isolated child process, which also renders page 1 for

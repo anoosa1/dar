@@ -377,9 +377,13 @@ async fn agent_browser_flow(ctx: &Ctx) -> Result<()> {
 
         page.goto(&format!("{base}/agent")).await?;
         page.get_by_label("Message").wait_for().await?;
+        // The palette snapshots the thread list when it opens. After a full
+        // navigation the composer can be ready before those rows arrive.
+        page.locator(".agent-thread-select").filter_has_text("Scroll restoration").wait_for().await?;
         page.keyboard().press("Control+p").await?;
         let palette = page.get_by_role("dialog", "Command palette");
         palette.get_by_role("combobox", ()).fill("Scroll restoration").await?;
+        palette.get_by_role("option", contains("Scroll restoration")).wait_for().await?;
         page.keyboard().press("Enter").await?;
         page.get_by_role("heading", "Scroll restoration").wait_for().await?;
 

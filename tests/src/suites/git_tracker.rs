@@ -1,15 +1,435 @@
 //! Git tracker (`git-tracker.integration.test.ts`): issues, labels, comments, references,
 //! shared-reader permissions, pull requests merged from the web and by push, branch deletion,
-//! "Closes #n", Agent branch pull requests, and untracking cleanup.
+//! "Closes #n", Agent branch pull requests, snapshot integrity, recovery and untracking cleanup.
 
 use crate::suites::agent_git_support::{create_app_password, create_user, run_git};
 use dar_acceptance::prelude::*;
 use dar_acceptance::session::Upload;
+use dar_acceptance::stack::free_port;
+use std::path::Path;
 
 pub const SUITE: Suite = Suite {
     name: "git-tracker",
-    cases: &[case!(git_tracker_issues_pulls_and_agent_branches, 600)],
+    cases: &[
+        case!(git_tracker_issues_pulls_and_agent_branches, 600),
+        case!(operator_restore_and_merge),
+        case!(staged_repository_reads),
+    ],
 };
+
+async fn tracker_snapshot(source: &Database, origin: &str) -> Result<()> {
+    async fn snapshot(db: &Database) -> Result<Value> {
+        let pin = uuid();
+        let saved = db.call("service_backup", json!([pin])).await?;
+        db.call("service_release_backup", json!([pin])).await?;
+        Ok(saved)
+    }
+
+    let saved = snapshot(source).await?;
+    let tracker = &saved["tracker"];
+    assert_eq!(tracker["labels"].as_array().context("labels")?.len(), 2);
+    let issues = tracker["issues"].as_array().context("issues")?;
+    let merged = issues
+        .iter()
+        .position(|i| i["number"] == 4)
+        .context("merged pull")?;
+    assert_eq!(issues[merged]["state"], "merged");
+    let events = tracker["comments"].as_array().context("comments")?;
+    let link = events
+        .iter()
+        .position(|c| c["kind"] == "referenced")
+        .context("mention")?;
+    assert!(
+        events
+            .iter()
+            .any(|c| c["kind"] == "comment" && c["editedAt"] != 0)
+    );
+
+    let name = format!("dar-tracker-restore-{}", &uuid()[..8]);
+    instance::publish_module(&name, origin)?;
+    let target = Database::new(&source.url, &name, &source.token_file)?;
+    // Each failed restore must leave the same database empty for the next attempt.
+    for (path, replacement) in [
+        ("/tracker".into(), Value::Null),
+        ("/tracker/labels".into(), Value::Null),
+        ("/tracker/labels/0/repoId".into(), json!(uuid())),
+        ("/tracker/issues/0/number".into(), json!(0)),
+        ("/tracker/issues/0/revision".into(), json!(0)),
+        ("/tracker/issues/0/labels".into(), json!(uuid())),
+        (format!("/tracker/issues/{merged}/headSha"), json!("bad")),
+        ("/tracker/comments/0/authorId".into(), json!(uuid())),
+        ("/tracker/comments/0/repoId".into(), json!(uuid())),
+        (
+            format!("/tracker/comments/{link}/data"),
+            json!(r#"{"number":9999}"#),
+        ),
+    ] {
+        let mut bad = saved.clone();
+        *bad.pointer_mut(&path).context("tracker field")? = replacement;
+        let error = target
+            .call("service_restore", json!([bad.to_string()]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalidInput", "{path}");
+    }
+    // The preceding tracker format has no native repository inventory.
+    let mut previous = saved.clone();
+    previous["format"] = json!("dar-backup-v14");
+    assert_eq!(
+        previous.as_object_mut().unwrap().remove("nativeGit"),
+        Some(json!([]))
+    );
+    target
+        .call("service_restore", json!([previous.to_string()]))
+        .await?;
+    let recovered = snapshot(&target).await?;
+    for key in ["issues", "labels", "comments"] {
+        let by_id = |rows: &Value| {
+            let mut rows = rows.as_array().unwrap().clone();
+            rows.sort_by_cached_key(|r| r["id"].as_str().unwrap().to_owned());
+            rows
+        };
+        assert_eq!(
+            by_id(&recovered["tracker"][key]),
+            by_id(&tracker[key]),
+            "{key}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn create_tracker_repo(
+    session: &Session,
+    db: &Live,
+    folder_id: &str,
+) -> Result<session::Reservation> {
+    reducer(|done| {
+        db.reducers.create_folder_then(
+            folder_id.to_owned(),
+            String::new(),
+            format!("Tracker {}", &uuid()[..6]),
+            done,
+        )
+    })
+    .await?;
+    let readme = upload_with(
+        session,
+        "README.md",
+        "# Tracker\n",
+        Upload {
+            parent_id: folder_id,
+            ..Upload::default()
+        },
+    )
+    .await?;
+    session
+        .post(
+            &format!("/api/v1/files/history/{folder_id}"),
+            &json!({ "action": "track" }),
+        )
+        .await?
+        .expect(200)?;
+    let state = session
+        .get_json(&format!("/api/v1/files/history/{folder_id}"))
+        .await?;
+    session
+        .post(
+            &format!("/api/v1/files/history/{folder_id}/commits"),
+            &json!({ "message": "Start", "token": state["status"]["token"] }),
+        )
+        .await?
+        .expect(201)?;
+    Ok(readme)
+}
+
+pub(super) async fn share_with_reader(
+    session: &Session,
+    db: &Live,
+    folder_id: &str,
+    username: &str,
+) -> Result<(Session, String)> {
+    create_user(session, username, "Tracker Reader", PASSWORD).await?;
+    let reader = login_as(&session.base, username, PASSWORD).await?;
+    reducer(|done| {
+        db.reducers.browse_then(
+            String::new(),
+            "files".into(),
+            String::new(),
+            String::new(),
+            done,
+        )
+    })
+    .await?;
+    let folder = db
+        .db
+        .my_files()
+        .iter()
+        .find(|row| row.id == folder_id)
+        .context("folder row")?;
+    reducer(|done| {
+        db.reducers.grant_access_then(
+            uuid(),
+            folder_id.to_owned(),
+            username.to_owned(),
+            "read".into(),
+            folder.revision,
+            done,
+        )
+    })
+    .await?;
+    Ok((reader, folder.name))
+}
+
+fn git_as(home: &Path, user: &str, secret: &str) -> impl Fn(&Path, &[&str]) -> Result<String> {
+    move |cwd, args| {
+        // A clone can depend on the test's own async database relay.
+        tokio::task::block_in_place(|| {
+            Ok(run_git(
+                cwd,
+                home,
+                "Ada Lovelace",
+                "ada@example.com",
+                user,
+                secret,
+                args,
+                true,
+                None,
+            )?
+            .out)
+        })
+    }
+}
+
+/// Select the staged copy in this test only. Forward the real module's response, changing
+/// just the storage discriminator after authorization. No runtime switch or conversion.
+async fn staged_reads(
+    source: &Instance,
+    id: &str,
+) -> Result<(Instance, tokio::sync::oneshot::Sender<()>)> {
+    use axum::{
+        Router,
+        body::Bytes,
+        http::{HeaderMap, Uri},
+        response::IntoResponse,
+    };
+    let upstream = source.database()?.url;
+    let folder = id.to_owned();
+    let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+        let url = format!("{upstream}{uri}");
+        let folder = folder.clone();
+        async move {
+            let response = session::client()
+                .post(url)
+                .header("authorization", &headers["authorization"])
+                .header("content-type", "application/json")
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.bytes().await.unwrap();
+            if status.is_success()
+                && uri.path().ends_with("/call/service_git")
+                && serde_json::from_slice::<Value>(&body).unwrap()[1] == "state"
+            {
+                let inner = serde_json::from_slice::<String>(&bytes).unwrap();
+                let mut state: Value = serde_json::from_str(&inner).unwrap();
+                if state["folderId"] == folder {
+                    state["storage"] = json!("native");
+                    return axum::Json(state.to_string()).into_response();
+                }
+            }
+            (status, bytes).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown.await;
+            })
+            .await;
+    });
+    source.close().await;
+    let runtime = Instance::start(InstanceConfig {
+        database_url: Some(format!("http://{address}")),
+        ..source.config.clone()
+    })
+    .await?;
+    Ok((runtime, stop))
+}
+
+async fn staged_repository_reads(t: &Ctx) -> Result<()> {
+    use super::agent_git_support::run_git_local;
+    let work = t.temp("dar-git-staged")?;
+    let source =
+        Instance::isolated(&work, "dar-git-staged", InstanceConfig::default(), true).await?;
+    session::setup_admin(&source.base).await?;
+    let owner = login(&source.base).await?;
+    let db = owner.connect().await?;
+    let id = uuid();
+    create_tracker_repo(&owner, &db, &id).await?;
+    let user = format!("reader-{}", &uuid()[..8]);
+    let (reader, _) = share_with_reader(&owner, &db, &id, &user).await?;
+    drop(db);
+    let secret = create_app_password(&owner, "Author", "write").await?;
+    let git = git_as(&work, "admin", &secret);
+    let read_secret = create_app_password(&reader, "Clone", "read").await?;
+    let read = git_as(&work, &user, &read_secret);
+    let api = format!("/api/v1/git/repositories/{id}");
+    let url = source.url(&format!("/dav/git/{id}.git"));
+    let repo = owner.get_json(&api).await?;
+    let alias = repo["clone"]["alias"].as_str().context("alias")?;
+    git(&work, &["clone", "-q", alias, "author"])?;
+    read(&work, &["clone", "-q", &url, "early"])?;
+    let author = work.join("author");
+    git(&author, &["checkout", "-qb", "topic"])?;
+    std::fs::write(author.join("change.txt"), "change\n")?;
+    git(&author, &["add", "."])?;
+    git(&author, &["commit", "-qm", "Topic change"])?;
+    git(&author, &["tag", "-a", "v1", "-m", "Release"])?;
+    git(&author, &["push", "-q", "origin", "topic", "v1"])?;
+    let tip = git(&author, &["rev-parse", "HEAD"])?;
+    owner
+        .post(
+            &format!("{api}/issues"),
+            &json!({
+                "kind":"pull", "base":"main", "head":"topic", "title":"Change"
+            }),
+        )
+        .await?
+        .expect(201)?;
+    let responses = async || -> Result<Vec<(String, Vec<u8>)>> {
+        let mut result = Vec::new();
+        for path in [
+            "",
+            "/tree",
+            "/tree?ref=topic",
+            "/blob?ref=topic&path=change.txt&view",
+            "/archive?ref=v1",
+            "/commits",
+            &format!("/commits/{tip}"),
+            "/tags",
+            "/branches",
+            "/compare?base=main&head=topic",
+            "/issues/1/changes",
+        ] {
+            let reply = reader.get(&format!("{api}{path}")).await?.expect(200)?;
+            result.push((path.to_owned(), reply.body));
+        }
+        Ok(result)
+    };
+    let expected = responses().await?;
+    let refs = read(&work, &["ls-remote", &url])?;
+    let bundle = async |name: &str| -> Result<String> {
+        let bytes = owner
+            .get(&format!("/api/v1/files/history/{id}/bundle"))
+            .await?
+            .expect(200)?
+            .body;
+        std::fs::write(work.join(name), bytes)?;
+        Ok(run_git_local(&work, &work, &["bundle", "list-heads", name])?.out)
+    };
+    let heads = bundle("folder.bundle").await?;
+    let cache = source.root().join(format!("git/{id}.git"));
+    let staged = source.root().join(format!("repositories/{id}.git"));
+    let local = |dir: &Path, args: &[&str]| run_git_local(dir, &work, args).map(|r| r.out);
+    local(
+        &work,
+        &[
+            "clone",
+            "--mirror",
+            "--no-local",
+            cache.to_str().unwrap(),
+            staged.to_str().unwrap(),
+        ],
+    )?;
+    let objects = ["rev-list", "--objects", "--all"];
+    assert_eq!(local(&cache, &objects)?, local(&staged, &objects)?);
+    std::fs::rename(&cache, work.join("old-cache"))?;
+    let (runtime, _stop) = staged_reads(&source, &id).await?;
+    for (actual, saved) in responses().await?.iter().zip(&expected) {
+        ensure!(
+            actual == saved,
+            "staged Git API response differs from Folder History at {api}{}",
+            actual.0
+        );
+    }
+    assert_eq!(bundle("native.bundle").await?, heads);
+    assert_eq!(git(&work, &["ls-remote", alias])?, refs);
+    read(&work, &["clone", "-q", &url, "late"])?;
+    read(&work.join("early"), &["fetch", "-q", "origin"])?;
+    for clone in ["early", "late"] {
+        assert_eq!(
+            local(&work.join(clone), &["rev-parse", "origin/topic"])?,
+            tip
+        );
+        assert_eq!(
+            local(&work.join(clone), &["show", "origin/topic:change.txt"])?,
+            "change"
+        );
+    }
+    let files_auth = format!(
+        "Basic {}",
+        dar_acceptance::base64(format!("{user}:{read_secret}").as_bytes())
+    );
+    let response = session::client()
+        .get(runtime.url(&api))
+        .header("authorization", files_auth)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 401);
+    reader
+        .get(&format!(
+            "/dav/git/{id}.git/info/refs?service=git-upload-pack"
+        ))
+        .await?
+        .expect(401)?;
+    let apps = "/api/v1/admin/installedApps";
+    let toggle = async |enabled: bool| -> Result<()> {
+        let revision = owner.get_json(apps).await?["revision"]
+            .as_u64()
+            .context("apps revision")?;
+        let result = owner
+            .request("PUT", apps)
+            .header("if-match", format!("\"apps:{revision}\""))
+            .json(&json!({ "id":"git", "enabled":enabled, "revision":revision }))
+            .send()
+            .await?;
+        assert_eq!(result.status(), 200);
+        Ok(())
+    };
+    toggle(false).await?;
+    owner.get(&api).await?.expect(404)?;
+    read(&work, &["clone", "-q", &url, "disabled"])?;
+    toggle(true).await?;
+    assert!(!cache.exists());
+    // An otherwise readable repository must not borrow objects from a disposable cache.
+    let alternates = staged.join("objects/info/alternates");
+    std::fs::write(
+        &alternates,
+        format!("{}/old-cache/objects\n", work.display()),
+    )?;
+    owner.get(&format!("{api}/tree")).await?.expect(503)?;
+    std::fs::remove_file(alternates)?;
+    local(&staged, &["update-ref", "refs/heads/topic", "main"])?;
+    owner.get(&format!("{api}/tree")).await?.expect(503)?;
+    assert_eq!(
+        local(&staged, &["rev-parse", "topic"])?,
+        local(&staged, &["rev-parse", "main"])?
+    );
+    local(&staged, &["update-ref", "refs/heads/topic", &tip])?;
+    std::fs::rename(&staged, work.join("offline"))?;
+    owner.get(&api).await?.expect(503)?;
+    let error = owner.get(&format!("{api}/tree")).await?.expect(503)?;
+    assert!(error.text().contains("backup"));
+    reader.get(&format!("{api}/issues/1")).await?.expect(503)?;
+    assert!(!cache.exists() && !staged.exists());
+    runtime.close().await;
+    Ok(())
+}
 
 pub async fn git_tracker_issues_pulls_and_agent_branches(t: &Ctx) -> Result<()> {
     let fixture = t.fixture().await?;
@@ -39,58 +459,9 @@ pub async fn git_tracker_issues_pulls_and_agent_branches(t: &Ctx) -> Result<()> 
         }
     };
 
-    reducer(|done| {
-        db.reducers.create_folder_then(
-            folder_id.clone(),
-            String::new(),
-            format!("Tracker {}", &uuid()[..6]),
-            done,
-        )
-    })
-    .await?;
-    let readme = upload_with(
-        &session,
-        "README.md",
-        "# Tracker\n",
-        Upload {
-            parent_id: &folder_id,
-            ..Upload::default()
-        },
-    )
-    .await?;
-    session
-        .post(
-            &format!("/api/v1/files/history/{folder_id}"),
-            &json!({ "action": "track" }),
-        )
-        .await?
-        .expect(200)?;
-    let mut state = session
-        .get_json(&format!("/api/v1/files/history/{folder_id}"))
-        .await?;
-    session
-        .post(
-            &format!("/api/v1/files/history/{folder_id}/commits"),
-            &json!({ "message": "Start", "token": state["status"]["token"] }),
-        )
-        .await?
-        .expect(201)?;
+    let readme = create_tracker_repo(&session, &db, &folder_id).await?;
     let secret = create_app_password(&session, "Tracker", "write").await?;
-
-    let git = |cwd: &std::path::Path, args: &[&str]| -> Result<String> {
-        Ok(run_git(
-            cwd,
-            &work,
-            "Ada Lovelace",
-            "ada@example.com",
-            "admin",
-            &secret,
-            args,
-            true,
-            None,
-        )?
-        .out)
-    };
+    let git = git_as(&work, "admin", &secret);
 
     // Labels, then issues numbered from 1; a reference records itself on the item it names.
     let bug = api(
@@ -260,35 +631,7 @@ pub async fn git_tracker_issues_pulls_and_agent_branches(t: &Ctx) -> Result<()> 
 
     // A reader the folder is shared with sees the repository, opens issues and comments, nothing more.
     let username = format!("tracker-{}", &uuid()[..8]);
-    create_user(&session, &username, "Tracker Reader", PASSWORD).await?;
-    let reader = login_as(&base, &username, PASSWORD).await?;
-    reducer(|done| {
-        db.reducers.browse_then(
-            String::new(),
-            "files".into(),
-            String::new(),
-            String::new(),
-            done,
-        )
-    })
-    .await?;
-    let folder = db
-        .db
-        .my_files()
-        .iter()
-        .find(|row| row.id == folder_id)
-        .context("folder row")?;
-    reducer(|done| {
-        db.reducers.grant_access_then(
-            uuid(),
-            folder_id.clone(),
-            username.clone(),
-            "read".into(),
-            folder.revision,
-            done,
-        )
-    })
-    .await?;
+    let (reader, folder_name) = share_with_reader(&session, &db, &folder_id, &username).await?;
     let reader_repos = reader.get_json("/api/v1/git/repositories").await?;
     let shared = reader_repos
         .as_array()
@@ -302,7 +645,7 @@ pub async fn git_tracker_issues_pulls_and_agent_branches(t: &Ctx) -> Result<()> 
         shared["clone"]["alias"],
         json!(format!("{base}/dav/git/{folder_id}.git"))
     );
-    assert_eq!(shared["path"], json!(folder.name));
+    assert_eq!(shared["path"], json!(folder_name));
     assert_eq!(shared["openIssues"], json!(2));
     let asked = api(
         &reader,
@@ -673,7 +1016,8 @@ pub async fn git_tracker_issues_pulls_and_agent_branches(t: &Ctx) -> Result<()> 
     let repo = api(&session, "GET", "", None, 200).await?;
     assert_eq!(repo["openIssues"], json!(2));
     assert_eq!(repo["openPulls"], json!(0));
-    state = session
+    tracker_snapshot(&fixture.database()?, &base).await?;
+    let state = session
         .get_json(&format!("/api/v1/files/history/{folder_id}"))
         .await?;
     session
@@ -693,5 +1037,194 @@ pub async fn git_tracker_issues_pulls_and_agent_branches(t: &Ctx) -> Result<()> 
     list = api(&session, "GET", "/issues?kind=issue&state=open", None, 200).await?;
     assert_eq!(list["items"].as_array().map(Vec::len), Some(0));
     assert_eq!(list["labels"].as_array().map(Vec::len), Some(0));
+    Ok(())
+}
+
+async fn operator_restore_and_merge(t: &Ctx) -> Result<()> {
+    let work = t.temp("dar-tracker-recovery")?;
+    let source =
+        Instance::isolated(&work, "dar-tracker-source", InstanceConfig::default(), true).await?;
+    session::setup_admin(&source.base).await?;
+    let owner = login(&source.base).await?;
+    let db = owner.connect().await?;
+    let folder_id = uuid();
+    create_tracker_repo(&owner, &db, &folder_id).await?;
+    let username = format!("reader-{}", &uuid()[..8]);
+    let (reader, _) = share_with_reader(&owner, &db, &folder_id, &username).await?;
+    drop(db);
+
+    // Two independent branches. Only the merged one will be reachable from main at backup.
+    let url = format!("/dav/git/{folder_id}.git");
+    let secret = create_app_password(&owner, "Source", "write").await?;
+    let git = git_as(&work, "admin", &secret);
+    git(&work, &["clone", "-q", &source.url(&url), "author"])?;
+    let author = work.join("author");
+    let initial = git(&author, &["rev-parse", "HEAD"])?;
+    for (branch, file, contents) in [
+        ("docs", "guide.txt", "Search guide\n"),
+        ("fix", "index.txt", "Search index\n"),
+    ] {
+        git(&author, &["checkout", "-qb", branch, "main"])?;
+        std::fs::write(author.join(file), contents)?;
+        git(&author, &["add", file])?;
+        git(&author, &["commit", "-qm", branch])?;
+    }
+    git(&author, &["push", "-q", "origin", "docs", "fix"])?;
+    let docs = git(&author, &["rev-parse", "docs"])?;
+    let fix = git(&author, &["rev-parse", "fix"])?;
+
+    let repo = format!("/api/v1/git/repositories/{folder_id}");
+    let labels = format!("{repo}/labels");
+    let issues = format!("{repo}/issues");
+    let issue = format!("{issues}/1");
+    let merged = format!("{issues}/2");
+    let open = format!("{issues}/3");
+    let merge = format!("{repo}/merge");
+    let create = async |who: &Session, number: u32, body: Value| -> Result<()> {
+        let result = who.post(&issues, &body).await?.expect(201)?.json()?;
+        assert_eq!(result["number"], number);
+        Ok(())
+    };
+    let bug = json!({"name": "bug", "color": "rose", "description": "Needs a fix"});
+    let label = owner.post(&labels, &bug).await?.expect(201)?.json()?;
+    let report = json!({"kind": "issue", "title": "Search is slow", "labels": [label["id"]]});
+    create(&owner, 1, report).await?;
+    let comment = json!({"body": "On large folders."});
+    reader
+        .post(&format!("{issue}/comments"), &comment)
+        .await?
+        .expect(201)?;
+    let guide = json!({"kind": "pull", "title": "Document search", "base": "main", "head": "docs"});
+    create(&owner, 2, guide).await?;
+    let request = json!({
+        "base": "main", "head": "docs", "baseSha": initial, "headSha": docs,
+        "mode": "merge", "deleteBranch": true
+    });
+    let result = owner.post(&merge, &request).await?.expect(200)?.json()?;
+    let main = result["sha"].as_str().context("merge commit")?.to_owned();
+    let index = json!({
+        "kind": "pull", "title": "Index search", "base": "main", "head": "fix",
+        "body": "Closes #1."
+    });
+    create(&owner, 3, index).await?;
+    let refs = git(&author, &["ls-remote", "origin"])?;
+    assert!(!refs.contains("refs/heads/docs"));
+    let before_issue = reader.get_json(&issue).await?;
+    let before_merged = reader.get_json(&merged).await?;
+    let before_open = owner.get_json(&open).await?;
+
+    // Only the operator backup crosses over. Start the target after restoring into a fresh root.
+    let backup = work.join("backup");
+    let database = source.database()?;
+    support::backup(&database, source.root(), &backup)?;
+    source.close().await;
+    let port = free_port()?;
+    let name = format!("dar-tracker-recovered-{}", &uuid()[..8]);
+    instance::publish_module(&name, &format!("http://127.0.0.1:{port}"))?;
+    let target = Database::new(&database.url, &name, &database.token_file)?;
+    let root = work.join("restored");
+    support::restore(&target, &backup, &root)?;
+    let runtime = Instance::start(InstanceConfig {
+        port,
+        root,
+        database_name: name,
+        ..InstanceConfig::default()
+    })
+    .await?;
+    let owner = login(&runtime.base).await?;
+    let reader = login_as(&runtime.base, &username, PASSWORD).await?;
+    let secret = create_app_password(&reader, "Recovery", "read").await?;
+    let git = git_as(&work, &username, &secret);
+    git(&work, &["clone", "-q", &runtime.url(&url), "reader"])?;
+    let clone = work.join("reader");
+    assert_eq!(git(&clone, &["ls-remote", "origin"])?, refs);
+    assert_eq!(git(&clone, &["rev-parse", "HEAD"])?, main);
+    assert_eq!(git(&clone, &["rev-parse", "origin/fix"])?, fix);
+    assert_eq!(
+        std::fs::read_to_string(clone.join("guide.txt"))?,
+        "Search guide\n"
+    );
+    assert_eq!(
+        git(&clone, &["show", "origin/fix:index.txt"])?,
+        "Search index"
+    );
+
+    let restored = reader.get_json(&issue).await?;
+    assert_eq!(restored, before_issue);
+    assert_eq!(restored["state"], "open");
+    assert_eq!(restored["author"], "Test Administrator");
+    assert_eq!(reader.get_json(&labels).await?, json!([label]));
+    assert_eq!(restored["labels"], json!([label["id"]]));
+    let comment = &restored["timeline"][0];
+    assert_eq!(comment["author"], "Tracker Reader");
+    assert_eq!(comment["body"], "On large folders.");
+    assert_eq!(comment["canEdit"], true);
+    let link = &restored["timeline"][1];
+    assert_eq!(link["event"], "referenced");
+    assert_eq!(link["number"], 3);
+    assert_eq!(link["title"], before_open["title"]);
+    assert_eq!(reader.get_json(&repo).await?["role"], "read");
+    assert_eq!(reader.get_json(&open).await?["permissions"]["merge"], false);
+    let pull = owner.get_json(&open).await?;
+    assert_eq!(pull, before_open);
+    assert_eq!(pull["author"], "Test Administrator");
+    assert_eq!(pull["permissions"]["merge"], true);
+
+    // The deleted branch must still have a readable comparison at its saved tips.
+    let prior = reader.get_json(&merged).await?;
+    assert_eq!(prior, before_merged);
+    assert_eq!(prior["state"], "merged");
+    assert_eq!(prior["mergedSha"], main);
+    assert_eq!(prior["baseSha"], initial);
+    assert_eq!(prior["headSha"], docs);
+    for (path, base, head) in [(&merged, &initial, &docs), (&open, &main, &fix)] {
+        let changes = reader.get_json(&format!("{path}/changes")).await?;
+        assert_eq!(changes["compare"]["baseSha"], *base);
+        assert_eq!(changes["compare"]["headSha"], *head);
+    }
+
+    let revision = before_issue["revision"]
+        .as_u64()
+        .context("issue revision")?;
+    let edit = json!({"revision": revision, "body": "Confirmed."});
+    reader.patch(&issue, &edit).await?.expect(403)?;
+    let edited = owner.patch(&issue, &edit).await?.expect(200)?.json()?;
+    assert_eq!(edited["revision"], revision + 1);
+    owner
+        .patch(&issue, &json!({"revision": revision, "body": "Stale"}))
+        .await?
+        .expect(409)?;
+
+    // Replaying the merge with the old base must not close the same issue twice.
+    let request =
+        json!({"base": "main", "head": "fix", "baseSha": main, "headSha": fix, "mode": "merge"});
+    let result = owner.post(&merge, &request).await?.expect(200)?.json()?;
+    owner.post(&merge, &request).await?.expect(409)?;
+    git(&clone, &["fetch", "-q", "origin"])?;
+    assert_eq!(result["sha"], git(&clone, &["rev-parse", "origin/main"])?);
+    assert_eq!(
+        git(&clone, &["show", "origin/main:index.txt"])?,
+        "Search index"
+    );
+    let done = reader.get_json(&open).await?;
+    assert_eq!(done["state"], "merged");
+    assert_eq!(done["baseSha"], main);
+    assert_eq!(done["headSha"], fix);
+    assert_eq!(done["mergedSha"], result["sha"]);
+    let closed = reader.get_json(&issue).await?;
+    assert_eq!(closed["state"], "closed");
+    assert_eq!(closed["body"], "Confirmed.");
+    assert_eq!(closed["revision"], revision + 2);
+    let closures: Vec<_> = closed["timeline"]
+        .as_array()
+        .context("timeline")?
+        .iter()
+        .filter(|item| item["event"] == "closed")
+        .collect();
+    assert_eq!(closures.len(), 1);
+    assert_eq!(closures[0]["number"], 3);
+    assert_eq!(closures[0]["author"], "Test Administrator");
+    create(&reader, 4, json!({"kind": "issue", "title": "Follow-up"})).await?;
+    runtime.close().await;
     Ok(())
 }

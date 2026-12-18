@@ -22,18 +22,26 @@ const MAIN_REF: &str = "refs/heads/main";
 const OBJECT_BYTES: usize = 256 * 1024;
 const COMMITS: usize = 5000;
 const CHANGES: usize = 50_000;
-pub const READ_OPERATIONS: [&str; 5] =
-    ["state", "export", "repositories", "resolve", "changesetOf"];
+pub const READ_OPERATIONS: [&str; 6] = [
+    "state",
+    "export",
+    "repositories",
+    "resolve",
+    "changesetOf",
+    "nativePublish",
+];
 
 fn pseudo_file(repo_id: &str) -> String {
     format!("git:{repo_id}")
 }
 
+pub(crate) fn valid_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn sha(value: Option<&Value>) -> Res<String> {
     match value.and_then(Value::as_str) {
-        Some(s) if s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {
-            Ok(s.to_owned())
-        }
+        Some(s) if valid_sha(s) => Ok(s.to_owned()),
         _ => fail("invalidInput"),
     }
 }
@@ -206,7 +214,7 @@ fn commit_view(ctx: &ReducerContext, repo: &FileRepo, set: &FileChangeset) -> Re
 }
 
 /// A folder's path from its owner's root, by name.
-fn path_of(ctx: &ReducerContext, entry: &FileEntry) -> String {
+pub(crate) fn path_of(ctx: &ReducerContext, entry: &FileEntry) -> String {
     let mut names = vec![entry.name.clone()];
     let mut parent = entry.parent_id.clone();
     for _ in 0..128 {
@@ -222,65 +230,102 @@ fn path_of(ctx: &ReducerContext, entry: &FileEntry) -> String {
     names.join("/")
 }
 
-/// The caller's tracked folders for the Git app, and those at or under folders shared with them.
-fn repositories(ctx: &ReducerContext, files: &HistoryFiles, user_id: &str) -> Value {
-    let mut found: Vec<FileRepo> = ctx.db.file_repos().owner_id().filter(user_id).collect();
-    for grant in ctx.db.grants().user_id().filter(user_id) {
-        let Some(shared) = ctx
-            .db
-            .file_entries()
-            .id()
-            .find(grant.file_id)
-            .filter(|s| s.kind == "folder")
-        else {
-            continue;
-        };
-        for repo in ctx
-            .db
-            .file_repos()
-            .owner_id()
-            .filter(shared.owner_id.as_str())
+/// The Git app needs just the visible IDs and names before opening individual repositories.
+fn repositories(ctx: &ReducerContext, files: &HistoryFiles, p: &Doc) -> Res<Value> {
+    keys(p, &["brief"])?;
+    // Check each owner's repositories once, even with several overlapping grants.
+    let mut owners = HashSet::from([files.user_id.to_owned()]);
+    for grant in ctx.db.grants().user_id().filter(files.user_id) {
+        if let Some(shared) = ctx.db.file_entries().id().find(grant.file_id)
+            && shared.kind == "folder"
         {
-            let mut id = repo.id.clone();
-            for _ in 0..128 {
-                if id.is_empty() || found.iter().any(|r| r.id == repo.id) {
-                    break;
-                }
-                if id == shared.id {
-                    found.push(repo.clone());
-                }
-                id = ctx
-                    .db
-                    .file_entries()
-                    .id()
-                    .find(id)
-                    .map(|e| e.parent_id)
-                    .unwrap_or_default();
-            }
+            owners.insert(shared.owner_id);
         }
     }
     let mut out = Vec::new();
-    for repo in found {
-        let Some(root) = ctx
-            .db
-            .file_entries()
-            .id()
-            .find(repo.id.clone())
-            .filter(|r| !r.trashed)
-        else {
+    for repo in owners
+        .iter()
+        .flat_map(|id| ctx.db.file_repos().owner_id().filter(id.as_str()))
+    {
+        let Some(root) = ctx.db.file_entries().id().find(repo.id.clone()) else {
             continue;
         };
         let Some(role) = files.role(ctx, &root) else {
             continue;
         };
-        let dirty = status(ctx, &repo, &root).map_or(-1i64, |s| s.changes.len() as i64);
-        let mut seen = HashSet::new();
-        let mut size = 0.0;
-        for set in ctx.db.file_changesets().repo_id().filter(repo.id.as_str()) {
-            for c in ctx.db.file_changes().changeset_id().filter(set.id.as_str()) {
-                if c.version_id.is_empty() || !seen.insert(c.version_id.clone()) {
-                    continue;
-                }
+        if p.get("brief") == Some(&Value::Bool(true)) {
+            out.push(json!({ "id": repo.id, "name": root.name }));
+        } else {
+            // Keep the original service response for callers that request the full list.
+            let mut row = repository(ctx, &repo, &root, role);
+            if let Some(native) = ctx.db.native_repos().id().find(repo.id.clone()) {
+                row["size"] = json!(native.used);
+                row["dirty"] = json!(0);
+            } else {
+                row["size"] = json!(history_size(ctx, &repo));
+                row["dirty"] = json!(dirty_count(ctx, &repo, &root));
+            }
+            out.push(row);
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+pub(crate) fn repository(
+    ctx: &ReducerContext,
+    repo: &FileRepo,
+    root: &FileEntry,
+    role: Role,
+) -> Value {
+    let owner = role == Role::Owner;
+    let mut v = json!({ "id": repo.id, "name": root.name, "path": if owner { path_of(ctx, root) } else { root.name.clone() }, "parentId": if owner { root.parent_id.clone() } else { String::new() },
+        "revision": repo.revision, "createdAt": repo.created_at, "modifiedAt": repo.modified_at,
+        "agentBranches": ctx.db.file_branches().repo_id().filter(repo.id.as_str()).count(),
+        "role": role_name(role) });
+    if !owner {
+        v["owner"] = person(ctx, &root.owner_id)["name"].clone();
+    }
+    if let Value::Object(counts) = crate::tracker::open_counts(ctx, &repo.id) {
+        for (k, c) in counts {
+            v[k] = c;
+        }
+    }
+    v
+}
+
+pub(crate) fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Write => "write",
+        Role::Read => "read",
+    }
+}
+
+fn dirty_count(ctx: &ReducerContext, repo: &FileRepo, root: &FileEntry) -> i64 {
+    status(ctx, repo, root).map_or(-1, |s| s.changes.len() as i64)
+}
+
+/// Moves touch both parents. Stop at the nearest repository, as the status scan does.
+/// Files changes invalidate dirty status without changing the Git revision.
+pub(crate) fn working_tree_changed(ctx: &ReducerContext, parent_id: &str) {
+    if !parent_id.is_empty()
+        && ctx.db.file_repos().count() != 0
+        && let Some(repo) = history::containing_repo(ctx, parent_id)
+    {
+        let modified_at = now(ctx).max(repo.modified_at + 1.0);
+        ctx.db.file_repos().id().update(FileRepo {
+            modified_at,
+            ..repo
+        });
+    }
+}
+
+fn history_size(ctx: &ReducerContext, repo: &FileRepo) -> f64 {
+    let mut seen = HashSet::new();
+    let mut size = 0.0;
+    for set in ctx.db.file_changesets().repo_id().filter(repo.id.as_str()) {
+        for c in ctx.db.file_changes().changeset_id().filter(set.id.as_str()) {
+            if !c.version_id.is_empty() && seen.insert(c.version_id.clone()) {
                 size += ctx
                     .db
                     .versions()
@@ -289,25 +334,11 @@ fn repositories(ctx: &ReducerContext, files: &HistoryFiles, user_id: &str) -> Va
                     .map_or(0.0, |v| v.size);
             }
         }
-        let owner = role == Role::Owner;
-        let mut v = json!({ "id": repo.id, "name": root.name, "path": if owner { path_of(ctx, &root) } else { root.name.clone() }, "parentId": if owner { root.parent_id.clone() } else { String::new() },
-            "revision": repo.revision, "createdAt": repo.created_at, "modifiedAt": repo.modified_at, "dirty": dirty,
-            "agentBranches": ctx.db.file_branches().repo_id().filter(repo.id.as_str()).count(), "size": size,
-            "role": match role { Role::Owner => "owner", Role::Write => "write", Role::Read => "read" } });
-        if !owner {
-            v["owner"] = person(ctx, &root.owner_id)["name"].clone();
-        }
-        if let Value::Object(counts) = crate::tracker::open_counts(ctx, &repo.id) {
-            for (k, c) in counts {
-                v[k] = c;
-            }
-        }
-        out.push(v);
     }
-    Value::Array(out)
+    size
 }
 
-fn refs_of(ctx: &ReducerContext, repo: &FileRepo) -> Vec<(String, String)> {
+pub(crate) fn refs_of(ctx: &ReducerContext, repo: &FileRepo) -> Vec<(String, String)> {
     ctx.db
         .file_git_refs()
         .repo_id()
@@ -333,11 +364,29 @@ pub fn git_operation(
     operation: &str,
     p: &Doc,
 ) -> Res<Value> {
+    if operation == "nativeCreate" {
+        return crate::native_git::create(ctx, files, p);
+    }
+    if matches!(
+        operation,
+        "conversion" | "conversionChoice" | "conversionArchive"
+    ) {
+        return crate::conversion::choice(ctx, files, operation, p);
+    }
+    if let Some(id) = p.get("folderId").and_then(Value::as_str)
+        && operation != "export"
+    {
+        let write = !READ_OPERATIONS.contains(&operation)
+            || operation == "state" && p.get("writing") == Some(&json!(true));
+        crate::conversion::access(ctx, id, write)?;
+    }
+    if let Some(id) = p.get("folderId").and_then(Value::as_str)
+        && let Some(native) = ctx.db.native_repos().id().find(id.to_owned())
+    {
+        return crate::native_git::operation(ctx, files, native, operation, p);
+    }
     match operation {
-        "repositories" => {
-            keys(p, &[])?;
-            Ok(repositories(ctx, files, user_id))
-        }
+        "repositories" => repositories(ctx, files, p),
         "changesetOf" => {
             // The main commit a Git ID is, so the Git app can restore the folder to it.
             keys(p, &["folderId", "sha"])?;
@@ -392,8 +441,14 @@ pub fn git_operation(
         }
         "state" => {
             // What a fetch needs: the refs, and main's commits Git has not seen yet, oldest first.
-            keys(p, &["folderId"])?;
-            let (_, repo) = repo_of(ctx, files, p, false)?;
+            keys(p, &["folderId", "summary"])?;
+            let (root, role) = folder_of(ctx, files, p.get("folderId"), false)?;
+            let repo = ctx
+                .db
+                .file_repos()
+                .id()
+                .find(root.id.clone())
+                .ok_or("notFound")?;
             let mut pending: Vec<FileChangeset> = Vec::new();
             let mut cursor = repo.head_id.clone();
             while !cursor.is_empty() && pin_of(ctx, &cursor).is_none() {
@@ -409,10 +464,23 @@ pub fn git_operation(
             } else {
                 json!(pin_of(ctx, &cursor).map(|p| p.sha))
             };
-            Ok(
-                json!({ "revision": repo.revision, "generation": repo.created_at, "main": pin_of(ctx, &repo.head_id).map(|p| p.sha), "base": base,
-                "pending": pending.iter().map(|s| commit_view(ctx, &repo, s)).collect::<Res<Vec<_>>>()?, "refs": refs_json(&refs_of(ctx, &repo)) }),
-            )
+            let mut state = json!({ "folderId": root.id, "name": root.name, "actor": user_id, "role": role_name(role),
+                "revision": repo.revision, "generation": repo.created_at, "modifiedAt": repo.modified_at,
+                "main": pin_of(ctx, &repo.head_id).map(|p| p.sha), "base": base,
+                "pending": pending.iter().map(|s| commit_view(ctx, &repo, s)).collect::<Res<Vec<_>>>()?, "refs": refs_json(&refs_of(ctx, &repo)) });
+            // A service-side cache hit can omit each expensive count independently.
+            if let Some(cached) = p.get("summary") {
+                state["repository"] = repository(ctx, &repo, &root, role);
+                let same_history = cached["generation"].as_f64() == Some(repo.created_at)
+                    && cached["revision"].as_f64() == Some(repo.revision.into());
+                if !same_history {
+                    state["size"] = json!(history_size(ctx, &repo));
+                }
+                if !same_history || cached["modifiedAt"].as_f64() != Some(repo.modified_at) {
+                    state["dirty"] = json!(dirty_count(ctx, &repo, &root));
+                }
+            }
+            Ok(state)
         }
         "export" => {
             // Everything, to rebuild the runtime's Git repository from scratch.
@@ -561,7 +629,7 @@ pub fn git_operation(
                             id: upload_id.clone(),
                             session_id: upload_key.into(),
                             owner_id: root.owner_id.clone(),
-                            parent_id: String::new(),
+                            parent_id: root.id.clone(),
                             file_id: String::new(),
                             name: String::new(),
                             size,
@@ -960,6 +1028,7 @@ fn push(
                 upload.filter(|u| {
                     u.session_id == upload_key
                         && u.state == "uploading"
+                        && (u.parent_id.is_empty() || u.parent_id == root.id)
                         && u.owner_id == root.owner_id
                         && u.size == size
                 }),

@@ -2,7 +2,9 @@
 
 The root flake exports `packages.<system>.dar` (also `default`), `chat-bridge`,
 `sample-app`, `apps.<system>.default`, `nixosModules.default` (also `dar`),
-`checks.<system>.module-evaluation`, `checks.<system>.nixos-vm` and the dev shell.
+`checks.<system>.module-evaluation`, `checks.<system>.nixos-vm`,
+`checks.<system>.desktop-vm` and the dev shell.
+The [desktop service and app launchers](desktop.md) are separate packages.
 The package ships the Rust runtime (`dar-runtime`), the Rust SpacetimeDB module
 (`dar_module.wasm`), the Leptos/Wasm browser client (with the installed-app SDK
 bundle, the pure-Rust PDF renderer Web Worker, and lazily loaded esbuild bundles
@@ -28,15 +30,35 @@ database module in place without discarding existing state.
 
 Pin the flake input to the revision you deploy and point DNS at the host before
 enabling ACME. Options: `package`, `origin`, `port` (4311), `databasePort` (4310),
-`databaseName` (`dar`), `stateDirectory` (`dar` under `/var/lib`), `configureNginx`,
+`databaseName` (`dar`), `stateDirectory` (`dar` under `/var/lib`),
+[`desktopSocket`](#desktop-transfers) (off by default), `configureNginx`,
 `openFirewall` (defaults to the nginx choice), `apps` ([installed apps](apps.md)),
-`agent.*` ([Codex](codex.md), [Claude Code](claude-code.md)), `news.allowPrivateNetworks` ([News](news.md)), `mail.providers` ([Mail](mail.md)), `photos.immichAllowLocalHost` ([Photos](photos.md)) and `oidc.clients` (below). Keep origin, database
+`agent.*` ([Codex](codex.md), [Claude Code](claude-code.md)), `news.allowPrivateNetworks` ([News](news.md)), `mail.providers` ([Mail](mail.md)), `photos.immichAllowLocalHost` ([Photos](photos.md)), `torrents.*` (`enable`, `listenPort`, `openFirewall`, `bindAddress`, `bindInterface`, `enableDht`, `allowPrivateTrackers`, `maxActiveDownloads`, global rate caps; [Torrents](torrents.md)) and `oidc.clients` (below). Keep origin, database
 name and state directory stable across upgrades. No credentials go in Nix.
 The package puts `git`, `gzip`, `curl`, `exiftool`, `libvips`, `ffmpeg` and `libarchive` on the service PATH for
 Git, Books and [Photos](photos.md); Photos' regenerable thumbnails and converted videos live in `photo-cache/` under
 the state directory (safe to delete; converted videos can be large). The Immich
 mobile app uses `/.well-known/immich` and `/dav/immich/api`; a reverse proxy must pass
-both through (the generated nginx does) and allow 16 GiB request bodies.
+both through (the generated nginx does) and allow 128 GiB request bodies.
+
+Keep the storage root private to Dar. Books and Photos use authorized blobs,
+Torrents snapshots completed files into `uploads/` before publication, and
+Agent uses private working copies. None needs a desktop profile or FUSE.
+See [Storage](#storage) before moving an instance with unfinished edits.
+
+### Desktop transfers
+
+Remote and local desktops both use authenticated HTTPS. On the same host,
+`services.dar.desktopSocket = true;` also enables `/run/dar-desktop/files`
+for authorized read handles and staged uploads. Outside NixOS set
+`DAR_DESKTOP_SOCKET` to an absolute path in a runtime-owned directory
+without group or other write access. Leave it unset for HTTPS transfers.
+Keep the storage root private. A socket challenge expires after ten seconds
+and is redeemable only once through the Files API.
+
+For moves, preserve issuer keys and account IDs. Reconnect the
+[desktop profiles](desktop.md#reconciliation) to the new origin. Restore
+starts a new journal epoch. Review any pending local edits before reconciliation.
 
 ### Upgrading from the TypeScript stack
 
@@ -53,7 +75,7 @@ OIDC tokens/keys, blobs and installed apps without exporting or converting data.
 - `configureNginx = true` sets up HTTPS, opens 80/443 and forwards only the exact
   subscription WebSocket and the POST-only `/spacetime/v1/identity/websocket-token`
   exchange; other `/spacetime/` routes are rejected. DAV and well-known routes
-  go to Dar. Bodies stream with a 16 GiB limit.
+  go to Dar. Bodies stream with a 128 GiB limit.
 - It also maps the public hostname to `127.0.0.1` in `/etc/hosts`, because
   SpacetimeDB fetches Dar's HTTPS signing keys and the host must reach its own
   origin. With your own proxy, make sure that works.
@@ -73,6 +95,16 @@ Account storage is unlimited by default. Administrators can set a per-account
 limit in Settings → Directory (or `PUT /api/v1/identity/users/{id}/storage` with
 `{"quota": bytes}`, `null` for unlimited). Limits are kept in backups. A limit
 below current use blocks new uploads and copies but keeps existing files.
+
+Keep `workspaces/`, `agent-workspaces/`, `torrents/`, `uploads/` and `blobs/`
+on the same filesystem. Dar estimates free space for outstanding staging
+writes. Other processes can still consume that space. Only published versions
+count toward Files usage. Leave room for temporary copies and Git operations.
+
+Private working directories stay on this instance across restarts. Operator
+backups omit unpublished drafts and incomplete pieces. Publish important edits
+before moving an instance. Restore into a fresh root. Restored torrents start
+paused and can fetch missing data when resumed.
 
 ### OIDC clients
 
@@ -142,18 +174,100 @@ package does not roll back a schema migration. Never restore over a live root;
 for a cold restore into an empty root, `dar --restore <backup-directory>` starts
 SpacetimeDB, publishes the module, restores the backup and starts the runtime.
 
+Snapshot v14 adds Git issues, pull requests, comments, timeline events and labels.
+Restoring v1–v13 prints a warning and leaves the tracker empty. To keep existing
+discussions, upgrade the original instance and take a fresh backup there before
+moving or converting a repository.
+
+### Native Git recovery
+
+Since v15, snapshots include each native repository's generation, refs, symbolic HEAD,
+logical usage and the SHA-256 of its self-contained `<folderId>.bundle`. Empty
+repositories have an explicit record without a bundle. Keep the whole directory.
+The operator drains pending writes and holds an exclusive lock through the durable
+snapshot and bundles. Ordinary Files content stays pinned until copying finishes.
+If interrupted, stop the failed backup, read the ID from its `pending.json`, run
+`dar-operator release-backup <id>` and start a new backup in a fresh directory.
+Only a verified `complete.json` marks a usable backup.
+
+Restore into a fresh database and empty root. Restore checks digests, exact refs,
+Git integrity, saved PR tips, grants and usage before the instance serves requests.
+Native creation or restore upgrades `instance.json` to `dar-spacetime-v2`. Keep
+that marker. Older binaries cannot open this format. Never remove files under
+`repositories/` as part of clearing the disposable `git/` cache.
+
+On restart Dar cancels a pending write if all refs are still old and completes
+it if all are new. Mixed or unexpected refs block that repository and backups.
+Preserve the root and database together, stop writers, and compare with a known-good
+copy before repair. Recover in a separate root and account for later acknowledged
+writes. Never initialize a replacement or discard a pending operation by hand.
+`dar-operator reconcile-storage` also checks native repositories and recalculates
+their charges from reachable objects.
+
+### Converting one folder
+
+Use only disposable instances during verification. Run each `git-convert` command
+below through `dar-operator` or `dar-runtime`, with the same database, credentials
+and root as backup. ID is the folder UUID. BEFORE, AFTER and RECOVERY each name
+a new private backup directory outside the data root. Keep
+the Git signature verification programs and trusted keys available. For SSH,
+set `DAR_GIT_ALLOWED_SIGNERS` to the absolute path of the allowed signers file.
+For OpenPGP, set `GNUPGHOME` to the verifying keyring.
+
+1. Run `git-convert inspect ID`. Review dirty paths, grants, links, app folders,
+   nested repositories, Agent work, uploads, refs, quota and disk space with
+   the owner. Inspection uses temporary storage and leaves the live cache,
+   pins and working tree untouched. The space estimate covers export, staging
+   and the test clone. Budget separately for backups and a restored instance.
+   Clear blockers or keep Folder History. Obtain [owner approval](git.md#owner-choice).
+2. Run `git-convert prepare ID BEFORE` to create and read back a full backup,
+   pin pending IDs once and stage an independent repository. Check
+   `git-convert status ID` after an interruption. Resume a pinned operation with
+   the same backup. If backup itself failed, follow the release procedure above
+   and retry with a fresh directory.
+3. Run `git-convert verify ID`. Check the saved refs, objects, main tree,
+   signatures, pull request tips, integrity and client results. Run
+   `git-convert switch ID BEFORE` with the same verified backup. This freezes
+   writes, checks again and durably publishes before the database switch.
+   Retry an interrupted switch with the same arguments. Use `git-convert cancel ID`
+   before the database switch to abandon the attempt. Cancel stale or withdrawn attempts
+   before inspecting and obtaining fresh consent.
+4. Leave the repository read-only. Have the owner fetch and check Git. Run
+   `git-convert observe ID AFTER` and restore AFTER into a separate empty root
+   and fresh database. Check the restored repository, archive and discussions.
+   With owner confirmation, run `git-convert enable ID AFTER RESTORED_ROOT`.
+   This checks the restore receipt, bundle, refs, Git integrity and archived bytes.
+
+Snapshot v16 keeps converted archives separate from current Files and tracks the
+observation or recovery state. Pre-switch backups restore Folder History. Keep
+all private archive data until a separate retention decision.
+
+Before any native write, `git-convert rollback ID` pauses access, checks the
+original tips, tracker and archive and restores Folder History. Keep the retired
+repository under `repositories/.<generation>.rolled-back`. After a Git or tracker
+write, rollback freezes writes. Run `git-convert rollback ID RECOVERY` to capture
+the latest refs and tracker together. Repair or restore in a separate root,
+account for every acknowledged change and keep the source frozen. Never point
+clients back to stale history.
+
 ## Checks
 
 ```sh
 nix build .#dar .#sample-app .#chat-bridge .#checks.x86_64-linux.module-evaluation --no-link -L
+nix build .#dar-desktop .#dar-notes .#checks.x86_64-linux.nixos-vm .#checks.x86_64-linux.desktop-vm --no-link -L
 nix flake check -L
 nix develop --command cargo xtask verify
 ```
 
 The `module-evaluation` check evaluates the NixOS module, assertions, OIDC
-credential indirection and generated nginx configuration. `nixos-vm` boots the
+credential indirection, torrent firewall rules and generated nginx configuration.
+`nixos-vm` boots the
 NixOS module in a VM (requires KVM), verifies `/api/v1/auth/status`, client
-serving, `dar-operator` and service restart persistence. x86_64 Linux is
+serving, private storage permissions, `dar-operator` and service restart persistence. `desktop-vm` runs
+the separately packaged user service and Notes against the release server
+over HTTPS and the optional local socket. It checks app launch URLs, seeks in
+a mounted video, compares bytes, verifies saved IDs and revisions, and checks
+that logout unmounts the filesystem. x86_64 Linux is
 exercised; ARM64 is exported but untested.
 
 `dar` defaults to production HTTPS settings. `dar --development` is a

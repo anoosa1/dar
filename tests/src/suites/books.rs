@@ -269,6 +269,7 @@ pub async fn books_library_and_access(t: &Ctx) -> Result<()> {
     )
     .await?;
     assert_eq!(chapter.status, 200);
+    assert_eq!(chapter.header("cache-control"), Some("private, no-cache"));
     assert_eq!(
         chapter.header("content-type"),
         Some("application/xhtml+xml")
@@ -511,6 +512,41 @@ pub async fn books_library_and_access(t: &Ctx) -> Result<()> {
         Some(0)
     );
 
+    // A warm archive and a matching ETag confer no rights after revocation.
+    let grant = uuid();
+    reducer(|done| {
+        db.reducers.grant_access_then(
+            grant.clone(),
+            voyage.file_id.clone(),
+            username.clone(),
+            "read".into(),
+            1,
+            done,
+        )
+    })
+    .await?;
+    let resource = format!(
+        "/api/v1/books/{}/epub/r1/OEBPS/chapter1.xhtml",
+        voyage.file_id
+    );
+    let shared = other.get(&resource).await?.expect(200)?;
+    assert_eq!(shared.body, chapter.body);
+    let revalidate = || {
+        other
+            .request("GET", &resource)
+            .header("if-none-match", shared.header("etag").unwrap())
+            .send()
+    };
+    let cached = revalidate().await?;
+    assert_eq!(cached.status().as_u16(), 304);
+    assert_eq!(
+        cached.headers()["content-security-policy"],
+        shared.header("content-security-policy").context("chapter policy")?
+    );
+    reducer(|done| db.reducers.revoke_grant_then(grant.clone(), done)).await?;
+    let denied = revalidate().await?;
+    assert!([403, 404].contains(&denied.status().as_u16()));
+
     // A changed Books folder is followed; preferences validate it.
     let current = session.get_json("/api/v1/pim/preferences").await?;
     assert_eq!(
@@ -626,7 +662,7 @@ pub async fn books_library_and_access(t: &Ctx) -> Result<()> {
     let snapshot = service.call("service_backup", json!([pin])).await;
     let _ = service.call("service_release_backup", json!([pin])).await;
     let snapshot = snapshot?;
-    assert_eq!(snapshot["format"], "dar-backup-v12");
+    assert_eq!(snapshot["format"], support::BACKUP_FORMAT);
     assert!(
         snapshot["books"]["states"]
             .as_array()

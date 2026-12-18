@@ -45,6 +45,7 @@ struct Harness {
 }
 
 async fn start() -> Harness {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let directory = Arc::new(TestDirectory::default());

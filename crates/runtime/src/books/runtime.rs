@@ -472,10 +472,7 @@ impl BooksRuntime {
     }
 
     fn blob_path(&self, blob_id: &str) -> std::result::Result<PathBuf, String> {
-        if !is_blob_id(blob_id) {
-            return Err("Unexpected blob ID.".into());
-        }
-        Ok(self.inner.root.join("blobs").join(blob_id))
+        crate::blobs::media_source(&self.inner.root, blob_id).map_err(|e| e.to_string())
     }
 
     async fn zip_for(&self, blob_id: &str) -> std::result::Result<Arc<Zip>, ZipError> {

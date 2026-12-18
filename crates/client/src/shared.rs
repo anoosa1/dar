@@ -145,6 +145,30 @@ pub struct Preferences {
     pub files_confirm_trash: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files_details_tab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_create_subfolder: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_ratio_limit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_seed_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_down_limit_kib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_up_limit_kib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_alt_down_limit_kib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_alt_up_limit_kib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_alt_speed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_dht: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_quota_guard: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrents_auto_commit_files: Option<bool>,
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
 }

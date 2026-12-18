@@ -140,7 +140,7 @@ pub async fn v2_upgrade_and_restore(t: &Ctx) -> Result<()> {
     assert_eq!(users[0]["revision"], json!(1));
 
     let upgraded = db.call("service_backup", json!([uuid()])).await?;
-    assert_eq!(upgraded["format"], json!("dar-backup-v12"));
+    assert_eq!(upgraded["format"], support::BACKUP_FORMAT);
     assert_eq!(
         upgraded["pim"]["collections"][0]["id"],
         json!(collection_id)

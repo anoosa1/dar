@@ -34,6 +34,7 @@ pub struct Runtime {
     pub db: Database,
     pub issuer: Issuer,
     pub blobs: Blobs,
+    pub desktop: crate::desktop::Local,
     pub bootstrap: String,
     pub oidc: dar_oidc::Provider,
     pub identity: Arc<crate::oidc::Oidc>,
@@ -43,7 +44,7 @@ pub struct Runtime {
     /// Password hashing is memory-hard; at most two run at once.
     hashing: Semaphore,
     pub installed: crate::installed::Installed,
-    pub git: crate::git::Repositories,
+    pub git: Arc<crate::git::Repositories>,
     pub notes: crate::notes_library::Library,
     pub checksums: crate::maintenance::Worker,
     pub texts: crate::maintenance::Worker,
@@ -55,11 +56,12 @@ pub struct Runtime {
     pub immich: crate::photos::ImmichConnector,
     pub chat: crate::chat::ChatRuntime,
     pub agent: crate::agent::AgentRuntime,
+    pub torrents: crate::torrents::TorrentsRuntime,
 }
 
 pub type Shared = Arc<Runtime>;
 
-const MAX_FILE_BYTES: f64 = 16.0 * 1024.0 * 1024.0 * 1024.0;
+const MAX_FILE_BYTES: f64 = 128.0 * 1024.0 * 1024.0 * 1024.0;
 
 fn now_ms() -> f64 {
     std::time::SystemTime::now()
@@ -146,6 +148,7 @@ impl Runtime {
         immich: crate::photos::ImmichConnector,
         chat: crate::chat::ChatRuntime,
         agent: crate::agent::AgentRuntime,
+        torrents: crate::torrents::TorrentsRuntime,
     ) -> Self {
         let oidc = identity.provider.clone();
         let database = config.database_public_url.trim_end_matches('/');
@@ -163,6 +166,7 @@ impl Runtime {
             db: db.clone(),
             issuer,
             blobs: blobs.clone(),
+            desktop: Default::default(),
             bootstrap,
             oidc,
             identity,
@@ -170,7 +174,7 @@ impl Runtime {
             attempts: Mutex::new(HashMap::new()),
             hashing: Semaphore::new(2),
             installed: crate::installed::Installed::new(registry),
-            git: crate::git::Repositories::new(db.clone(), root, blobs.clone()),
+            git: Arc::new(crate::git::Repositories::new(db.clone(), root, blobs.clone())),
             notes: crate::notes_library::Library::default(),
             checksums: crate::maintenance::checksum_worker(db.clone(), blobs.clone()),
             texts: crate::maintenance::text_index_worker(db.clone(), blobs.clone()),
@@ -185,6 +189,7 @@ impl Runtime {
             immich,
             chat,
             agent,
+            torrents,
         }
     }
 
@@ -497,6 +502,52 @@ pub async fn chat_live(State(runtime): State<Shared>, request: Request) -> Respo
         })
 }
 
+/// `WS /api/v1/torrents/live`: the signed-in account's torrent telemetry (same-origin only).
+pub async fn torrents_live(State(runtime): State<Shared>, request: Request) -> Response {
+    let (mut parts, _body) = request.into_parts();
+    let origin = parts
+        .headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    if origin != Some(runtime.config.origin.as_str()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let secret = cookie_value(&parts.headers, runtime.cookie_name());
+    let authenticated = match runtime.authenticate(secret.as_deref()).await {
+        Ok(Some(auth)) => auth,
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if crate::installed::app_disabled(&runtime.db, "torrents")
+        .await
+        .unwrap_or(true)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let session_id = authenticated["session"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let owner = authenticated["user"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if owner.is_empty() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let ws = match <axum::extract::ws::WebSocketUpgrade as axum::extract::FromRequestParts<
+        Shared,
+    >>::from_request_parts(&mut parts, &runtime)
+    .await
+    {
+        Ok(ws) => ws,
+        Err(err) => return err.into_response(),
+    };
+    let torrents = runtime.torrents.clone();
+    torrents.prefs(&session_id, &owner).await;
+    ws.max_message_size(4 * 1024)
+        .on_upgrade(move |socket| crate::torrents::http::live_socket(torrents, owner, socket))
+}
+
 pub async fn handle(
     State(runtime): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -699,6 +750,9 @@ async fn route(shared: &Shared, peer: SocketAddr, request: Request) -> Result<Re
         )
         .await;
     }
+    if let Some(op) = path.strip_prefix("/api/v1/files/desktop/") {
+        return crate::desktop::handle(runtime, op, &method, &headers, body).await;
+    }
     // Git clients (no browser): folder history over smart HTTP, signed in with an app password.
     if path.starts_with("/dav/git/") {
         return crate::git::handle_http(shared.clone(), &method, &path, &query, &headers, body)
@@ -889,6 +943,7 @@ fn clear_cookie(runtime: &Runtime, value: Value) -> Response {
 fn optional_app(path: &str) -> Option<&'static str> {
     [
         "notes", "tasks", "news", "mail", "chat", "photos", "books", "git", "prayers",
+        "torrents",
     ]
     .into_iter()
     .find(|app| {
@@ -939,10 +994,18 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
                 if id == "chat" {
                     runtime.chat.set_enabled(enabled).await;
                 }
+                if id == "torrents" {
+                    runtime.torrents.set_enabled(enabled).await;
+                }
                 Ok(())
             },
         )
         .await;
+    }
+    if let Some((app, tail)) = path.strip_prefix("/api/v1/apps/").and_then(|s| s.split_once('/'))
+        && (tail == "workspaces" || tail.starts_with("workspaces/"))
+    {
+        return crate::staging::workspace::handle(&r, app, tail, body).await;
     }
     if path == "/api/v1/apps" || path.starts_with("/api/v1/apps/") {
         return crate::installed::handle(
@@ -1081,6 +1144,20 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
             &runtime.photos,
             &runtime.immich,
             &runtime.root,
+            body,
+        )
+        .await;
+    }
+    if path == "/api/v1/torrents" || path.starts_with("/api/v1/torrents/") {
+        return crate::torrents::http::handle_http(
+            runtime,
+            &runtime.torrents,
+            method,
+            path,
+            r.query,
+            r.headers,
+            &session_id,
+            r.user_id(),
             body,
         )
         .await;

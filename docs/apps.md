@@ -2,8 +2,9 @@
 
 Dar runs trusted, administrator-installed app packages built with SDK API v1
 ([author guide](../sdk/README.md)). `apps/sample-app` is the bundled example.
-Installed code runs in Dar's process and browser origin: it is trusted, not
-sandboxed. These packages are unrelated to OIDC "registered applications".
+Installed clients share Dar's browser origin and must be trusted. The Rust
+runtime leaves packages that declare Node server hooks unavailable. These
+packages are unrelated to OIDC "registered applications".
 
 ## Install
 
@@ -48,10 +49,16 @@ only restrict what the host configuration enables.
 - Records are scoped to a live account and app with exact revision checks:
   64 KiB per record, 1 MiB and 128 records per account/app, 50 per page.
   App passwords do not authorize these APIs; apps cannot add database tables.
-- Disable and uninstall keep data; reinstalling the same ID reconnects it.
-  Deleting an account deletes its app data. Per-app purge/export is not shipped.
-- Backups (format v6) include all app records and the package inventory, not
-  code. Restore never runs packages; keep pinned packages with your backups.
+- The optional [`files:workspace` permission](../sdk/README.md#editing-files)
+  lets an installed app edit an account's eligible Files through private drafts.
+  Only publication creates a Files version, charges quota and wakes sync.
+  Drafts are scoped by account and installed app ID. They survive restarts
+  on the same storage root and are excluded from operator backups.
+- Disabling or uninstalling a package preserves its data. Reinstalling the same
+  ID reconnects it. Deleting an account deletes its database records. Private
+  draft directories remain on disk until removed by the operator.
+- Backups since format v6 include app records and the package inventory.
+  Restore never runs packages. Keep pinned packages with your backups.
 - Back up and test against an isolated restore before installing a version that
   changes stored data. Code rollback does not undo data migrations.
 

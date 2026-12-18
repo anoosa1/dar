@@ -26,6 +26,7 @@ pub mod news;
 pub mod outline;
 pub mod photos;
 pub mod prayers;
+pub mod torrents;
 pub mod workspace;
 /// The module's generated bindings (crates/bindings).
 pub use dar_bindings as module_bindings;

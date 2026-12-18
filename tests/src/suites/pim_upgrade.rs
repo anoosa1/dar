@@ -221,7 +221,7 @@ pub async fn auth_files_upgrade_and_v1_backup_restore(t: &Ctx) -> Result<()> {
     );
 
     let recovered = restored.call("service_backup", json!([uuid()])).await?;
-    assert_eq!(recovered["format"], "dar-backup-v12");
+    assert_eq!(recovered["format"], support::BACKUP_FORMAT);
     let recovered_file = recovered["files"]
         .as_array()
         .context("recovered files")?
