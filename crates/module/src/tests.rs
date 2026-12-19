@@ -417,26 +417,6 @@ fn read_only_passwords_cannot_write() {
 
 const BROWSER: &str = "22222222-2222-4222-8222-222222222222";
 
-#[test]
-fn incomplete_service_documents_roll_back_and_expire() {
-    use crate::backup::{service_maintenance, service_restore, service_stage_chunk};
-    let test = setup();
-    let stage = |ctx: &ReducerContext| service_stage_chunk(ctx, ACCOUNT.into(), "{".into());
-    let other = as_tab(spacetimedb::Identity::from_byte_array([7; 32]));
-    assert_eq!(test.with_reducer_tx(other, stage).unwrap_err(), "forbidden");
-    tx(&test, stage).unwrap();
-    let interrupted = tx(&test, |ctx| {
-        service_restore(ctx, format!("@{ACCOUNT},{BROWSER}"))
-    });
-    assert_eq!(interrupted.unwrap_err(), "contentUnavailable");
-    let count = || tx(&test, |ctx| Ok(ctx.db.service_chunks().count())).unwrap();
-    assert_eq!(count(), 1);
-    test.clock
-        .advance(spacetimedb::TimeDuration::from_micros(3_600_000_000));
-    call(&test, service_maintenance).unwrap();
-    assert_eq!(count(), 0);
-}
-
 /// A browser tab acting for the account's browser session (what `connected` records).
 fn tab(test: &TestContext, byte: u8, session_id: &str) -> spacetimedb::Identity {
     let identity = spacetimedb::Identity::from_byte_array([byte; 32]);

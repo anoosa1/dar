@@ -43,6 +43,8 @@ dar-dav.workspace = true
 dar-oidc.workspace = true
 dar-notes.workspace = true
 dar-pdf.workspace = true
+dar-bindings.workspace = true
+spacetimedb-sdk.workspace = true
 # Torrents: the embedded BitTorrent engine (pure Rust; SHA-1 via ring through the patched
 # librqbit-sha1-wrapper, HTTPS trackers via rustls with the ring provider installed at startup).
 librqbit = { version = "9.1", default-features = false }

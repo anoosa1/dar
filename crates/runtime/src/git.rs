@@ -647,14 +647,12 @@ impl Repositories {
     }
 
     pub async fn call(&self, session_id: &str, operation: &str, document: Value) -> Result<Value> {
-        let text = document.to_string();
-        let document = self.db.document(&text).await?;
         self.db
-            .operation(
-                "service_git",
+            .git(
+                session_id,
                 operation,
-                &READ_OPERATIONS,
-                json!([session_id, operation, document]),
+                document.to_string(),
+                !READ_OPERATIONS.contains(&operation),
             )
             .await
     }

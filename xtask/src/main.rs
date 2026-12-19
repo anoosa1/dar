@@ -31,7 +31,10 @@ fn main() -> ExitCode {
         Some("module") => patches::prepare().and_then(|()| module()),
         Some("bindings") => bindings(),
         Some("client") => patches::prepare().and_then(|()| client::build(profile(release))),
-        Some("runtime") => runtime(profile(release)),
+        Some("runtime") => patches::prepare()
+            .and_then(|()| module())
+            .and_then(|()| bindings())
+            .and_then(|()| runtime(profile(release))),
         Some("build") => build(profile(release)),
         Some("verify") => verify(&args[1..]),
         Some("dev") => dev(profile(release)),
@@ -345,7 +348,6 @@ fn runtime_command(packages: &[&str], profile: Profile) -> Command {
 }
 
 fn runtime(profile: Profile) -> Result {
-    patches::prepare()?;
     // The fast runtime is built with the acceptance suite: one feature resolution for the
     // dependencies they share, so neither build invalidates the other.
     let packages: &[&str] = match profile {

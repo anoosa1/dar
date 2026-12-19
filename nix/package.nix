@@ -1,4 +1,4 @@
-{ lib, stdenv, stdenvNoCC, fetchurl, runCommand, buildNpmPackage, rustPlatform, cargo, rustc, lld, wasm-bindgen-cli, binaryen, brotli, gzip, bash, coreutils, gnugrep, curl, cacert, git, exiftool, vips, ffmpeg-headless, libarchive, makeWrapper, runtime, chatBridge }:
+{ lib, stdenv, stdenvNoCC, fetchurl, runCommand, buildNpmPackage, rustPlatform, pkg-config, openssl, cargo, rustc, lld, wasm-bindgen-cli, binaryen, brotli, gzip, bash, coreutils, gnugrep, curl, cacert, git, exiftool, vips, ffmpeg-headless, libarchive, makeWrapper, runtime, chatBridge }:
 let
   fs = lib.fileset;
   wasmSplit = import ./wasm-split.nix { inherit rustPlatform fetchurl; };
@@ -140,9 +140,14 @@ let
   darRuntime = rustPlatform.buildRustPackage {
     pname = "dar-runtime";
     version = "0.1.0";
-    src = workspaceSource [ ../crates/runtime ../crates/dav ../crates/oidc ../crates/notes ../crates/pdf ];
+    # The native SpacetimeDB SDK uses native-tls.
+    nativeBuildInputs = [ pkg-config ];
+    buildInputs = [ openssl ];
+    src = workspaceSource [ ../crates/runtime ../crates/bindings ../crates/dav ../crates/oidc ../crates/notes ../crates/pdf ];
     cargoLock.lockFile = ../Cargo.lock;
-    preBuild = prepareWorkspace;
+    preBuild = prepareWorkspace + ''
+      DAR_MODULE_WASM=${darModule}/dar_module.wasm DAR_SPACETIME_BIN=${runtime.spacetime}/bin/spacetime $XTASK bindings
+    '';
     RUSTFLAGS = "-C strip=symbols";
     cargoBuildFlags = [ "-p" "dar-runtime" ];
     cargoTestFlags = [ "-p" "dar-runtime" "-p" "dar-oidc" "-p" "dar-dav" ];

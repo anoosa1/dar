@@ -1,9 +1,18 @@
 //! The service identity's calls into SpacetimeDB (`runtime/database.ts`). The owner
 //! credential stays in this process and is never sent to a browser.
 
-use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dar_bindings::{DbConnection, service_git, service_restore};
+use serde_json::{Value, json};
+use spacetimedb_sdk::DbContext as _;
+use tokio::sync::oneshot;
 
 use crate::error::{AppError, Result};
+
+// A JSON document can double in size when escaped as a procedure argument.
+const INLINE_BYTES: usize = 1000 * 1024;
 
 /// Error codes the module reports and the HTTP status each maps to.
 const CODES: [(&str, u16); 13] = [
@@ -43,8 +52,9 @@ fn coded(detail: &str) -> AppError {
 #[derive(Clone)]
 pub struct Database {
     client: reqwest::Client,
-    call_prefix: String,
-    auth_header: reqwest::header::HeaderValue,
+    base_url: String,
+    name: String,
+    token: Arc<str>,
 }
 
 impl Database {
@@ -54,14 +64,11 @@ impl Database {
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .expect("HTTP client");
-        let base_url: String = url.trim_end_matches('/').into();
-        let call_prefix = format!("{base_url}/v1/database/{name}/call/");
-        let auth_header = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim()))
-            .expect("database bearer token");
         Self {
             client,
-            call_prefix,
-            auth_header,
+            base_url: url.trim_end_matches('/').into(),
+            name: name.into(),
+            token: token.trim().into(),
         }
     }
 
@@ -75,24 +82,91 @@ impl Database {
         self.invoke(function, args, false).await
     }
 
-    /// SpacetimeDB caps HTTP bodies at 2 MiB. A JSON document passed as a
-    /// string can double in size when escaped. Only Git and restore accept
-    /// chunk references, which the module consumes in their final transaction.
-    pub async fn document<'a>(&self, mut text: &'a str) -> Result<std::borrow::Cow<'a, str>> {
-        const CHUNK: usize = 1000 * 1024;
-        if text.len() <= CHUNK {
-            return Ok(std::borrow::Cow::Borrowed(text));
+    /// SpacetimeDB's HTTP endpoint limits the entire escaped request to
+    /// 2 MiB. Send large documents once over a private binary connection.
+    /// Dispatch only after authentication, with no subscriptions or retries.
+    async fn sdk_call<T: Send + 'static>(
+        &self,
+        confirmed: bool,
+        invoke: impl FnOnce(&DbConnection, oneshot::Sender<Result<T>>) + Send + 'static,
+    ) -> Result<T> {
+        let (send, reply) = oneshot::channel();
+        let builder = DbConnection::builder()
+            .with_uri(self.base_url.clone())
+            .with_database_name(self.name.clone())
+            .with_token(Some(self.token.to_string()))
+            .with_confirmed_reads(confirmed)
+            .on_connect(move |db, _, _| invoke(db, send));
+        let connection = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::task::spawn_blocking(move || builder.build()),
+        )
+        .await
+        .map_err(|_| coded(""))?
+        .map_err(|_| coded(""))?
+        .map_err(|_| coded(""))?;
+        let result = tokio::select! {
+            result = reply => result.unwrap_or_else(|_| Err(coded(""))),
+            _ = connection.run_async() => Err(coded("")),
+            _ = tokio::time::sleep(Duration::from_secs(120)) => Err(coded("")),
+        };
+        // The SDK queues the disconnect. Drive it with the async pump before
+        // dropping the connection, even when the caller timed out.
+        if connection.disconnect().is_ok() {
+            let _ = connection.advance_one_message_async().await;
         }
-        let mut ids = Vec::new();
-        while !text.is_empty() {
-            let (part, rest) = text.split_at(text.floor_char_boundary(CHUNK));
-            let id = crate::auth::uuid();
-            self.call("service_stage_chunk", serde_json::json!([id, part]))
-                .await?;
-            ids.push(id);
-            text = rest;
+        result
+    }
+
+    pub async fn git(
+        &self,
+        session: &str,
+        operation: &str,
+        document: String,
+        confirmed: bool,
+    ) -> Result<Value> {
+        if document.len() <= INLINE_BYTES {
+            return self
+                .invoke(
+                    "service_git",
+                    json!([session, operation, document]),
+                    confirmed,
+                )
+                .await;
         }
-        Ok(std::borrow::Cow::Owned(format!("@{}", ids.join(","))))
+        let (session, operation) = (session.to_owned(), operation.to_owned());
+        self.sdk_call(confirmed, move |db, send| {
+            db.procedures
+                .service_git_then(session, operation, document, move |_, result| {
+                    let value = result
+                        .map_err(|e| coded(&e.to_string()))
+                        .and_then(|text| serde_json::from_str(&text).map_err(|_| coded("")));
+                    let _ = send.send(value);
+                });
+        })
+        .await
+    }
+
+    pub async fn restore(&self, snapshot: &str) -> Result<()> {
+        if snapshot.len() <= INLINE_BYTES {
+            return self
+                .call("service_restore", json!([snapshot]))
+                .await
+                .map(|_| ());
+        }
+        let snapshot = snapshot.to_owned();
+        self.sdk_call(true, move |db, send| {
+            // A failure to enqueue drops the callback and closes the reply channel.
+            let _ = db
+                .reducers
+                .service_restore_then(snapshot, move |_, result| {
+                    let result = result
+                        .map_err(|e| coded(&e.to_string()))
+                        .and_then(|result| result.map_err(|e| coded(&e)));
+                    let _ = send.send(result);
+                });
+        })
+        .await
     }
 
     /// `read` for operations in `reads`, otherwise `call` (`database.ts` `operation`).
@@ -108,16 +182,17 @@ impl Database {
     }
 
     async fn invoke(&self, function: &str, args: Value, confirmed: bool) -> Result<Value> {
-        let mut url = String::with_capacity(self.call_prefix.len() + function.len() + 16);
-        url.push_str(&self.call_prefix);
-        url.push_str(function);
+        let mut url = format!(
+            "{}/v1/database/{}/call/{function}",
+            self.base_url, self.name
+        );
         if !confirmed {
             url.push_str("?confirmed=false");
         }
         let response = self
             .client
             .post(url)
-            .header(reqwest::header::AUTHORIZATION, self.auth_header.clone())
+            .bearer_auth(&*self.token)
             .json(&args)
             .send()
             .await
