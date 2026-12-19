@@ -11,6 +11,17 @@ pub struct Instance {
     pub issuer: String,
 }
 
+/// Private transport for service documents larger than one HTTP request.
+/// These transient rows are never included in a backup.
+#[table(accessor = service_chunks)]
+pub struct ServiceChunk {
+    #[primary_key]
+    pub id: String,
+    pub data: String,
+    #[index(btree)]
+    pub expires_at: i64,
+}
+
 #[table(accessor = accounts)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

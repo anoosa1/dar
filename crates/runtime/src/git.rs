@@ -647,12 +647,14 @@ impl Repositories {
     }
 
     pub async fn call(&self, session_id: &str, operation: &str, document: Value) -> Result<Value> {
+        let text = document.to_string();
+        let document = self.db.document(&text).await?;
         self.db
             .operation(
                 "service_git",
                 operation,
                 &READ_OPERATIONS,
-                json!([session_id, operation, document.to_string()]),
+                json!([session_id, operation, document]),
             )
             .await
     }
@@ -1446,7 +1448,9 @@ impl BatchReader {
             .read_exact(&mut data)
             .await
             .map_err(|_| Self::broken())?;
-        data.pop();
+        if data.pop() != Some(b'\n') {
+            return Err(Self::broken());
+        }
         Ok(data)
     }
 }
@@ -1873,6 +1877,10 @@ async fn receive_pack(
             name: name.into(),
         });
     }
+    let kind = [(
+        header::CONTENT_TYPE,
+        "application/x-git-receive-pack-result",
+    )];
     let side_band = capabilities.contains("side-band-64k");
     let report = capabilities.contains("report-status");
     let atomic = capabilities.contains("atomic");
@@ -1881,6 +1889,10 @@ async fn receive_pack(
         let _guard = repos.lock(folder_id).await;
         let state = repos.resolve_locked(session_id, folder_id, None).await?;
         state.check_write()?;
+        // Git probes chunked HTTP with a lone flush before sending a large pack.
+        if commands.is_empty() {
+            return Ok((kind, Body::empty()).into_response());
+        }
         if state.storage == Storage::Native {
             // No tip is used during unpack. Compare the full map under the
             // publication lock once the client has finished sending the pack.
@@ -2023,10 +2035,6 @@ async fn receive_pack(
         out.extend_from_slice(FLUSH);
         out
     };
-    let kind = [(
-        header::CONTENT_TYPE,
-        "application/x-git-receive-pack-result",
-    )];
     if !(side_band && report) {
         return Ok((kind, apply.await).into_response());
     }
@@ -2091,22 +2099,22 @@ struct ParsedCommit {
     changes: Vec<Change>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Change {
     path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     previous_path: String,
     kind: &'static str,
+    #[serde(skip_serializing_if = "String::is_empty")]
     mode: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     previous_mode: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     blob: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     previous_blob: String,
     media_type: String,
-}
-
-impl Change {
-    fn json(&self) -> Value {
-        json!({ "path": self.path, "previousPath": self.previous_path, "kind": self.kind, "mode": self.mode, "previousMode": self.previous_mode, "blob": self.blob, "previousBlob": self.previous_blob, "mediaType": self.media_type })
-    }
 }
 
 fn mode_of(value: &str) -> String {
@@ -2662,62 +2670,54 @@ async fn apply_push(
         tokio::spawn(async move {
             let _ = stdin.write_all(input.as_bytes()).await;
         });
-        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
-        for (sha, upload_id) in &uploads {
-            let size = sizes.get(sha).copied().unwrap_or(0);
-            let header = {
-                let mut batch = BatchReader { reader };
+        let mut batch = BatchReader {
+            reader: BufReader::new(child.stdout.take().expect("stdout")),
+        };
+        // Let small blobs flush concurrently, with at most 8 MiB of buffered
+        // content per push. Larger files still stream straight from Git.
+        for group in uploads.chunks(32) {
+            let mut writes = Vec::new();
+            for (sha, upload_id) in group {
+                let size = sizes[sha];
                 let header = batch.header().await?;
-                reader = batch.reader;
-                header
-            };
-            if header.sha != *sha || header.size as u64 != size {
-                return Err(AppError::with(
-                    "gitFailed",
-                    502,
-                    "Git could not read the push.",
-                ));
-            }
-            let mut sample: Option<Vec<u8>> = None;
-            let digest = {
-                let source = stream::unfold(
-                    (&mut reader, size, &mut sample),
-                    |(r, left, sample)| async move {
-                        if left == 0 {
-                            return None;
-                        }
-                        let mut buffer = vec![0u8; left.min(64 * 1024) as usize];
-                        match r.read(&mut buffer).await {
-                            Ok(0) | Err(_) => {
-                                Some((Err(io::Error::other("short")), (r, 0, sample)))
-                            }
-                            Ok(n) => {
-                                buffer.truncate(n);
-                                if sample.is_none() {
-                                    *sample = Some(buffer[..n.min(8192)].to_vec());
+                if header.kind != "blob" || header.sha != *sha || header.size as u64 != size {
+                    return Err(BatchReader::broken());
+                }
+                let metadata = move |digest: String| json!({ "sha": sha, "size": size, "uploadId": upload_id, "digest": digest });
+                if size <= 256 * 1024 {
+                    let data = batch.read(header.size).await?;
+                    let sample = &data[..data.len().min(8192)];
+                    text.insert(sha.clone(), !sample.is_empty() && utf8_sample(sample));
+                    writes.push(async move { runtime.blobs.store_bytes(data).await.map(metadata) });
+                } else {
+                    let mut plain = None;
+                    let source =
+                        ReaderStream::with_capacity((&mut batch.reader).take(size), 64 * 1024)
+                            .inspect(|chunk| {
+                                if plain.is_none()
+                                    && let Ok(bytes) = chunk
+                                {
+                                    plain = Some(utf8_sample(&bytes[..bytes.len().min(8192)]));
                                 }
-                                Some((Ok(Bytes::from(buffer)), (r, left - n as u64, sample)))
-                            }
-                        }
-                    },
-                );
-                runtime.blobs.receive(Box::pin(source), size).await?
-            };
-            let mut newline = [0u8; 1];
-            reader
-                .read_exact(&mut newline)
-                .await
-                .map_err(|_| BatchReader::broken())?;
-            // UTF-8 at the start (cut at a character boundary) makes an unknown extension plain text.
-            text.insert(sha.clone(), sample.as_ref().is_some_and(|s| utf8_sample(s)));
-            stored
-                .push(json!({ "sha": sha, "size": size, "uploadId": upload_id, "digest": digest }));
+                            });
+                    let digest = runtime.blobs.receive(source, size).await?;
+                    if batch.reader.read_u8().await.ok() != Some(b'\n') {
+                        return Err(BatchReader::broken());
+                    }
+                    text.insert(sha.clone(), plain.unwrap_or(false));
+                    stored.push(metadata(digest));
+                }
+            }
+            // Finish every write (including its temporary-file cleanup) on error.
+            for result in futures_util::future::join_all(writes).await {
+                stored.push(result?);
+            }
         }
     }
     // By extension; else plain text for UTF-8 content; else (""), the type stored content already has.
-    let typed = |change: &Change| -> Value {
+    let typed = |change: &Change| -> Change {
         if change.kind == "deleted" {
-            return change.json();
+            return change.clone();
         }
         let guess = media_type_of(&change.path);
         let media = if guess != "application/octet-stream" {
@@ -2731,7 +2731,6 @@ async fn apply_push(
             media_type: media.into(),
             ..change.clone()
         }
-        .json()
     };
     let mut document = json!({
         "folderId": folder_id,

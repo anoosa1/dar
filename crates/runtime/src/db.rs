@@ -75,6 +75,26 @@ impl Database {
         self.invoke(function, args, false).await
     }
 
+    /// SpacetimeDB caps HTTP bodies at 2 MiB. A JSON document passed as a
+    /// string can double in size when escaped. Only Git and restore accept
+    /// chunk references, which the module consumes in their final transaction.
+    pub async fn document<'a>(&self, mut text: &'a str) -> Result<std::borrow::Cow<'a, str>> {
+        const CHUNK: usize = 1000 * 1024;
+        if text.len() <= CHUNK {
+            return Ok(std::borrow::Cow::Borrowed(text));
+        }
+        let mut ids = Vec::new();
+        while !text.is_empty() {
+            let (part, rest) = text.split_at(text.floor_char_boundary(CHUNK));
+            let id = crate::auth::uuid();
+            self.call("service_stage_chunk", serde_json::json!([id, part]))
+                .await?;
+            ids.push(id);
+            text = rest;
+        }
+        Ok(std::borrow::Cow::Owned(format!("@{}", ids.join(","))))
+    }
+
     /// `read` for operations in `reads`, otherwise `call` (`database.ts` `operation`).
     pub async fn operation(
         &self,
@@ -102,6 +122,9 @@ impl Database {
             .send()
             .await
             .map_err(|_| coded(""))?;
+        if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            return Err(coded("operationTooLarge"));
+        }
         let ok = response.status().is_success();
         let body = response.bytes().await.map_err(|_| coded(""))?;
         if !ok {

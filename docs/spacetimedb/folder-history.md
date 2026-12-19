@@ -92,6 +92,10 @@ an app password: Files read access clones and fetches, Files write access pushes
   kept without changing the folder; force pushes and deletions work. Their content
   belongs to no file and counts against the quota until nothing reaches it.
   `refs/heads/agent/*` belongs to Agent.
+- **Large pushes and restores** use private, temporary chunks for metadata that
+  could exceed SpacetimeDB's 2 MiB HTTP limit. The service consumes them in the
+  transaction that applies the full document. Backups exclude these chunks.
+  Maintenance removes abandoned chunks after an hour.
 - **Kept from Git:** executable files and symbolic links keep their Git modes in
   history; in Files a link is a regular file holding its target.
 - **Refused:** submodules, names Dar cannot keep (a backslash, case-only

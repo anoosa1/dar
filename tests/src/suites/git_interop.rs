@@ -10,8 +10,93 @@ use std::time::Duration;
 
 pub const SUITE: Suite = Suite {
     name: "git-interop",
-    cases: &[case!(git_interop_and_web_merges, 600)],
+    cases: &[
+        case!(git_interop_and_web_merges, 600),
+        case!(large_push_and_restore, 180),
+    ],
 };
+
+async fn large_push_and_restore(t: &Ctx) -> Result<()> {
+    let work = t.temp("dar-git-large")?;
+    let source = Instance::isolated(&work, "dar-large", InstanceConfig::default(), true).await?;
+    session::setup_admin(&source.base).await?;
+    let owner = login(&source.base).await?;
+    let connection = owner.connect().await?;
+    let id = uuid();
+    reducer(|done| {
+        connection
+            .reducers
+            .create_folder_then(id.clone(), String::new(), "Large".into(), done)
+    })
+    .await?;
+    drop(connection);
+    owner
+        .post(
+            &format!("/api/v1/files/history/{id}"),
+            &json!({"action":"track"}),
+        )
+        .await?
+        .expect(200)?;
+    let path = format!("/dav/git/{id}.git");
+    let secret = create_app_password(&owner, "Large", "write").await?;
+    let git = |secret: &str, args: &[&str], input: Option<&str>| {
+        run_git(
+            &work,
+            &work,
+            "Ada",
+            "ada@example.com",
+            "admin",
+            secret,
+            args,
+            true,
+            input,
+        )
+    };
+    // Highly compressible commits keep the pack small while their raw objects
+    // take more than 2 MiB in both the push document and the backup.
+    git(&secret, &["init", "-q", "-b", "main"], None)?;
+    let message = "large commit 🚀\n".repeat(12000);
+    for i in 0..8 {
+        std::fs::write(work.join("file.txt"), format!("{i}\n"))?;
+        git(&secret, &["add", "file.txt"], None)?;
+        git(&secret, &["commit", "-q", "-F", "-"], Some(&message))?;
+    }
+    let tip = git(&secret, &["rev-parse", "main"], None)?.out;
+    git(&secret, &["push", &source.url(&path), "main"], None)?;
+    let db = source.database()?;
+    let backup = work.join("backup");
+    support::backup(&db, source.root(), &backup)?;
+    assert!(backup.join("snapshot.json").metadata()?.len() > 2 * 1024 * 1024);
+    source.close().await;
+
+    let port = dar_acceptance::stack::free_port()?;
+    let database_name = format!("dar-restored-{}", &uuid()[..8]);
+    instance::publish_module(&database_name, &format!("http://127.0.0.1:{port}"))?;
+    let target = Database::new(&db.url, &database_name, &db.token_file)?;
+    let root = work.join("restored");
+    support::restore(&target, &backup, &root)?;
+    let restored = Instance::start(InstanceConfig {
+        port,
+        database_name,
+        root,
+        ..Default::default()
+    })
+    .await?;
+    let reader = login(&restored.base).await?;
+    let secret = create_app_password(&reader, "After restore", "read").await?;
+    git(
+        &secret,
+        &["clone", "-q", "--bare", &restored.url(&path), "back.git"],
+        None,
+    )?;
+    assert_eq!(
+        git(&secret, &["-C", "back.git", "rev-parse", "main"], None)?.out,
+        tip
+    );
+    git(&secret, &["-C", "back.git", "fsck", "--full"], None)?;
+    restored.close().await;
+    Ok(())
+}
 
 pub async fn git_interop_and_web_merges(t: &Ctx) -> Result<()> {
     let fixture = t.fixture().await?;

@@ -336,7 +336,8 @@ async fn restore(db: &Database, source: &Path, root: &Path) -> Outcome {
     }
     sync_directory(&root.join("blobs")).map_err(|e| e.to_string())?;
     sync_directory(&secrets).map_err(|e| e.to_string())?;
-    call(db, "service_restore", json!([text])).await?;
+    let document = db.document(&text).await.map_err(|e| e.to_string())?;
+    call(db, "service_restore", json!([document])).await?;
     if format == "dar-backup-v16"
         && snapshot["gitArchives"]
             .as_array()

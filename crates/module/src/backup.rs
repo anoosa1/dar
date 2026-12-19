@@ -2,6 +2,7 @@
 //! collection, checksums, the blob migration), backups, exports and restores, sessions, the
 //! personal profile, identity administration and connected applications.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 
@@ -51,6 +52,49 @@ fn object(text: &str, max: usize) -> Res<Doc> {
 
 fn parse(text: &str) -> Res<Value> {
     serde_json::from_str(text).map_err(|_| "invalidInput".to_owned())
+}
+
+/// Only the service can stage data. A chunk alone never updates files, refs or accounts.
+#[spacetimedb::reducer]
+pub fn service_stage_chunk(ctx: &ReducerContext, id: String, data: String) -> Res<()> {
+    service(ctx)?;
+    crate::opaque_id(&id)?;
+    if data.is_empty() || data.len() > 1024 * 1024 {
+        return fail("invalidInput");
+    }
+    ctx.db
+        .service_chunks()
+        .try_insert(ServiceChunk {
+            id,
+            data,
+            expires_at: now(ctx) as i64 + 3_600_000,
+        })
+        .map_err(|_| "conflict".to_owned())?;
+    Ok(())
+}
+
+/// A JSON document or an ordered list of one-use chunk IDs. Consume the
+/// chunks in the same transaction that validates and applies the document.
+fn service_document<'a>(ctx: &ReducerContext, input: &'a str) -> Res<Cow<'a, str>> {
+    let Some(ids) = input.strip_prefix('@') else {
+        return Ok(Cow::Borrowed(input));
+    };
+    let chunks = ctx.db.service_chunks();
+    let mut text = String::new();
+    let at = now(ctx) as i64;
+    for id in ids.split(',') {
+        crate::opaque_id(id)?;
+        let Some(chunk) = chunks
+            .id()
+            .find(id.to_owned())
+            .filter(|row| row.expires_at > at)
+        else {
+            return fail("contentUnavailable");
+        };
+        text.push_str(&chunk.data);
+        chunks.id().delete(chunk.id);
+    }
+    Ok(Cow::Owned(text))
 }
 
 pub fn is_legacy_blob_id(value: &str) -> bool {
@@ -149,7 +193,7 @@ pub fn service_git(
         }) {
             return fail("forbidden");
         }
-        let p = object(&document, 64 * 1024 * 1024)?;
+        let p = object(&service_document(tx, &document)?, 64 * 1024 * 1024)?;
         let files = HistoryFiles {
             user_id: &user.id,
             unlock: Unlock::Session(&sessionId),
@@ -265,6 +309,8 @@ pub fn service_maintenance(ctx: &mut ProcedureContext) -> String {
     run_json(ctx, |tx| {
         service(tx)?;
         let at = now(tx);
+        // A disconnected client or a rejected transaction can leave staged chunks.
+        tx.db.service_chunks().expires_at().delete(..=at as i64);
         // Transfers end an hour after they begin: unfinished ones give back their reserved quota.
         let mut expired = 0;
         let upper = format!("{:016}", at as i64);
@@ -794,7 +840,7 @@ pub fn service_restore(ctx: &ReducerContext, snapshot: String) -> Res<()> {
     if ctx.db.accounts().count() != 0 || ctx.db.file_entries().count() != 0 {
         return fail("conflict");
     }
-    let value = parse(&snapshot)?;
+    let value = parse(&service_document(ctx, &snapshot)?)?;
     let format = value
         .get("format")
         .and_then(Value::as_str)
