@@ -778,6 +778,54 @@ fn a_backup_brings_back_titles_progress_lists_and_corrections() {
 }
 
 #[test]
+fn whole_backups_from_before_and_after_media_restore() {
+    let test = accounts();
+    let id = file(&test, OWNER, "videos/movies/A/A.mkv");
+    let job = scan(&test).remove(0);
+    store(&test, &job, movie("A", 2001));
+    media(
+        &test,
+        OWNER,
+        "videos",
+        "saveState",
+        json!({ "id": id, "position": 300, "at": 10 }),
+    )
+    .unwrap();
+    let backup = call(&test, |ctx| {
+        crate::backup::service_backup(ctx, "99999999-9999-4999-8999-999999999999".into())
+    })
+    .unwrap();
+    assert_eq!(backup["format"], "dar-backup-v17");
+    for before in [false, true] {
+        let mut backup = backup.clone();
+        if before {
+            backup["format"] = json!("dar-backup-v16");
+            backup.as_object_mut().unwrap().remove("media");
+        }
+        let new = setup();
+        tx(&new, |ctx| {
+            crate::backup::service_restore(ctx, backup.to_string())
+        })
+        .unwrap();
+        // Either way the files are read again; a place in one comes only from a newer backup.
+        let jobs = scan(&new);
+        assert_eq!(jobs.len(), 1);
+        store(&new, &jobs[0], movie("A", 2001));
+        let item = tx(&new, |ctx| {
+            Ok(ctx
+                .db
+                .media_states()
+                .iter()
+                .map(|s| s.position)
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+        assert_eq!(item, if before { vec![] } else { vec![300.0] });
+        assert!(scan(&new).is_empty());
+    }
+}
+
+#[test]
 fn names_sort_without_articles_and_by_number() {
     use index::{plain, sort_text};
     assert_eq!(plain("  Amélie: The Movie! "), "amelie the movie");
