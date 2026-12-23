@@ -570,9 +570,13 @@ pub async fn folders_toggles_and_backups(t: &Ctx) -> Result<()> {
         }
     };
     assert_eq!(put("../up").await?.status, 400);
-    let before = read(&session, "videos/overview").await?["files"]
-        .as_u64()
-        .context("files")?;
+    // What the other cases changed is indexed first.
+    let mut before = json!({ "indexing": true });
+    while before["indexing"] == true {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        before = read(&session, "videos/overview").await?;
+    }
+    let before = before["files"].as_u64().context("files")?;
     put("elsewhere").await?.expect(200)?;
     indexed(&session, "videos", before - 1).await?;
     put("videos/home").await?.expect(200)?;

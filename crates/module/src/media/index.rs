@@ -252,8 +252,8 @@ pub fn scan(ctx: &ReducerContext, p: &Doc) -> Res<Value> {
     if !on.contains(&true) {
         return Ok(json!({ "jobs": [], "done": true }));
     }
+    let full = p.get("full").and_then(Value::as_bool).unwrap_or(false);
     if cursor.is_empty() && sweep.is_empty() {
-        let full = p.get("full").and_then(Value::as_bool).unwrap_or(false);
         if !full && mark(ctx, "dirty").is_empty() {
             // The jobs of the last pass are done, or this would not be asked again.
             if mark(ctx, "scan") == "busy" {
@@ -263,6 +263,9 @@ pub fn scan(ctx: &ReducerContext, p: &Doc) -> Res<Value> {
         }
         // A change made from here on asks for another pass.
         put_mark(ctx, "dirty", "");
+    } else if full {
+        // This pass may be past what changed.
+        put_mark(ctx, "dirty", "1");
     }
     let places = Places::new(ctx, "");
     let mut sidecars = Sidecars {
