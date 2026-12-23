@@ -136,6 +136,13 @@ in {
     stateDirectory = lib.mkOption { type = lib.types.strMatching "[a-zA-Z0-9_-]+"; default = "dar"; description = "Private systemd-managed directory below /var/lib."; };
     configureNginx = lib.mkEnableOption "an HTTPS nginx proxy with ACME and restricted database WebSocket routing";
     openFirewall = lib.mkOption { type = lib.types.bool; default = cfg.configureNginx; description = "Open 80/443 for nginx. Internal ports stay private."; };
+    media = {
+      cacheGigabytes = lib.mkOption { type = lib.types.ints.between 1 100000; default = 10; description = "Room for converted video, previews and pictures in media-cache. The oldest go first; nothing in it is backed up."; };
+      conversions = lib.mkOption { type = lib.types.ints.between 1 64; default = 2; description = "Videos converted at once across the instance. One account gets at most half of them, rounded up."; };
+      gpu = lib.mkOption { type = lib.types.nullOr (lib.types.strMatching "nvidia|/dev/dri/renderD[0-9]+"); default = null; example = "/dev/dri/renderD128"; description = "GPU for video conversion: a render device for AMD and Intel (VAAPI), or \"nvidia\" with NVIDIA's driver (NVENC). Gives the service access to that device only; without it the processor converts, up to 1080p."; };
+      tmdbKeyFile = lib.mkOption { type = lib.types.nullOr lib.types.path; default = null; example = "/run/secrets/tmdb"; description = "File with a TMDB API key or read token, to look up movies and series. Their names are sent to themoviedb.org. TMDB allows non-commercial use only."; };
+      musicbrainzContact = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; example = "admin@example.com"; description = "Address sent to MusicBrainz with each request, as its rules ask. Setting it turns on looking up albums and covers; album and artist names are sent to musicbrainz.org and coverartarchive.org."; };
+    };
     torrents = {
       enable = lib.mkOption { type = lib.types.bool; default = true; description = "Run the Torrents engine. Off: no BitTorrent networking at all; people still see their torrents."; };
       listenPort = lib.mkOption { type = lib.types.port; default = 51413; description = "Incoming BitTorrent peer port (TCP and uTP). Further account sessions use ephemeral ports while it is held."; };
@@ -193,6 +200,16 @@ in {
         // lib.optionalAttrs (cfg.agent.enable && cfg.agent.package != null) { DAR_CODEX_FILE = toString codexFile; }
         // lib.optionalAttrs (cfg.agent.enable && claude.package != null) { DAR_CLAUDE_FILE = toString claudeFile; }
         // { DAR_TORRENTS_ENABLE = if cfg.torrents.enable then "1" else "0"; }
+        // {
+          DAR_MEDIA_CACHE_GB = toString cfg.media.cacheGigabytes;
+          DAR_MEDIA_CONVERSIONS = toString cfg.media.conversions;
+        } // lib.optionalAttrs (cfg.media.gpu != null) {
+          DAR_MEDIA_GPU = cfg.media.gpu;
+          LIBVA_DRIVERS_PATH = "/run/opengl-driver/lib/dri";
+          # Where ffmpeg finds NVIDIA's encoder, which comes with the driver.
+          LD_LIBRARY_PATH = lib.mkIf (cfg.media.gpu == "nvidia") "/run/opengl-driver/lib";
+        } // lib.optionalAttrs (cfg.media.tmdbKeyFile != null) { DAR_MEDIA_TMDB_KEY_FILE = "/run/credentials/dar.service/tmdb"; }
+        // lib.optionalAttrs (cfg.media.musicbrainzContact != null) { DAR_MEDIA_MUSICBRAINZ_CONTACT = cfg.media.musicbrainzContact; }
         // lib.optionalAttrs cfg.desktopSocket { DAR_DESKTOP_SOCKET = "/run/dar-desktop/files"; }
         // lib.optionalAttrs cfg.torrents.enable ({
           DAR_TORRENTS_LISTEN_PORT = toString cfg.torrents.listenPort;
@@ -209,13 +226,21 @@ in {
         LoadCredential = lib.mapAttrsToList (id: client: "oidc-${id}:${client.secretFile}")
           (lib.filterAttrs (_: client: client.secretFile != null) cfg.oidc.clients)
           ++ lib.mapAttrsToList (id: p: "mail-${id}:${p.oauth.clientSecretFile}")
-          (lib.filterAttrs (_: p: p.auth == "oauth" && p.oauth.clientSecretFile != null) cfg.mail.providers);
+          (lib.filterAttrs (_: p: p.auth == "oauth" && p.oauth.clientSecretFile != null) cfg.mail.providers)
+          ++ lib.optional (cfg.media.tmdbKeyFile != null) "tmdb:${cfg.media.tmdbKeyFile}";
         StateDirectory = cfg.stateDirectory; StateDirectoryMode = "0700";
         RuntimeDirectory = lib.optional cfg.desktopSocket "dar-desktop";
         WorkingDirectory = "/var/lib/${cfg.stateDirectory}";
         UMask = "0077"; Restart = "on-failure"; RestartSec = 3;
         TimeoutStopSec = 30; KillMode = "mixed";
-        NoNewPrivileges = true; PrivateTmp = true; PrivateDevices = true;
+        NoNewPrivileges = true; PrivateTmp = true;
+        # The GPU is the only device the service may open; PrivateDevices would hide it.
+        PrivateDevices = cfg.media.gpu == null;
+        DevicePolicy = "closed"; DeviceAllow =
+          if cfg.media.gpu == null then [ ]
+          else if cfg.media.gpu == "nvidia" then [ "char-nvidia* rw" ]
+          else [ "${cfg.media.gpu} rw" ];
+        SupplementaryGroups = lib.optional (cfg.media.gpu != null && cfg.media.gpu != "nvidia") "render";
         ProtectSystem = "strict"; ProtectHome = true;
         # Its locked /proc submounts prevent bubblewrap from mounting a fresh
         # procfs in its user namespace. Codex itself denies /proc and /sys to tools.
@@ -227,13 +252,16 @@ in {
         RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ] ++ lib.optional cfg.agent.enable "AF_NETLINK";
         ReadWritePaths = [ "/var/lib/${cfg.stateDirectory}" ] ++ lib.optional (cfg.agent.enable && cfg.agent.package != null) cfg.agent.home
           ++ lib.optional (cfg.agent.enable && claude.package != null) claude.home; LimitNOFILE = 65536;
-        TasksMax = lib.mkIf cfg.agent.enable 256; MemoryMax = lib.mkIf cfg.agent.enable "2G";
+        TasksMax = lib.mkIf cfg.agent.enable 512; MemoryMax = lib.mkIf cfg.agent.enable "${toString (2 + cfg.media.conversions)}G";
+        # A video conversion that runs out of memory fails alone (the runtime marks it to go first).
+        OOMPolicy = "continue";
       } // lib.optionalAttrs (cfg.torrents.enable && cfg.torrents.bindInterface != null) {
         # SO_BINDTODEVICE (peer traffic bound to a VPN interface) needs CAP_NET_RAW. Ambient
         # capabilities are raised at exec, so they hold under NoNewPrivileges.
         AmbientCapabilities = [ "CAP_NET_RAW" ]; CapabilityBoundingSet = [ "CAP_NET_RAW" ];
       };
     };
+    hardware.graphics.enable = lib.mkIf (cfg.media.gpu != null) (lib.mkDefault true);
     # SpacetimeDB fetches signing keys through the canonical HTTPS issuer.
     # Use the colocated TLS proxy even when the host cannot reach its public IP.
     networking.hosts."127.0.0.1" = lib.mkIf cfg.configureNginx [ host ];

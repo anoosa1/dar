@@ -77,8 +77,11 @@ impl MediaConfig {
         let gpu = std::env::var("DAR_MEDIA_GPU")
             .ok()
             .filter(|v| !v.is_empty());
-        if gpu.as_ref().is_some_and(|d| !d.starts_with("/dev/dri/")) {
-            return Err("DAR_MEDIA_GPU must be a device below /dev/dri.".into());
+        if gpu
+            .as_ref()
+            .is_some_and(|d| d != "nvidia" && !d.starts_with("/dev/dri/"))
+        {
+            return Err("DAR_MEDIA_GPU must be a device below /dev/dri, or nvidia.".into());
         }
         let set = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         let tmdb = match set("DAR_MEDIA_TMDB_KEY_FILE") {

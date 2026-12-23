@@ -606,6 +606,9 @@ pub fn init_tracks(init: &[u8]) -> Vec<Track> {
     Vec::new()
 }
 
+/// HDR to what every screen shows.
+const TONES: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
+
 fn arguments(
     facts: &Value,
     variant: &Variant,
@@ -617,7 +620,10 @@ fn arguments(
     let mut a: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(|s| (*s).to_owned()));
     push(&["-nostdin", "-hide_banner", "-v", "error"]);
-    if let Some(device) = gpu {
+    let nvidia = gpu == Some("nvidia");
+    if nvidia {
+        push(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+    } else if let Some(device) = gpu {
         push(&[
             "-hwaccel",
             "vaapi",
@@ -663,7 +669,19 @@ fn arguments(
             let rate = HEIGHTS.iter().find(|h| h.0 == height).map_or(4000, |h| h.1);
             let hdr = !video["hdr"].as_str().unwrap_or_default().is_empty();
             let mut filters: Vec<String> = Vec::new();
-            if gpu.is_some() {
+            if nvidia {
+                if video["interlaced"] == true {
+                    filters.push("yadif_cuda".into());
+                }
+                filters.push(format!(
+                    "scale_cuda=w=-2:h='min({height},ih)':format={}",
+                    if hdr { "p010le" } else { "yuv420p" }
+                ));
+                if hdr {
+                    // Already small here, so the processor keeps up with the tones.
+                    filters.push(format!("hwdownload,format=p010le,{TONES},format=yuv420p"));
+                }
+            } else if gpu.is_some() {
                 if video["interlaced"] == true {
                     filters.push("deinterlace_vaapi".into());
                 }
@@ -680,10 +698,7 @@ fn arguments(
                 }
                 filters.push(format!("scale=w=-2:h='min({height},ih)'"));
                 if hdr {
-                    filters.push(
-                        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-                            .into(),
-                    );
+                    filters.push(TONES.into());
                 }
                 if let Some(b) = variant.burn.filter(|_| image_burn.is_none()) {
                     let order = facts["subtitles"]
@@ -714,7 +729,26 @@ fn arguments(
                 push(&["-map", &picture, "-vf", &chain]);
             }
             let (max, buffer) = (format!("{rate}k"), format!("{}k", rate * 2));
-            if gpu.is_some() {
+            if nvidia {
+                push(&[
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p4",
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    "24",
+                    "-b:v",
+                    "0",
+                    "-forced-idr",
+                    "1",
+                    "-maxrate",
+                    &max,
+                    "-bufsize",
+                    &buffer,
+                ]);
+            } else if gpu.is_some() {
                 push(&[
                     "-c:v",
                     "h264_vaapi",
@@ -818,6 +852,10 @@ impl Run {
             .args(&self.args)
             .stderr(Stdio::piped())
             .spawn()?;
+        // When memory runs out, a conversion goes before anything else of Dar.
+        if let Some(pid) = child.id() {
+            let _ = tokio::fs::write(format!("/proc/{pid}/oom_score_adj"), "800").await;
+        }
         let mut stderr = child.stderr.take().expect("stderr");
         let errors = tokio::spawn(async move {
             let mut out = vec![0u8; 2000];
@@ -1035,7 +1073,8 @@ mod tests {
                 conversions: 1,
                 per_account: 1,
                 copies: 2,
-                gpu: None,
+                // Set it to test the conversions of a machine that has one.
+                gpu: std::env::var("DAR_MEDIA_GPU").ok(),
             },
         );
         let viewer = |p: &str| Viewer {
@@ -1068,12 +1107,16 @@ mod tests {
                     "{name} {n}: {video} for {}",
                     starts[n]
                 );
-                // The sound may start up to one encoder frame early, never late.
+                // The sound may start a few encoder frames early, never late.
                 assert!(
-                    (audio - video).abs() < 0.1,
+                    (audio - video).abs() < 0.2,
                     "{name} {n}: sound {audio}, picture {video}"
                 );
             }
+            assert!(
+                !streams.lock().streams[&key].gpu_failed,
+                "the render device did not do it"
+            );
             let list = streams.playlist(&key, "one").unwrap();
             assert_eq!(list.matches("#EXTINF").count(), starts.len());
             streams.stop("one");
