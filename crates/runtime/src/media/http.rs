@@ -47,14 +47,14 @@ fn preparing() -> Response {
     r
 }
 
-struct Request<'a> {
-    media: &'a MediaRuntime,
-    app: &'static str,
-    method: &'a Method,
-    query: &'a HashMap<String, String>,
-    headers: &'a HeaderMap,
-    session: &'a str,
-    account: &'a str,
+pub(super) struct Request<'a> {
+    pub(super) media: &'a MediaRuntime,
+    pub(super) app: &'static str,
+    pub(super) method: &'a Method,
+    pub(super) query: &'a HashMap<String, String>,
+    pub(super) headers: &'a HeaderMap,
+    pub(super) session: &'a str,
+    pub(super) account: &'a str,
 }
 
 impl MediaRuntime {
@@ -114,7 +114,7 @@ impl Request<'_> {
     }
 
     /// A title's or file's picture in the size asked for.
-    async fn picture(&self, id: &str, kind: &str) -> Result<Response> {
+    pub(super) async fn picture(&self, id: &str, kind: &str) -> Result<Response> {
         let art = self.call("art", json!({ "id": id, "kind": kind })).await?;
         let width = match self.query.get("size").map(String::as_str) {
             Some("small") => 200,
@@ -432,7 +432,13 @@ impl Request<'_> {
         if let Some(kind) = kind.filter(|_| !self.query.contains_key("aac")) {
             return self.send(&source, kind, blob).await;
         }
-        match self.media.inner.assets.sound(blob, &source).await {
+        match self
+            .media
+            .inner
+            .assets
+            .sound(blob, &source, "m4a", 256)
+            .await
+        {
             None => Ok(preparing()),
             Some(None) => Err(AppError::with(
                 "conversionFailed",
@@ -443,7 +449,62 @@ impl Request<'_> {
         }
     }
 
+    /// An audio file for an app that plays most formats: the file, or `format` when it asks for
+    /// one or for less than the file has.
+    pub(super) async fn sound_for_app(
+        &self,
+        id: &str,
+        format: Option<&str>,
+        most: u32,
+    ) -> Result<Response> {
+        let file = self.media.file(self.session, self.app, id).await?;
+        let (facts, blob) = (&file["facts"], file["blobId"].as_str().unwrap_or_default());
+        let source = self.media.blob(&file)?;
+        let own = facts["bitrate"].as_f64().unwrap_or(0.0) / 1000.0;
+        let held = match facts["container"].as_str().unwrap_or_default() {
+            "mp4" | "mov" | "aac" => "m4a",
+            "ogg" => "opus",
+            other => other,
+        };
+        let less = most > 0 && own > f64::from(most) * 1.05;
+        if !less && format.is_none_or(|f| f == held) {
+            let kind = play::mime(facts, file["name"].as_str().unwrap_or_default());
+            return self.send(&source, kind, blob).await;
+        }
+        let format = format.unwrap_or("mp3");
+        let kbps = [64, 96, 128, 160, 192, 256, 320]
+            .into_iter()
+            .rfind(|k| most == 0 && *k <= 256 || *k <= most)
+            .unwrap_or(64);
+        let mime = match format {
+            "mp3" => "audio/mpeg",
+            "opus" => "audio/ogg",
+            _ => "audio/mp4",
+        };
+        // Apps wait for sound rather than ask again. An audiobook can take minutes.
+        for _ in 0..15 {
+            let assets = &self.media.inner.assets;
+            match assets.sound(blob, &source, format, kbps).await {
+                None => {}
+                Some(None) => break,
+                Some(Some(path)) => {
+                    let tag = format!("{blob}-{kbps}-{format}");
+                    return self.send(&path, mime, &tag).await;
+                }
+            }
+        }
+        Err(AppError::with(
+            "conversionFailed",
+            502,
+            "This file could not be converted for playback.",
+        ))
+    }
+
     async fn lyrics(&self, id: &str) -> Result<Response> {
+        ok(self.lyrics_of(id).await?)
+    }
+
+    pub(super) async fn lyrics_of(&self, id: &str) -> Result<Value> {
         let file = self.media.file(self.session, self.app, id).await?;
         let mut text = String::new();
         if let Some(side) = file["identity"]["lyrics"][0]["fileId"].as_str()
@@ -461,7 +522,7 @@ impl Request<'_> {
                 .unwrap_or_default()
                 .to_owned();
         }
-        ok(read_lyrics(&text))
+        Ok(read_lyrics(&text))
     }
 }
 

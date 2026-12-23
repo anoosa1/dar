@@ -9,7 +9,7 @@ use wasm_bindgen::JsCast;
 use crate::api::{self, BrowserSession};
 use crate::dates::{local_date, local_date_time};
 
-const PASSWORD_APPS: [&str; 5] = ["files", "contacts", "calendar", "news", "photos"];
+const PASSWORD_APPS: [&str; 6] = ["files", "contacts", "calendar", "news", "photos", "audio"];
 
 fn app_label(app: &str) -> &'static str {
     match app {
@@ -18,6 +18,7 @@ fn app_label(app: &str) -> &'static str {
         "calendar" => "Calendar",
         "news" => "News",
         "photos" => "Photos",
+        "audio" => "Audio",
         _ => "",
     }
 }
@@ -120,6 +121,8 @@ struct NewSecret {
     news_url: Option<String>,
     #[serde(default)]
     immich_url: Option<String>,
+    #[serde(default)]
+    music_url: Option<String>,
 }
 
 fn select_input(event: web_sys::FocusEvent) {
@@ -353,6 +356,7 @@ pub fn AccountSecurity(session: BrowserSession, on_signed_out: Callback<()>) -> 
                     let files_dav = s.files_dav_url.filter(|u| !u.is_empty() && u != &s.dav_url);
                     let news_url = s.news_url.filter(|u| !u.is_empty());
                     let immich_url = s.immich_url.filter(|u| !u.is_empty());
+                    let music_url = s.music_url.filter(|u| !u.is_empty());
                     view! {
                         <section class="new-credential">
                             <label>"App password"<input readonly=true value=s.secret on:focus=select_input/></label>
@@ -360,6 +364,7 @@ pub fn AccountSecurity(session: BrowserSession, on_signed_out: Callback<()>) -> 
                             {files_dav.map(|u| view! { <label>"Files WebDAV address"<input readonly=true value=u on:focus=select_input/></label> })}
                             {news_url.map(|u| view! { <label>"News server address (Nextcloud News apps)"<input readonly=true value=u on:focus=select_input/></label> })}
                             {immich_url.map(|u| view! { <label>"Immich app server URL (use Sign in with Dar, or your email and this password)"<input readonly=true value=u on:focus=select_input/></label> })}
+                            {music_url.map(|u| view! { <label>"Music app server address (OpenSubsonic; use an API key or a plain password)"<input readonly=true value=u on:focus=select_input/></label> })}
                             <p class="muted small">"Username: "{username.get_value()}". Save the password now; it won\u{2019}t be shown again."</p>
                             <button class="text-button" on:click=move |_| secret.set(None)>"I saved it"</button>
                         </section>

@@ -267,35 +267,48 @@ impl Assets {
         made.then_some(file)
     }
 
-    /// Sound that browsers cannot play, as AAC. `None` while it is being converted.
-    pub async fn sound(&self, blob_id: &str, source: &Path) -> Option<Option<PathBuf>> {
+    /// Sound in another format (`m4a`, `mp3` or `opus`). `None` while it is being converted.
+    pub async fn sound(
+        &self,
+        blob_id: &str,
+        source: &Path,
+        format: &str,
+        kbps: u32,
+    ) -> Option<Option<PathBuf>> {
         let Ok(dir) = self.cache.file_dir(blob_id).await else {
             return Some(None);
         };
-        let file = dir.join("sound.m4a");
+        let file = dir.join(format!("sound-{kbps}.{format}"));
         if ready(&file).await {
             return Some(Some(file));
         }
-        let (out, source) = (file.clone(), source.to_owned());
-        let mut rx = self.start(format!("{blob_id}/sound"), &self.quick, async move {
-            let partial = out.with_file_name(format!(".{}.m4a", uuid()));
+        let (out, source, format) = (file.clone(), source.to_owned(), format.to_owned());
+        let key = format!("{blob_id}/sound-{kbps}.{format}");
+        let mut rx = self.start(key, &self.quick, async move {
+            let partial = out.with_file_name(format!(".{}.{format}", uuid()));
             let mut a = args(&["-nostdin", "-v", "error"]);
             a.extend(input(&source));
             a.extend(args(&[
                 "-map",
                 "0:a:0",
                 "-c:a",
-                "aac",
+                match format.as_str() {
+                    "mp3" => "libmp3lame",
+                    "opus" => "libopus",
+                    _ => "aac",
+                },
                 "-b:a",
-                "256k",
+                &format!("{kbps}k"),
                 "-ac",
                 "2",
                 "-map_metadata",
                 "-1",
-                "-movflags",
-                "+faststart",
                 &partial.to_string_lossy(),
             ]));
+            if format == "m4a" {
+                let at = a.len() - 1;
+                a.splice(at..at, args(&["-movflags", "+faststart"]));
+            }
             let (ok, _) = run_text("ffmpeg", &a, 3_600_000, 1 << 20).await;
             if ok && ready(&partial).await {
                 return tokio::fs::rename(&partial, &out).await.is_ok();

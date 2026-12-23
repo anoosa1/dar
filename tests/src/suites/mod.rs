@@ -58,6 +58,7 @@ mod mail_browser;
 mod media_library;
 mod media_online;
 mod media_stream;
+mod media_subsonic;
 mod media_support;
 mod news;
 mod news_browser;
@@ -134,6 +135,7 @@ pub const SUITES: &[Suite] = &[
     media_library::SUITE,
     media_online::SUITE,
     media_stream::SUITE,
+    media_subsonic::SUITE,
     videos_browser::SUITE,
     news::SUITE,
     news_browser::SUITE,

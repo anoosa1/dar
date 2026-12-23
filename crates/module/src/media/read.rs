@@ -200,6 +200,18 @@ impl<'a> View<'a> {
         }
     }
 
+    /// The library of an owner, as the requests name it: empty for the viewer's own.
+    fn library_of<'b>(&self, owner: &'b str) -> &'b str {
+        if owner == self.user_id { "" } else { owner }
+    }
+
+    fn expose_file(&self, i: &MediaItem, e: &FileEntry) -> Value {
+        let mut v = self.expose_item(i);
+        v["size"] = json!(e.size);
+        v["name"] = json!(e.name);
+        v
+    }
+
     pub fn expose_item(&self, i: &MediaItem) -> Value {
         json!({
             "id": i.file_id, "section": i.section, "titleId": i.title_id, "title": i.title,
@@ -207,7 +219,7 @@ impl<'a> View<'a> {
             "season": i.season, "number": i.number, "duration": i.duration, "width": i.width,
             "height": i.height, "container": i.container, "video": i.video, "audio": i.audio,
             "matched": i.matched, "error": i.error, "folder": i.folder, "addedAt": i.added_at,
-            "shared": i.owner_id != self.user_id, "revision": i.revision,
+            "shared": i.owner_id != self.user_id, "library": self.library_of(&i.owner_id), "revision": i.revision,
             "state": Self::expose_state(self.states().get(&i.file_id)),
             "art": format!("/api/v1/{}/items/{}/art?v={}", self.app, i.file_id, i.signature),
         })
@@ -219,7 +231,7 @@ impl<'a> View<'a> {
             "id": t.id, "kind": t.kind, "name": t.name, "artist": t.artist, "year": t.year,
             "genres": details.get("genres").cloned().unwrap_or_else(|| json!([])),
             "items": t.items, "duration": t.duration, "addedAt": t.added_at,
-            "matched": t.matched, "shared": t.owner_id != self.user_id, "revision": t.revision,
+            "matched": t.matched, "shared": t.owner_id != self.user_id, "library": self.library_of(&t.owner_id), "revision": t.revision,
             "art": format!("/api/v1/{}/titles/{}/art?v={}", self.app, t.id, t.revision),
         });
         if !t.backdrop.is_empty() {
@@ -257,6 +269,9 @@ impl<'a> View<'a> {
         } else {
             v["watched"] = json!(watched == items.len());
             v["finished"] = json!(watched);
+            let played = items.iter().filter_map(|(i, _)| states.get(&i.file_id));
+            v["playedAt"] = json!(played.clone().map(|s| s.played_at).fold(0.0, f64::max));
+            v["plays"] = json!(played.map(|s| s.plays).sum::<u32>());
             if t.kind == "series" {
                 let seasons: HashSet<u32> = items.iter().map(|(i, _)| i.season).collect();
                 v["seasons"] = json!(seasons.len());
@@ -606,9 +621,7 @@ impl<'a> View<'a> {
             .title_items(&title)
             .iter()
             .map(|(i, e)| {
-                let mut row = self.expose_item(i);
-                row["size"] = json!(e.size);
-                row["name"] = json!(e.name);
+                let mut row = self.expose_file(i, e);
                 if self.app == "videos"
                     && let Some(d) = self
                         .ctx
@@ -679,9 +692,7 @@ impl<'a> View<'a> {
             _ => return fail("invalidInput"),
         }
         let mut v = Self::page(p, list, |(i, e)| {
-            let mut row = self.expose_item(i);
-            row["size"] = json!(e.size);
-            row["name"] = json!(e.name);
+            let mut row = self.expose_file(i, e);
             row["modifiedAt"] = json!(e.modified_at);
             row
         })?;
@@ -961,11 +972,9 @@ impl<'a> View<'a> {
             _ => return fail("invalidInput"),
         }
         let mut v = Self::page(p, list, |i| {
-            if self.places.visible(i).is_some() {
-                self.expose_item(i)
-            } else {
-                Value::Null
-            }
+            self.places
+                .visible(i)
+                .map_or(Value::Null, |e| self.expose_file(i, &e))
         })?;
         if let Some(items) = v["items"].as_array_mut() {
             items.retain(|i| !i.is_null());
@@ -1171,10 +1180,10 @@ impl<'a> View<'a> {
         };
         let rows: Vec<Value> = items
             .iter()
-            .filter(|i| self.places.visible(i).is_some())
+            .filter_map(|i| self.places.visible(i).map(|e| (i, e)))
             .take(QUEUE)
-            .map(|i| {
-                let mut v = self.expose_item(i);
+            .map(|(i, e)| {
+                let mut v = self.expose_file(i, &e);
                 // How loud the file says it is, for the player.
                 if self.app == "audio"
                     && let Some(d) = self
@@ -1312,9 +1321,9 @@ impl<'a> View<'a> {
             .iter()
             .filter_map(|r| {
                 let mut v = if list.kind == "playlist" {
-                    let (item, _) = self.item(&r.item_id).ok()?;
+                    let (item, entry) = self.item(&r.item_id).ok()?;
                     duration += item.duration;
-                    self.expose_item(&item)
+                    self.expose_file(&item, &entry)
                 } else {
                     self.title_row(&self.title(&r.item_id).ok()?)
                 };

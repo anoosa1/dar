@@ -14,6 +14,7 @@ mod online;
 mod play;
 mod probe;
 mod stream;
+mod subsonic;
 mod tags;
 
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ use crate::db::Database;
 use crate::error::Result;
 
 pub use http::handle_http;
+pub use subsonic::{BASE as SUBSONIC_BASE, handle_subsonic};
 
 use assets::Assets;
 use cache::Cache;

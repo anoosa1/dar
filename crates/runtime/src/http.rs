@@ -753,6 +753,14 @@ async fn route(shared: &Shared, peer: SocketAddr, request: Request) -> Result<Re
         )
         .await;
     }
+    // Music apps, signed in with an app password.
+    if path.starts_with(crate::media::SUBSONIC_BASE) {
+        if crate::installed::app_disabled(&runtime.db, "audio").await? {
+            return Err(AppError::not_found());
+        }
+        let query = parts.uri.query().unwrap_or_default();
+        return crate::media::handle_subsonic(runtime, &method, &path, query, &headers, body).await;
+    }
     if let Some(op) = path.strip_prefix("/api/v1/files/desktop/") {
         return crate::desktop::handle(runtime, op, &method, &headers, body).await;
     }
@@ -1445,7 +1453,7 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
             let id = auth::uuid();
             let scope = string(p.get("scope"), 120)?;
             let grants = auth::password_grants(&scope);
-            let apps: Vec<&str> = ["files", "contacts", "calendar", "news", "photos"]
+            let apps: Vec<&str> = ["files", "contacts", "calendar", "news", "photos", "audio"]
                 .into_iter()
                 .filter(|app| grants.iter().any(|g| g.starts_with(&format!("{app}:"))))
                 .collect();
@@ -1470,6 +1478,9 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
             }
             if apps.contains(&"photos") {
                 value["immichUrl"] = json!(origin);
+            }
+            if apps.contains(&"audio") {
+                value["musicUrl"] = json!(origin);
             }
             return Ok(json_response(&value, StatusCode::CREATED));
         }

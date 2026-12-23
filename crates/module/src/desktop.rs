@@ -374,7 +374,7 @@ pub fn service_desktop(
 ) -> String {
     run_json(ctx, |tx| {
         service(tx)?;
-        let (pw, user) = crate::auth::protocol_password(tx, &username, &digest)?;
+        let (pw, user) = crate::auth::protocol_password(tx, Some(&username), &digest)?;
         if !password_allows(&pw.scope, "files", "read")
             || password_grants(&pw.scope)
                 .iter()
