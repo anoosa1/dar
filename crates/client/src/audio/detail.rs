@@ -489,8 +489,7 @@ pub fn TitleDetailPage(
                                                                 player.seek(start);
                                                                 player.play();
                                                             } else {
-                                                                player.play_source(&format!("title:{tid_c}"), &lib_c, Some(fid.clone()), false);
-                                                                player.seek(start);
+                                                                player.play_source_at(&format!("title:{tid_c}"), &lib_c, fid.clone(), start);
                                                             }
                                                         }
                                                     >

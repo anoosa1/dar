@@ -132,6 +132,8 @@ struct Inner {
     reported: Cell<f64>,
     /// Where to start once the length is known.
     seek: Cell<f64>,
+    /// Where the queue being fetched starts, when not where it was left.
+    begin: Cell<Option<f64>>,
     wanted: Cell<bool>,
 }
 
@@ -180,11 +182,16 @@ impl Player {
                 started: Cell::new(0.0),
                 reported: Cell::new(0.0),
                 seek: Cell::new(0.0),
+                begin: Cell::new(None),
                 wanted: Cell::new(false),
             })),
         };
         this.listen(&audio);
         this.restore();
+        Effect::new(move |_| {
+            this.shared.preferences.value.with(|_| ());
+            this.apply();
+        });
         on_cleanup(move || {
             this.report();
             this.save();
@@ -301,6 +308,17 @@ impl Player {
         });
     }
 
+    /// Like [`Self::play_source`], from `position` in the file `start` (a chapter).
+    pub fn play_source_at(self, source: &str, library: &str, start: String, position: f64) {
+        self.play_source(source, library, Some(start), false);
+        self.with(|i| i.begin.set(Some(position)));
+    }
+
+    /// The token for changes, for the player's own views.
+    pub fn csrf(self) -> String {
+        self.with(|i| i.csrf.clone()).unwrap_or_default()
+    }
+
     /// Replaces the queue with these files.
     pub fn play_files(self, ids: Vec<String>, start: Option<String>) {
         self.prepare();
@@ -321,6 +339,7 @@ impl Player {
         self.error.set(String::new());
         self.loading.set(true);
         self.with(|i| {
+            i.begin.set(None);
             if !i.audio.has_attribute("src")
                 && let Ok(p) = i.audio.play()
             {
@@ -345,7 +364,8 @@ impl Player {
             at = 0;
         }
         self.queue.set(tracks);
-        self.load(at, None, true);
+        let begin = self.with(|i| i.begin.take()).flatten();
+        self.load(at, begin, true);
     }
 
     /// Adds files after the current one (`next`) or at the end. An empty queue starts to play.

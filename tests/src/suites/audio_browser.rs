@@ -1,6 +1,7 @@
 //! The Audio app and global playback bar in a browser.
 
 use super::media_support::{call, indexed, library, read, showcase};
+use super::photos_books_apps_support::create_user;
 use dar_acceptance::prelude::*;
 
 pub const SUITE: Suite = Suite {
@@ -428,6 +429,103 @@ pub async fn journey(t: &Ctx) -> Result<()> {
         restored_order == json!(["Halyards", "Low Fog", "Warm Light"]),
         "restored queue order mismatch: {restored_order}"
     );
+
+    // A chapter of a book that is not loaded starts at the chapter.
+    let books = session
+        .get_json("/api/v1/audio/titles?kind=audiobook&query=long")
+        .await?;
+    let book = books["items"][0]["id"].as_str().context("book")?.to_owned();
+    page.goto(&format!("{}/audio?title={book}", instance.base))
+        .await?;
+    page.locator(".audio-chapter-row").nth(1).click().await?;
+    page.wait_for_function(
+        "() => { const a = document.querySelector('#dar-audio'); return a && !a.paused && a.currentTime >= 4 && a.currentTime < 7.9; }",
+    )
+    .await?;
+
+    // Someone the music folder is shared with listens, and cannot edit.
+    let username = format!("listener-{}", &uuid()[..8]);
+    create_user(&session, &username, "Listener", PASSWORD).await?;
+    let overview = session.get_json("/api/v1/audio/overview").await?;
+    let music = overview["folders"]
+        .as_array()
+        .context("folders")?
+        .iter()
+        .find(|f| f["section"] == "music")
+        .and_then(|f| f["id"].as_str())
+        .context("music")?
+        .to_owned();
+    let db = session.connect().await?;
+    let (mut parent, mut revision) = (String::new(), 1);
+    for name in ["audio", "music"] {
+        reducer(|done| {
+            db.reducers.browse_then(
+                parent.clone(),
+                "files".into(),
+                String::new(),
+                String::new(),
+                done,
+            )
+        })
+        .await?;
+        let found = db
+            .db
+            .my_files()
+            .iter()
+            .find(|f| f.name == name)
+            .context("folder")?;
+        parent = found.id;
+        revision = found.revision;
+    }
+    reducer(|done| {
+        db.reducers.grant_access_then(
+            uuid(),
+            music.clone(),
+            username.clone(),
+            "read".into(),
+            revision,
+            done,
+        )
+    })
+    .await?;
+    db.disconnect();
+    let theirs = Browser::shared()
+        .await?
+        .new_context(ContextOptions::sized(1440, 900))
+        .await?;
+    let other = theirs.new_page().await?;
+    ui::sign_in(&other, &instance.base, &username, PASSWORD).await?;
+    other.goto(&format!("{}/audio", instance.base)).await?;
+    other.locator(".audio-workspace").wait_for().await?;
+    other
+        .screenshot(t.screenshot("audio-empty-shared.png"), false)
+        .await?;
+    other
+        .locator(".audio-sidebar")
+        .get_by_role("button", regex("Test Admin|TA|Admin"))
+        .first()
+        .click()
+        .await?;
+    other
+        .get_by_role("button", regex("Harbour Songs"))
+        .first()
+        .click()
+        .await?;
+    other
+        .locator(".audio-detail-actions .primary-button")
+        .click()
+        .await?;
+    other
+        .wait_for_function("() => { const a = document.querySelector('#dar-audio'); return a && !a.paused && a.currentTime > 0.25; }")
+        .await?;
+    other
+        .screenshot(t.screenshot("audio-shared-album.png"), false)
+        .await?;
+    ensure!(
+        other.get_by_role("button", "Edit tags").count().await? == 0,
+        "a shared album offers editing"
+    );
+    theirs.close().await?;
 
     let errs = errors.lock().unwrap().clone();
     ensure!(errs.is_empty(), "unexpected browser errors: {errs:?}");

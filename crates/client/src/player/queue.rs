@@ -5,7 +5,7 @@ use leptos::task::spawn_local;
 use serde_json::json;
 
 use super::{PlayerCover, art_small, format_time};
-use crate::api::{self, BrowserSession};
+use crate::api;
 use crate::icons::Icon;
 use crate::player::use_player;
 use crate::ui::{Dialog, window};
@@ -38,19 +38,11 @@ pub fn QueuePanel() -> impl IntoView {
         save_busy.set(true);
         save_error.set(String::new());
         spawn_local(async move {
-            let session = match api::get::<BrowserSession>("/api/v1/auth/session").await {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = save_error.try_set(e.message);
-                    let _ = save_busy.try_set(false);
-                    return;
-                }
-            };
             let res = api::send::<serde_json::Value>(
                 "/api/v1/audio/lists",
                 "POST",
                 Some(json!({ "name": name, "ids": ids })),
-                &session.csrf_token,
+                &player.csrf(),
             )
             .await;
             match res {
