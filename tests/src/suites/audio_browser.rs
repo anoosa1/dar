@@ -443,6 +443,14 @@ pub async fn journey(t: &Ctx) -> Result<()> {
     )
     .await?;
 
+    // One sound at a time: a podcast or preview pauses the music, and the music pauses it.
+    let turns = page
+        .evaluate(
+            "async () => { const own = document.querySelector('#dar-audio'); const other = document.createElement('audio'); other.src = own.currentSrc; document.body.append(other); await other.play(); const first = own.paused && !other.paused; own.currentTime = 0; document.querySelector('.playback-bar .pb-desktop button[aria-label=Play]').click(); await new Promise(done => own.addEventListener('playing', done, { once: true })); const second = !own.paused && other.paused; other.remove(); return [first, second]; }",
+        )
+        .await?;
+    ensure!(turns == json!([true, true]), "two sounds at once: {turns}");
+
     // Someone the music folder is shared with listens, and cannot edit.
     let username = format!("listener-{}", &uuid()[..8]);
     create_user(&session, &username, "Listener", PASSWORD).await?;

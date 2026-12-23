@@ -9,7 +9,7 @@ use send_wrapper::SendWrapper;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use wasm_bindgen::prelude::*;
-use web_sys::HtmlAudioElement;
+use web_sys::{HtmlAudioElement, HtmlMediaElement};
 
 use super::progress;
 use crate::api::{self, BrowserSession};
@@ -135,6 +135,8 @@ struct Inner {
     /// Where the queue being fetched starts, when not where it was left.
     begin: Cell<Option<f64>>,
     wanted: Cell<bool>,
+    /// What else on the page made sound last: a podcast in News, a voice note, a preview.
+    other: RefCell<Option<HtmlMediaElement>>,
 }
 
 /// The player of the signed-in page.
@@ -184,6 +186,7 @@ impl Player {
                 seek: Cell::new(0.0),
                 begin: Cell::new(None),
                 wanted: Cell::new(false),
+                other: RefCell::default(),
             })),
         };
         this.listen(&audio);
@@ -263,6 +266,11 @@ impl Player {
             Listener::new(&window(), "pagehide", false, move |_| {
                 self.report();
                 self.save();
+            }),
+            Listener::new(&document(), "play", true, move |e| {
+                if let Some(el) = e.target().and_then(|t| t.dyn_into().ok()) {
+                    self.alone(el);
+                }
             }),
         ];
         self.with(|i| *i.listeners.borrow_mut() = list);
@@ -472,6 +480,23 @@ impl Player {
             self.index.set(at.unwrap_or(0));
         });
         self.save();
+    }
+
+    /// One sound at a time: `el` started, so what played before it pauses.
+    fn alone(self, el: HtmlMediaElement) {
+        let own = self.with(|i| *i.audio == el).unwrap_or(true);
+        if !own && el.muted() {
+            return;
+        }
+        let before = self
+            .with(|i| i.other.replace((!own).then(|| el.clone())))
+            .flatten();
+        if let Some(before) = before.filter(|b| *b != el) {
+            let _ = before.pause();
+        }
+        if !own && self.playing.get_untracked() {
+            self.pause();
+        }
     }
 
     /// Stops and empties the queue; the playback bar goes away.
