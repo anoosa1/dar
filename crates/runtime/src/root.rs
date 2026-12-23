@@ -153,6 +153,7 @@ pub fn open_root(root: &Path) -> io::Result<PathBuf> {
         "agent-workspaces",
         "photo-cache",
         "book-cache",
+        "media-cache",
         "git",
         "repositories",
         "torrents",

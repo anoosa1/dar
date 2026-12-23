@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-pub const BACKUP_FORMAT: &str = "dar-backup-v16";
+pub const BACKUP_FORMAT: &str = "dar-backup-v17";
 
 /// The service credential's view of a database: procedures and reducers over SpacetimeDB's
 /// HTTP API, as the runtime calls them. The owner token stays in the test process.

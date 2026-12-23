@@ -54,6 +54,9 @@ mod identity_proxy;
 mod identity_upgrade;
 mod mail;
 mod mail_browser;
+mod media_library;
+mod media_stream;
+mod media_support;
 mod news;
 mod news_browser;
 mod notes_canvas;
@@ -124,6 +127,8 @@ pub const SUITES: &[Suite] = &[
     notes_extras::SUITE,
     notes_canvas::SUITE,
     agent_browser::SUITE,
+    media_library::SUITE,
+    media_stream::SUITE,
     news::SUITE,
     news_browser::SUITE,
     git_interop::SUITE,

@@ -25,6 +25,7 @@ mod identity_http;
 mod installed;
 mod mail;
 mod maintenance;
+mod media;
 mod net;
 mod news;
 mod notes_library;
@@ -253,6 +254,10 @@ async fn async_main(args: Vec<String>) {
             .await
             .unwrap_or_else(|e| fail(format!("The photos runtime could not start: {e}"))),
     );
+    let media_config = media::MediaConfig::from_env().unwrap_or_else(|e| fail(e));
+    let media = media::MediaRuntime::open(db.clone(), &root, media_config)
+        .await
+        .unwrap_or_else(|e| fail(format!("The media runtime could not start: {e}")));
     let immich = photos::ImmichConnector::new(
         db.clone(),
         &root,
@@ -283,6 +288,7 @@ async fn async_main(args: Vec<String>) {
         books,
         photos,
         immich,
+        media,
         chat,
         agent,
         torrents.clone(),
@@ -394,6 +400,7 @@ async fn async_main(args: Vec<String>) {
     runtime.chat.close().await;
     runtime.immich.close().await;
     runtime.photos.close().await;
+    runtime.media.close().await;
     runtime.books.close().await;
     runtime.agent.close().await;
     runtime.torrents.close().await;

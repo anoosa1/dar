@@ -375,6 +375,49 @@ pub fn merge(
             "Choose a Files folder like pics or Media/Camera, without control characters.",
         )?,
     );
+    for (name, path) in [
+        ("videosMoviesFolder", "videos/movies"),
+        ("videosSeriesFolder", "videos/series"),
+        ("videosHomeFolder", "videos/home"),
+        ("audioMusicFolder", "audio/music"),
+        ("audioBooksFolder", "audio/audiobooks"),
+        ("audioRecordingsFolder", "audio/recordings"),
+        ("audioPodcastsFolder", "audio/podcasts"),
+    ] {
+        put(
+            name,
+            folder(
+                name,
+                path,
+                "Choose a Files folder like videos/movies, without control characters.",
+            )?,
+        );
+    }
+    put(
+        "videosQuality",
+        choice(
+            "videosQuality",
+            &["original", "1080", "720", "480", "360"],
+            "original",
+        )?,
+    );
+    put(
+        "videosSubtitles",
+        choice("videosSubtitles", &["off", "forced", "always"], "forced")?,
+    );
+    put(
+        "videosSubtitleSize",
+        choice("videosSubtitleSize", &["sm", "md", "lg"], "md")?,
+    );
+    put("videosAutoplay", flag("videosAutoplay", true)?);
+    put(
+        "videosIntros",
+        choice("videosIntros", &["button", "skip"], "button")?,
+    );
+    put(
+        "audioLoudness",
+        choice("audioLoudness", &["off", "track", "album"], "album")?,
+    );
     put(
         "notesFolder",
         folder(

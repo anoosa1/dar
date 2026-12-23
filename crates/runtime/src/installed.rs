@@ -17,13 +17,13 @@ use crate::apps::{InventoryItem, Package, Registry, content_type};
 use crate::db::Database;
 use crate::error::{AppError, Result};
 
-const BUILT_IN: [&str; 14] = [
-    "files", "photos", "books", "contacts", "calendar", "notes", "tasks", "news", "mail", "chat",
-    "agent", "git", "prayers", "torrents",
+const BUILT_IN: [&str; 16] = [
+    "files", "photos", "videos", "audio", "books", "contacts", "calendar", "notes", "tasks",
+    "news", "mail", "chat", "agent", "git", "prayers", "torrents",
 ];
-const TOGGLES: [&str; 11] = [
-    "notes", "tasks", "news", "mail", "chat", "photos", "books", "agent", "git", "prayers",
-    "torrents",
+const TOGGLES: [&str; 13] = [
+    "notes", "tasks", "news", "mail", "chat", "photos", "videos", "audio", "books", "agent", "git",
+    "prayers", "torrents",
 ];
 const STARTUP_FAILED: &str = "App startup failed. Disable or replace the package, then restart.";
 

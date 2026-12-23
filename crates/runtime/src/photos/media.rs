@@ -67,7 +67,7 @@ fn tool(name: &str) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
-fn build_command(name: &str) -> Command {
+pub(crate) fn build_command(name: &str) -> Command {
     let mut cmd = Command::new(tool(name));
     cmd.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
@@ -80,7 +80,7 @@ fn build_command(name: &str) -> Command {
     cmd
 }
 
-async fn run_bytes(
+pub(crate) async fn run_bytes(
     name: &str,
     args: &[String],
     timeout_ms: u64,
@@ -117,7 +117,7 @@ async fn run_bytes(
         .flatten()
 }
 
-async fn run_text(
+pub(crate) async fn run_text(
     name: &str,
     args: &[String],
     timeout_ms: u64,

@@ -54,6 +54,7 @@ pub struct Runtime {
     pub books: crate::books::BooksRuntime,
     pub photos: Arc<crate::photos::PhotosRuntime>,
     pub immich: crate::photos::ImmichConnector,
+    pub media: crate::media::MediaRuntime,
     pub chat: crate::chat::ChatRuntime,
     pub agent: crate::agent::AgentRuntime,
     pub torrents: crate::torrents::TorrentsRuntime,
@@ -146,6 +147,7 @@ impl Runtime {
         books: crate::books::BooksRuntime,
         photos: Arc<crate::photos::PhotosRuntime>,
         immich: crate::photos::ImmichConnector,
+        media: crate::media::MediaRuntime,
         chat: crate::chat::ChatRuntime,
         agent: crate::agent::AgentRuntime,
         torrents: crate::torrents::TorrentsRuntime,
@@ -155,7 +157,7 @@ impl Runtime {
         let ws = |value: &str| value.replacen("http", "ws", 1);
         // WebAssembly needs 'wasm-unsafe-eval'; scripts, workers and styles still come only from this origin.
         let policy = format!(
-            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' https:; connect-src 'self' {} {database} {}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob: https:; connect-src 'self' {} {database} {}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
             ws(&config.origin),
             ws(database)
         );
@@ -187,6 +189,7 @@ impl Runtime {
             books,
             photos,
             immich,
+            media,
             chat,
             agent,
             torrents,
@@ -942,8 +945,8 @@ fn clear_cookie(runtime: &Runtime, value: Value) -> Response {
 /// Optional apps the administrator can switch off; their APIs answer 404 then.
 fn optional_app(path: &str) -> Option<&'static str> {
     [
-        "notes", "tasks", "news", "mail", "chat", "photos", "books", "git", "prayers",
-        "torrents",
+        "notes", "tasks", "news", "mail", "chat", "photos", "videos", "audio", "books", "git",
+        "prayers", "torrents",
     ]
     .into_iter()
     .find(|app| {
@@ -1128,6 +1131,20 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
             r.headers,
             &session_id,
             &runtime.books,
+            body,
+        )
+        .await;
+    }
+    if path.starts_with("/api/v1/videos/") || path.starts_with("/api/v1/audio/") {
+        return crate::media::handle_http(
+            runtime,
+            &runtime.media,
+            method,
+            path,
+            r.query,
+            r.headers,
+            &session_id,
+            r.user_id(),
             body,
         )
         .await;
@@ -1741,6 +1758,17 @@ async fn preferences(
                     json!([session_id, "savePreferences", payload.to_string()]),
                 )
                 .await?;
+            let folders = |v: &Map<String, Value>| {
+                v.iter()
+                    .filter(|(k, _)| {
+                        k.ends_with("Folder") && (k.starts_with("videos") || k.starts_with("audio"))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>()
+            };
+            if folders(&saved) != folders(&stored) {
+                runtime.media.kick(true);
+            }
             Ok(respond(
                 stored,
                 result["value"]["revision"].as_u64().unwrap_or(revision + 1),

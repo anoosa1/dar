@@ -255,6 +255,10 @@ pub fn scan(ctx: &ReducerContext, p: &Doc) -> Res<Value> {
     if cursor.is_empty() && sweep.is_empty() {
         let full = p.get("full").and_then(Value::as_bool).unwrap_or(false);
         if !full && mark(ctx, "dirty").is_empty() {
+            // The jobs of the last pass are done, or this would not be asked again.
+            if mark(ctx, "scan") == "busy" {
+                put_mark(ctx, "scan", "idle");
+            }
             return Ok(json!({ "jobs": [], "done": true }));
         }
         // A change made from here on asks for another pass.
