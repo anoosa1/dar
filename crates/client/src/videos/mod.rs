@@ -1,9 +1,12 @@
 //! Videos.
 
+mod tmdb;
+
 use leptos::prelude::*;
 
 use crate::api::BrowserSession;
 use crate::shell::WorkspaceHeader;
+pub use tmdb::TmdbNotice;
 
 #[component]
 pub fn VideosWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoView {
