@@ -2,7 +2,7 @@
 //! this viewer may see the file, so a revoked grant ends playback at the next segment.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -100,7 +100,7 @@ impl Request<'_> {
         ok(self.call(operation, query_document(self.query)).await?)
     }
 
-    async fn send(&self, file: &PathBuf, kind: &str, tag: &str) -> Result<Response> {
+    async fn send(&self, file: &Path, kind: &str, tag: &str) -> Result<Response> {
         send_local_file(
             self.method,
             self.headers,
@@ -213,6 +213,7 @@ impl Request<'_> {
                 })
             }
         };
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
         let mut subtitles: Vec<Value> = Vec::new();
         for s in file["identity"]["subtitles"]
             .as_array()
@@ -222,8 +223,8 @@ impl Request<'_> {
             let side = s["fileId"].as_str().unwrap_or_default();
             if file["sidecars"].get(side).is_some() {
                 subtitles.push(json!({
-                    "id": format!("s{side}"), "label": s["label"], "language": s["language"],
-                    "forced": s["forced"], "kind": "text", "source": "file", "format": s["format"],
+                    "id": format!("s{side}"), "label": text(&s["label"]), "language": text(&s["language"]),
+                    "forced": s["forced"] == true, "kind": "text", "source": "file", "format": text(&s["format"]),
                     "url": format!("{base}/subtitles/s{side}.vtt"),
                 }));
             }
@@ -232,8 +233,8 @@ impl Request<'_> {
             let i = &s["index"];
             let label = s["label"].as_str().filter(|l| !l.is_empty());
             subtitles.push(json!({
-                "id": format!("e{i}"), "label": label.unwrap_or("Subtitles"), "language": s["language"],
-                "forced": s["forced"], "default": s["default"], "kind": s["kind"], "source": "embedded", "format": s["codec"],
+                "id": format!("e{i}"), "label": label.unwrap_or("Subtitles"), "language": text(&s["language"]),
+                "forced": s["forced"] == true, "default": s["default"] == true, "kind": s["kind"], "source": "embedded", "format": s["codec"],
                 "url": if s["kind"] == "image" { Value::Null } else { json!(format!("{base}/subtitles/e{i}.vtt")) },
             }));
         }

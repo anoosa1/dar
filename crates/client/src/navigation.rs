@@ -26,6 +26,8 @@ pub fn handles(path: &str) -> bool {
             | "/mail"
             | "/chat"
             | "/photos"
+            | "/videos"
+            | "/audio"
             | "/books"
             | "/git"
             | "/agent"

@@ -32,6 +32,9 @@ mail/mail.css
 news/news.css
 git/git.css
 books/books.css
+player/player.css
+videos/videos.css
+audio/audio.css
 chat/layout.css
 chat/sidebar.css
 chat/list.css

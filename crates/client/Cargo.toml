@@ -33,6 +33,7 @@ web-sys = { version = "0.3", features = [
   "ClipboardEvent", "MessageEvent", "CloseEvent", "ErrorEvent", "HashChangeEvent", "PopStateEvent",
   "Location", "History", "Url", "UrlSearchParams", "Storage", "MediaQueryList", "Navigator", "Clipboard",
   "Crypto", "SubtleCrypto", "Performance",
+  "MediaSource", "MediaSourceReadyState", "SourceBuffer", "TimeRanges", "MediaError", "HtmlMediaElement",
   "Request", "RequestInit", "Response", "Headers", "AbortController", "AbortSignal", "FormData",
   "File", "FileList", "Blob", "BlobPropertyBag", "FileReader", "ReadableStream", "ReadableStreamDefaultReader",
   "TextDecoder", "XmlHttpRequest", "XmlHttpRequestUpload", "ProgressEvent",

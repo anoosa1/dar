@@ -23,9 +23,11 @@ pub struct AppEntry {
     pub href: String,
 }
 
-const APPS: [(&str, &str, &str, &str); 14] = [
+const APPS: [(&str, &str, &str, &str); 16] = [
     ("files", "Files", "folder", "/"),
     ("photos", "Photos", "image", "/photos"),
+    ("videos", "Videos", "film", "/videos"),
+    ("audio", "Audio", "headphones", "/audio"),
     ("books", "Books", "book", "/books"),
     ("contacts", "Contacts", "contacts", "/contacts"),
     ("calendar", "Calendar", "calendar", "/calendar"),
@@ -44,6 +46,8 @@ pub fn app_tint_class(id: &str) -> &'static str {
     match id {
         "files" => "app-tint-files",
         "photos" => "app-tint-photos",
+        "videos" => "app-tint-videos",
+        "audio" => "app-tint-audio",
         "books" => "app-tint-books",
         "contacts" => "app-tint-contacts",
         "calendar" => "app-tint-calendar",

@@ -78,6 +78,8 @@ lazy_apps! {
     Mail => "mail", mail_app, crate::mail::MailWorkspace;
     Chat => "chat", chat_app, crate::chat::ChatWorkspace;
     Photos => "photos", photos_app, crate::photos::PhotosWorkspace;
+    Videos => "videos", videos_app, crate::videos::VideosWorkspace;
+    Audio => "audio", audio_app, crate::audio::AudioWorkspace;
     Books => "books", books_app, crate::books::BooksWorkspace;
     Git => "git", git_app, crate::git::GitWorkspace;
     Agent => "agent", agent_app, crate::agent::AgentWorkspace;

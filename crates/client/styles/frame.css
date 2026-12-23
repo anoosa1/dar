@@ -220,6 +220,8 @@
 .app-tint-files{background:light-dark(#fae6ea,rgba(242,162,169,.18));color:light-dark(#9c3d59,#f2a2a9)}
 .app-tint-photos{background:light-dark(#f7e4f0,rgba(216,137,175,.2));color:light-dark(#993b71,#eb9fc4)}
 .app-tint-books{background:light-dark(#faede1,rgba(255,196,147,.18));color:light-dark(#8c4d18,#ffc493)}
+.app-tint-videos{background:light-dark(#f0e3fb,rgba(200,160,240,.2));color:light-dark(#6a3496,#d9b8f7)}
+.app-tint-audio{background:light-dark(#fbe3ea,rgba(255,158,186,.18));color:light-dark(#a02a55,#ffabc4)}
 .app-tint-notes{background:light-dark(#ede6fa,rgba(188,165,240,.2));color:light-dark(#543b8c,#cbb7f7)}
 .app-tint-mail{background:light-dark(#e5effc,rgba(156,196,248,.19));color:light-dark(#2b5899,#a8c7fa)}
 .app-tint-chat{background:light-dark(#e2f2e9,rgba(178,222,196,.18));color:light-dark(#236144,#b2dec4)}

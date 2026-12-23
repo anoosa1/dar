@@ -142,7 +142,9 @@ fn SignedIn(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoVi
     let route = crate::navigation::route_now();
     // The rail and top bar stay mounted; only the routed app below them is replaced.
     let frame = crate::shell::Frame::provide();
+    crate::player::Player::provide(&session);
     let frame_view = view! { <crate::shell::AppFrame frame=frame session=session.clone() on_signed_out=on_signed_out/> };
+    let player_bar = view! { <crate::player::PlaybackBar/> };
     let session = StoredValue::new(session);
     let routed = move || {
         route.visit.track();
@@ -157,8 +159,8 @@ fn SignedIn(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoVi
                 });
                 view! { <crate::lazy_apps::LoadApp app=app.expect("listed above") session=session on_signed_out=on_signed_out/> }.into_any()
             }
-            "/news" | "/mail" | "/chat" | "/photos" | "/books" | "/git" | "/agent" | "/notes"
-            | "/tasks" | "/prayers" | "/torrents" => {
+            "/news" | "/mail" | "/chat" | "/photos" | "/videos" | "/audio" | "/books" | "/git"
+            | "/agent" | "/notes" | "/tasks" | "/prayers" | "/torrents" => {
                 let kind = path[1..].to_owned();
                 view! { <OptionalWorkspace kind=kind session=session on_signed_out=on_signed_out/> }
                     .into_any()
@@ -177,7 +179,7 @@ fn SignedIn(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoVi
             .into_any(),
         }
     };
-    view! { {frame_view}{routed} }
+    view! { {frame_view}{routed}{player_bar} }
 }
 
 /// The theme follows the account's appearance preference, or the system.

@@ -1135,7 +1135,22 @@ impl<'a> View<'a> {
             .iter()
             .filter(|i| self.places.visible(i).is_some())
             .take(QUEUE)
-            .map(|i| self.expose_item(i))
+            .map(|i| {
+                let mut v = self.expose_item(i);
+                // How loud the file says it is, for the player.
+                if self.app == "audio"
+                    && let Some(d) = self
+                        .ctx
+                        .db
+                        .media_details()
+                        .file_id()
+                        .find(i.file_id.clone())
+                    && d.facts.contains("\"gain\"")
+                {
+                    v["gain"] = parse(&d.facts)["gain"].clone();
+                }
+                v
+            })
             .collect();
         Ok(json!({ "items": rows }))
     }

@@ -17,6 +17,7 @@ mod app_launcher_browser;
 mod appearance_scopes;
 mod appearance_scopes_browser;
 mod apps;
+mod audio_browser;
 mod auth;
 mod auth_security;
 mod backup;
@@ -87,6 +88,7 @@ mod torrents_browser;
 mod twilight_browser;
 mod ui_settings;
 mod upload_timeout;
+mod videos_browser;
 mod workspace;
 mod workspace_browser;
 mod workspace_upgrade;
@@ -127,8 +129,10 @@ pub const SUITES: &[Suite] = &[
     notes_extras::SUITE,
     notes_canvas::SUITE,
     agent_browser::SUITE,
+    audio_browser::SUITE,
     media_library::SUITE,
     media_stream::SUITE,
+    videos_browser::SUITE,
     news::SUITE,
     news_browser::SUITE,
     git_interop::SUITE,

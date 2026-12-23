@@ -133,7 +133,7 @@ pub fn facts(probe: &Value, name: &str) -> Option<Probe> {
     };
     let picture = |s: &&Value| s["disposition"]["attached_pic"] == 1;
     let videos = of("video");
-    let art = videos.iter().any(|s| picture(s));
+    let art = videos.iter().any(picture);
     let video = videos.iter().find(|s| !picture(s)).copied();
     let audios = of("audio");
     if video.is_none() && audios.is_empty() {

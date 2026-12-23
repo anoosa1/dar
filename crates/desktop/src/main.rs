@@ -197,9 +197,9 @@ impl Service {
             "launch" => {
                 let route = match arg(1)? {
                     "files" => "",
-                    app @ ("notes" | "books" | "photos" | "contacts" | "calendar" | "tasks"
-                    | "mail" | "git" | "news" | "agent" | "chat" | "prayers"
-                    | "torrents") => app,
+                    app @ ("notes" | "books" | "photos" | "videos" | "audio" | "contacts"
+                    | "calendar" | "tasks" | "mail" | "git" | "news" | "agent" | "chat"
+                    | "prayers" | "torrents") => app,
                     _ => bail!("unknown app"),
                 };
                 api.call("profile", json!({}))?;
