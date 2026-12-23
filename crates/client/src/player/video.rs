@@ -111,7 +111,9 @@ pub async fn markers(id: &str) -> Vec<Marker> {
     for _ in 0..60 {
         match api::get::<Answer>(&format!("/api/v1/videos/items/{id}/markers")).await {
             Ok(Answer { markers: None }) => wait(3000).await,
-            Ok(Answer { markers: Some(found) }) => return found,
+            Ok(Answer {
+                markers: Some(found),
+            }) => return found,
             Err(_) => break,
         }
     }

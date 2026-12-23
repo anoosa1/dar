@@ -1,14 +1,13 @@
-//! Audio.
+//! Dar Audio: music, audiobooks, recordings, podcasts, playlists, and tag editing.
 
-use leptos::prelude::*;
+pub mod catalog;
+pub mod cover;
+pub mod detail;
+pub mod home;
+pub mod model;
+pub mod settings;
+pub mod sidebar;
+pub mod tags;
+pub mod workspace;
 
-use crate::api::BrowserSession;
-use crate::shell::WorkspaceHeader;
-
-#[component]
-pub fn AudioWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoView {
-    view! {
-        <WorkspaceHeader app="audio" session=session on_signed_out=on_signed_out/>
-        <main class="audio-workspace"><h1>"audio"</h1></main>
-    }
-}
+pub use workspace::AudioWorkspace;

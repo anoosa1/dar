@@ -483,9 +483,10 @@ impl Player {
         let Some(track) = self.current.get_untracked() else {
             return;
         };
-        let loaded = self
-            .with(|i| i.audio.has_attribute("src") && i.audio.error().is_none())
-            .unwrap_or(false);
+        let loaded = self.error.with_untracked(String::is_empty)
+            && self
+                .with(|i| i.audio.has_attribute("src") && i.audio.error().is_none())
+                .unwrap_or(false);
         if !loaded {
             let at = self.position.get_untracked();
             return self.load(self.index.get_untracked(), Some(at), true);

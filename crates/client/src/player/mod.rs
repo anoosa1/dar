@@ -8,4 +8,4 @@ pub mod video;
 
 pub use audio::{Player, Repeat, Sleep, Track, use_player};
 pub use bar::PlaybackBar;
-pub use video::{Plan, VideoSource, browser};
+pub use video::{Marker, Plan, VideoSource, browser, markers};
