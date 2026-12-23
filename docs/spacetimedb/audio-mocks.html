@@ -1,0 +1,2398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dar Audio — Direction A &amp; B Mockups</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+/* Mock-only outer bar (clearly separate from Dar product UI) */
+body {
+  display: flex;
+  flex-direction: column;
+  background: #140b12;
+  color: #eadbe6;
+}
+body.is-light-outer {
+  background: #ece3e8;
+  color: #352138;
+}
+.mock-chrome {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 12px;
+  padding: 8px 14px;
+  background: #1c1019;
+  border-bottom: 1px solid rgba(207, 180, 202, 0.22);
+  color: #eadbe6;
+  font-size: 12px;
+  z-index: 500;
+}
+body.is-light-outer .mock-chrome {
+  background: #f4ecf0;
+  border-bottom-color: rgba(115, 57, 111, 0.2);
+  color: #352138;
+}
+.mock-badge {
+  font-weight: 700;
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #4d3c73;
+  color: #f3eafd;
+  flex: none;
+}
+.mock-sep {
+  width: 1px;
+  height: 18px;
+  background: rgba(207, 180, 202, 0.25);
+  flex: none;
+}
+body.is-light-outer .mock-sep { background: rgba(115, 57, 111, 0.2); }
+.mock-group { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
+.mock-btn {
+  appearance: none;
+  border: 1px solid rgba(207, 180, 202, 0.24);
+  background: transparent;
+  color: inherit;
+  font: 550 11.5px/1 inherit;
+  padding: 6px 8.5px;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mock-btn:hover { background: rgba(242, 162, 169, 0.14); }
+.mock-btn:focus-visible { outline: 2px solid #f2a2a9; outline-offset: 1px; }
+body.is-light-outer .mock-btn { border-color: rgba(115, 57, 111, 0.26); }
+body.is-light-outer .mock-btn:hover { background: rgba(115, 57, 111, 0.1); }
+body.is-light-outer .mock-btn:focus-visible { outline-color: #73396f; }
+.mock-btn.is-active {
+  background: #73396f;
+  color: #fff7fc;
+  border-color: transparent;
+  font-weight: 620;
+}
+.mock-note {
+  flex: 1 1 280px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: #cfb4ca;
+  line-height: 1.35;
+}
+body.is-light-outer .mock-note { color: #674f66; }
+.mock-note strong { color: #faeaf3; font-weight: 620; }
+body.is-light-outer .mock-note strong { color: #352138; }
+
+/* Stage viewport host */
+.stage-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  overflow: hidden;
+}
+.stage-host.is-phone-mode {
+  padding: 14px 0;
+  align-items: center;
+  overflow-y: auto;
+}
+
+/* Exact Dar Twilight tokens from theme.css & frame.css */
+.dar-stage {
+  color-scheme: dark;
+  --text: #faeaf3;
+  --muted: #cfb4ca;
+  --panel: #301c2b;
+  --surface-soft: #26111f;
+  --raised: #3a2536;
+  --border: #80617a;
+  --sheet-border: color-mix(in srgb, var(--border) 55%, var(--surface-soft));
+  --control-border: #a3839c;
+  --accent: #f2a2a9;
+  --on-accent: #26111f;
+  --tonal: #4d3c73;
+  --on-tonal: #f3eafd;
+  --hover: #412b3f;
+  --danger: #ffb2c6;
+  --on-danger: #26111f;
+  --error-soft: #4e2436;
+  --success: #b2dec4;
+  --success-soft: #284136;
+  --warning: #ffc493;
+  --warning-soft: #4b3429;
+  --rose: #d889af;
+  --shadow: #10081080;
+  --scrim: #10081099;
+  --popover-bg: color-mix(in srgb, var(--raised) 96%, transparent);
+  --popover-border: color-mix(in srgb, var(--border) 78%, transparent);
+  --topbar-height: 56px;
+  --sheet-gap: 8px;
+  --sheet-radius: 16px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: var(--surface-soft);
+  color: var(--text);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: var(--topbar-height) minmax(0, 1fr);
+  overflow: hidden;
+}
+.dar-stage.has-dock-a {
+  grid-template-rows: var(--topbar-height) minmax(0, 1fr) 72px;
+}
+.dar-stage[data-theme="light"] {
+  color-scheme: light;
+  --text: #352138;
+  --muted: #755d74;
+  --panel: #fffafb;
+  --surface-soft: #fbf4f6;
+  --raised: #ffffff;
+  --border: #c9b4c7;
+  --sheet-border: color-mix(in srgb, var(--border) 55%, var(--surface-soft));
+  --control-border: #94788f;
+  --accent: #73396f;
+  --on-accent: #fff7fc;
+  --tonal: #ede3f5;
+  --on-tonal: #4d3c73;
+  --hover: #f3e7ee;
+  --danger: #a32745;
+  --on-danger: #fffafb;
+  --error-soft: #fbe9ee;
+  --success: #276045;
+  --success-soft: #e3f0e9;
+  --warning: #854913;
+  --warning-soft: #fbe9d8;
+  --rose: #a94a76;
+  --shadow: #26111f20;
+  --scrim: #26111f66;
+}
+.dar-stage.is-phone {
+  --topbar-height: 58px;
+  width: 390px;
+  max-width: 100%;
+  height: min(812px, 100%);
+  border-radius: 26px;
+  border: 1px solid var(--border);
+  box-shadow: 0 20px 60px var(--shadow);
+}
+.dar-stage.is-phone.has-dock-a {
+  grid-template-rows: var(--topbar-height) minmax(0, 1fr) 68px;
+}
+
+@media (max-width: 480px) {
+  .mock-chrome { padding: 6px 8px; gap: 4px 6px; }
+  .mock-sep { display: none; }
+  .mock-note { flex-basis: 100%; font-size: 11px; }
+  .mock-btn { padding: 5px 6.5px; font-size: 11px; }
+  .stage-host.is-phone-mode { padding: 0; align-items: stretch; }
+  .dar-stage.is-phone {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+    border: 0;
+    box-shadow: none;
+  }
+}
+
+.num { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--mono); }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+
+svg.icon {
+  width: 18px; height: 18px; flex: none; fill: none;
+  stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+}
+svg.icon.sm { width: 15px; height: 15px; }
+svg.icon.xs { width: 13px; height: 13px; }
+svg.icon.lg { width: 20px; height: 20px; }
+
+.dar-stage button:focus-visible,
+.dar-stage a:focus-visible,
+.dar-stage input:focus-visible,
+.dar-stage textarea:focus-visible,
+.dar-stage select:focus-visible,
+.dar-stage [tabindex="0"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Shared Dar Topbar */
+.topbar {
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--topbar-height);
+  padding: 0 12px;
+  position: relative;
+  z-index: 60;
+}
+.topbar-start { display: flex; align-items: center; gap: 6px; flex: none; min-width: 0; }
+.topbar-brand-mark {
+  display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px;
+  background: var(--accent); color: var(--on-accent); font-size: 14px; font-weight: 760; text-decoration: none;
+}
+.topbar-title { padding-left: 4px; font-size: 16px; font-weight: 620; letter-spacing: -0.015em; white-space: nowrap; }
+.global-search {
+  flex: 0 1 560px; margin: 0 auto; min-width: 0; height: 38px; padding: 0 8px 0 14px;
+  border-radius: 19px; border: 1px solid var(--sheet-border); background: var(--panel); color: var(--muted);
+  display: flex; align-items: center; gap: 8px; font: inherit; font-size: 13px; cursor: pointer; text-align: left;
+}
+.global-search:hover { border-color: var(--control-border); color: var(--text); }
+.global-search-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.global-search kbd {
+  flex: none; font: 550 10.5px/18px var(--mono); padding: 0 6px; border-radius: 5px;
+  border: 1px solid var(--sheet-border); color: var(--muted); background: var(--surface-soft);
+}
+.topbar-end { display: flex; align-items: center; gap: 6px; flex: none; }
+.icon-btn {
+  display: inline-grid; place-items: center; width: 36px; height: 36px; min-width: 36px; min-height: 36px;
+  padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--muted); cursor: pointer; flex: none;
+}
+.icon-btn:hover, .icon-btn[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.icon-btn.is-tonal { background: var(--tonal); color: var(--on-tonal); }
+.icon-btn.is-accent { background: var(--accent); color: var(--on-accent); border-radius: 50%; }
+.avatar-btn {
+  display: inline-grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%;
+  background: var(--tonal); color: var(--on-tonal); font: 660 12px/1 inherit; cursor: pointer; flex: none;
+}
+.avatar-btn:hover { box-shadow: 0 0 0 2px var(--accent); }
+.mobile-nav-trigger { display: none; }
+
+.dar-stage.is-phone .topbar { padding: 8px 10px; gap: 8px; }
+.dar-stage.is-phone .topbar-start { display: none; }
+.dar-stage.is-phone .topbar-gear { display: none; }
+.dar-stage.is-phone .mobile-nav-trigger {
+  display: inline-grid; place-items: center; width: 44px; height: 44px; min-width: 44px; min-height: 44px;
+  border-radius: 12px; border: 1px solid var(--sheet-border); background: var(--panel); color: var(--text); cursor: pointer; flex: none;
+}
+.dar-stage.is-phone .global-search { flex: 1; height: 42px; border-radius: 21px; padding: 0 12px; }
+.dar-stage.is-phone .global-search kbd { display: none; }
+.dar-stage.is-phone .avatar-btn { width: 44px; height: 44px; font-size: 13px; }
+.dar-stage.is-phone .hide-phone { display: none; }
+
+/* Workspace Layouts */
+.workspace {
+  grid-row: 2;
+  display: grid;
+  grid-template-columns: 228px minmax(0, 1fr);
+  gap: var(--sheet-gap);
+  padding: 0 var(--sheet-gap) var(--sheet-gap);
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+}
+.workspace.has-right-pane {
+  grid-template-columns: 228px minmax(0, 1fr) 400px;
+}
+.workspace.is-dir-b {
+  grid-template-columns: 214px minmax(0, 1fr) 316px;
+}
+.workspace.is-dir-b.no-rail {
+  grid-template-columns: 214px minmax(0, 1fr);
+}
+.workspace.is-dir-b.has-edit-pane {
+  grid-template-columns: 214px minmax(0, 1fr) 400px;
+}
+.workspace.is-full-stage,
+.workspace.is-dir-b.is-full-stage {
+  grid-template-columns: minmax(0, 1fr);
+}
+.workspace.is-full-stage .sidebar { display: none; }
+
+.dar-stage.is-phone .workspace,
+.dar-stage.is-phone .workspace.has-right-pane,
+.dar-stage.is-phone .workspace.is-dir-b,
+.dar-stage.is-phone .workspace.is-dir-b.no-rail,
+.dar-stage.is-phone .workspace.is-dir-b.has-edit-pane {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0 var(--sheet-gap) var(--sheet-gap);
+}
+
+/* Transparent Sidebar */
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 2px 4px 4px;
+  background: transparent;
+  overflow-y: auto;
+  gap: 2px;
+}
+.create-btn {
+  display: inline-flex; align-items: center; align-self: flex-start; gap: 10px;
+  height: 48px; min-height: 48px; margin: 2px 0 12px 2px; padding: 0 20px 0 16px;
+  border: 0; border-radius: 16px; background: var(--tonal); color: var(--on-tonal);
+  font: 600 14px/1 inherit; cursor: pointer; box-shadow: 0 1px 3px #0000001f, 0 2px 6px #00000014; flex: none;
+}
+.create-btn:hover { background: color-mix(in srgb, var(--tonal) 86%, var(--on-tonal)); }
+.nav-sec-label { padding: 11px 12px 4px; font-size: 11.5px; font-weight: 600; color: var(--muted); }
+.nav-item {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; padding: 7px 12px;
+  border: 0; border-radius: 18px; background: transparent; color: var(--text);
+  font: 500 13px/1.2 inherit; text-align: left; cursor: pointer;
+}
+.nav-item:hover { background: var(--hover); }
+.nav-item.is-active { background: var(--tonal); color: var(--on-tonal); font-weight: 600; }
+.nav-item svg.icon { color: var(--muted); flex: none; }
+.nav-item.is-active svg.icon { color: var(--on-tonal); }
+.nav-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-count { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+.nav-item.is-active .nav-count { color: inherit; opacity: 0.85; }
+.nav-badge-ro {
+  font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 999px;
+  border: 1px solid var(--sheet-border); color: var(--muted); flex: none;
+}
+.side-card {
+  margin-top: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--sheet-border);
+  border-radius: 14px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--muted);
+  flex: none;
+}
+.side-card strong { color: var(--text); font-weight: 600; }
+.meter { height: 4px; border-radius: 999px; background: var(--hover); overflow: hidden; }
+.meter-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+
+/* Direction B Sidebar-Docked Cross-App Player Card (Desktop, inspired by Dar Chat voice dock) */
+.sidebar-player-dock {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--sheet-border));
+  border-radius: 14px;
+  background: var(--raised);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: none;
+  box-shadow: 0 4px 14px var(--shadow);
+}
+.spd-top { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.spd-art { width: 40px; height: 40px; border-radius: 8px; overflow: hidden; flex: none; border: 1px solid var(--sheet-border); }
+.spd-meta { flex: 1; min-width: 0; }
+.spd-meta strong { display: block; font-size: 12.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.spd-meta small { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.spd-controls { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+
+/* Mobile drawer */
+.mobile-scrim {
+  display: none; position: absolute; inset: 0; background: var(--scrim);
+  z-index: 90; border: 0; padding: 0; cursor: pointer;
+}
+.dar-stage.is-phone.drawer-open .mobile-scrim { display: block; }
+.dar-stage.is-phone .sidebar {
+  position: absolute; top: 0; bottom: 0; left: 0; width: min(300px, 84%);
+  padding: 14px 12px 18px; background: var(--panel); border-right: 1px solid var(--sheet-border);
+  box-shadow: 14px 0 40px var(--shadow); z-index: 95;
+  transform: translateX(-108%); visibility: hidden;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.2s;
+}
+.dar-stage.is-phone.drawer-open .sidebar { transform: translateX(0); visibility: visible; }
+.dar-stage.is-phone .nav-item { min-height: 44px; font-size: 14px; }
+.dar-stage.is-phone .create-btn { width: 100%; justify-content: center; }
+
+/* Floating Sheets */
+.sheet, .right-sheet {
+  background: var(--panel);
+  border: 1px solid var(--sheet-border);
+  border-radius: var(--sheet-radius);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.dar-stage.is-phone .right-sheet.is-overlay-mobile {
+  position: absolute; inset: 0; border-radius: 0; border: 0; z-index: 75;
+}
+.dar-stage.is-phone .right-sheet.is-rail-desktop {
+  display: none;
+}
+.sheet-head {
+  flex: none; display: flex; align-items: center; gap: 10px;
+  min-height: 54px; padding: 10px 16px 10px 20px;
+  border-bottom: 1px solid var(--sheet-border); min-width: 0;
+}
+.sheet-head h1, .sheet-head h2 {
+  margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.015em;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sheet-head-sub { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.sheet-head-end { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
+.sheet-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 20px 24px; }
+.sheet-scroll.no-pad { padding: 0; }
+.dar-stage.is-phone .sheet-head { padding: 8px 12px 8px 14px; }
+.dar-stage.is-phone .sheet-head > .sheet-head-sub { display: none; }
+.dar-stage.is-phone .sheet-scroll { padding: 14px 16px 24px; }
+.dar-stage.is-phone .sheet-scroll.with-phone-pill-clearance { padding-bottom: 88px; }
+.pane-foot {
+  flex: none; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 8px; padding: 12px 16px; border-top: 1px solid var(--sheet-border); background: var(--panel);
+}
+
+/* Shared Dar controls */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: 36px; padding: 0 14px; border-radius: 18px;
+  border: 1px solid var(--control-border); background: transparent; color: var(--text);
+  font: 560 13px/1 inherit; cursor: pointer; white-space: nowrap; text-decoration: none;
+}
+.btn:hover { background: var(--hover); }
+.btn.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 620; }
+.btn.primary:hover { background: color-mix(in srgb, var(--accent) 90%, var(--text)); }
+.btn.tonal { background: var(--tonal); color: var(--on-tonal); border-color: transparent; font-weight: 600; }
+.btn.quiet { border-color: transparent; color: var(--muted); padding: 0 10px; }
+.btn.quiet:hover { color: var(--text); background: var(--hover); }
+.btn.sm { min-height: 30px; padding: 0 11px; font-size: 12px; }
+.dar-stage.is-phone .btn { min-height: 44px; padding: 0 14px; }
+.dar-stage.is-phone .btn.sm { min-height: 44px; padding: 0 12px; }
+.dar-stage.is-phone .icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+
+.seg {
+  display: inline-flex; padding: 2px; border-radius: 10px; background: var(--hover); gap: 2px; flex: none;
+}
+.seg button {
+  min-height: 28px; padding: 0 10px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--muted); font: 560 12px/1 inherit; cursor: pointer; white-space: nowrap;
+}
+.seg button.is-active { background: var(--raised); color: var(--text); box-shadow: 0 1px 3px var(--shadow); }
+.dar-stage.is-phone .seg button { min-height: 44px; min-width: 44px; padding: 0 10px; }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 580; background: var(--hover); color: var(--muted); white-space: nowrap;
+}
+.pill.ok { background: var(--success-soft); color: var(--success); }
+.pill.warn { background: var(--warning-soft); color: var(--warning); }
+.pill.err { background: var(--error-soft); color: var(--danger); }
+.pill.tonal { background: var(--tonal); color: var(--on-tonal); }
+
+.tab-strip {
+  flex: none; display: flex; align-items: center; gap: 4px; padding: 6px 16px 0;
+  border-bottom: 1px solid var(--sheet-border); overflow-x: auto; scrollbar-width: none;
+}
+.tab-strip::-webkit-scrollbar { display: none; }
+.tab-btn {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 38px; padding: 0 12px;
+  border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted);
+  font: 560 13px/1 inherit; cursor: pointer; white-space: nowrap; flex: none;
+}
+.tab-btn:hover { color: var(--text); }
+.tab-btn.is-active { color: var(--text); border-bottom-color: var(--accent); font-weight: 620; }
+.dar-stage.is-phone .tab-btn { min-height: 44px; }
+
+/* Sections & Grids */
+.sec-block { margin-bottom: 24px; }
+.sec-block:last-child { margin-bottom: 0; }
+.sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 0 0 12px; }
+.sec-head h2 { margin: 0; font-size: 15px; font-weight: 620; letter-spacing: -0.01em; }
+.sec-link { border: 0; background: transparent; color: var(--accent); font: 560 12px/1 inherit; cursor: pointer; padding: 4px 6px; border-radius: 6px; }
+.sec-link:hover { background: var(--hover); }
+
+/* Jump back in quick tiles */
+.jump-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+.dar-stage.is-phone .jump-grid { grid-template-columns: minmax(0, 1fr); }
+.jump-card {
+  display: flex; align-items: center; gap: 11px; padding: 8px 10px 8px 8px;
+  border: 1px solid var(--sheet-border); border-radius: 13px; background: var(--raised);
+  color: var(--text); text-align: left; cursor: pointer; width: 100%; min-width: 0;
+}
+.jump-card:hover { background: var(--hover); }
+.jump-art { width: 52px; height: 52px; border-radius: 9px; overflow: hidden; flex: none; border: 1px solid var(--sheet-border); }
+.jump-meta { flex: 1; min-width: 0; }
+.jump-meta strong { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jump-meta small { display: block; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Album square grid */
+.album-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 16px 14px;
+}
+.dar-stage.is-phone .album-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 12px; }
+.album-card {
+  display: flex; flex-direction: column; gap: 7px; border: 0; padding: 0; background: transparent;
+  color: inherit; text-align: left; cursor: pointer; min-width: 0;
+}
+.album-cover {
+  width: 100%; aspect-ratio: 1 / 1; border-radius: 12px; overflow: hidden;
+  border: 1px solid var(--sheet-border); background: var(--raised); position: relative;
+}
+.album-card:hover .album-cover { border-color: var(--control-border); }
+.album-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.album-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Mix cards (from user's own library) */
+.mix-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+.dar-stage.is-phone .mix-grid { grid-template-columns: minmax(0, 1fr); }
+.mix-card {
+  display: flex; align-items: center; gap: 12px; padding: 12px;
+  border: 1px solid var(--sheet-border); border-radius: 14px; background: var(--raised);
+  color: var(--text); text-align: left; cursor: pointer; width: 100%;
+}
+.mix-card:hover { background: var(--hover); }
+.mix-collage {
+  width: 58px; height: 58px; border-radius: 10px; overflow: hidden; flex: none;
+  display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 1px; background: var(--surface-soft);
+}
+
+/* Dense Track Table */
+.track-table-head, .track-row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) 86px 56px 36px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+}
+.track-table-head {
+  height: 34px; font-size: 11.5px; font-weight: 600; color: var(--muted);
+  border-bottom: 1px solid var(--sheet-border);
+}
+.track-row {
+  min-height: 44px; border-radius: 11px; margin: 2px 0; cursor: pointer;
+}
+.track-row:hover { background: var(--hover); }
+.track-row.is-playing { background: var(--tonal); color: var(--on-tonal); }
+.track-row.is-playing .muted-cell { color: color-mix(in srgb, var(--on-tonal) 82%, transparent); }
+.muted-cell { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dar-stage.is-phone .track-table-head,
+.dar-stage.is-phone .track-row {
+  grid-template-columns: 28px minmax(0, 1fr) 52px 44px;
+  padding: 4px 8px;
+}
+.dar-stage.is-phone .track-row { min-height: 50px; }
+
+/* Artist cards */
+.artist-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 14px;
+}
+.dar-stage.is-phone .artist-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.artist-card {
+  display: flex; flex-direction: column; align-items: center; text-align: center; gap: 8px;
+  padding: 16px 12px; border: 1px solid var(--sheet-border); border-radius: 14px; background: var(--raised);
+  color: var(--text); cursor: pointer;
+}
+.artist-card:hover { background: var(--hover); }
+.artist-orb {
+  width: 74px; height: 74px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 22px; font-weight: 680;
+}
+
+/* Genre cards */
+.genre-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 12px;
+}
+.genre-card {
+  padding: 14px; border: 1px solid var(--sheet-border); border-radius: 13px; background: var(--raised);
+  display: flex; flex-direction: column; gap: 6px; text-align: left; color: var(--text); cursor: pointer;
+}
+.genre-card:hover { background: var(--hover); }
+
+/* Album & Artist Detail Headers */
+.detail-hero {
+  display: flex; align-items: flex-end; gap: 20px; flex-wrap: wrap;
+  padding: 20px; border-bottom: 1px solid var(--sheet-border);
+  background: color-mix(in srgb, var(--tonal) 22%, var(--panel));
+}
+.dar-stage.is-phone .detail-hero { padding: 14px 16px; gap: 14px; }
+.detail-cover-lg {
+  width: 148px; height: 148px; border-radius: 14px; overflow: hidden;
+  border: 1px solid var(--sheet-border); box-shadow: 0 10px 28px var(--shadow); flex: none;
+}
+.dar-stage.is-phone .detail-cover-lg { width: 96px; height: 96px; }
+.detail-hero-meta { flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 6px; }
+.detail-hero-meta h1 { margin: 0; font-size: 24px; font-weight: 660; letter-spacing: -0.02em; line-height: 1.15; }
+.dar-stage.is-phone .detail-hero-meta h1 { font-size: 19px; }
+
+/* Playlist drag-to-reorder rows */
+.pl-row {
+  display: grid;
+  grid-template-columns: 30px 42px minmax(0, 1fr) 54px auto;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--sheet-border);
+  border-radius: 12px;
+  background: var(--raised);
+  margin-bottom: 6px;
+}
+.pl-row.is-dragging { opacity: 0.5; border-style: dashed; border-color: var(--accent); }
+.drag-grip {
+  display: grid; place-items: center; color: var(--muted); cursor: grab;
+  width: 28px; height: 28px; border-radius: 6px;
+}
+.drag-grip:active { cursor: grabbing; }
+.pl-move-btns { display: flex; align-items: center; gap: 2px; }
+
+/* Spoken: Audiobooks & Voice Recordings (NOT albums!) */
+.audiobook-hero {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr);
+  gap: 18px;
+  padding: 16px;
+  border: 1px solid var(--sheet-border);
+  border-radius: 15px;
+  background: var(--raised);
+  margin-bottom: 16px;
+}
+.dar-stage.is-phone .audiobook-hero { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.book-cover-tall {
+  width: 128px; aspect-ratio: 2 / 3; border-radius: 10px; overflow: hidden;
+  border: 1px solid var(--sheet-border); flex: none;
+}
+.dar-stage.is-phone .book-cover-tall { width: 92px; }
+.spoken-controls {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px;
+}
+.chapter-row {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  min-height: 44px; padding: 8px 12px; border: 0; border-radius: 11px;
+  background: transparent; color: var(--text); text-align: left; cursor: pointer;
+}
+.chapter-row:hover { background: var(--hover); }
+.chapter-row.is-active { background: var(--tonal); color: var(--on-tonal); font-weight: 600; }
+
+.recording-row {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 12px 14px; border: 1px solid var(--sheet-border); border-radius: 13px;
+  background: var(--raised); margin-bottom: 8px;
+}
+.waveform {
+  display: flex; align-items: center; gap: 2.5px; height: 28px; flex: 1 1 120px; min-width: 90px;
+}
+.waveform span {
+  flex: 1; border-radius: 2px; background: var(--control-border); opacity: 0.55;
+}
+.waveform span.is-played { background: var(--accent); opacity: 1; }
+
+/* Now Playing Full Stage */
+.np-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(300px, 0.95fr);
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.dar-stage.is-phone .np-stage {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-y: auto;
+}
+.np-left {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 16px; padding: 24px 28px; min-width: 0; overflow-y: auto;
+}
+.dar-stage.is-phone .np-left { padding: 18px 16px; justify-content: flex-start; overflow-y: visible; }
+.np-art-big {
+  width: min(300px, 68vw); aspect-ratio: 1 / 1; border-radius: 16px; overflow: hidden;
+  border: 1px solid var(--sheet-border); box-shadow: 0 18px 46px var(--shadow); flex: none;
+}
+.np-right {
+  border-left: 1px solid var(--sheet-border);
+  display: flex; flex-direction: column; min-height: 0; min-width: 0;
+  background: color-mix(in srgb, var(--surface-soft) 45%, var(--panel));
+}
+.dar-stage.is-phone .np-right { border-left: 0; border-top: 1px solid var(--sheet-border); min-height: 320px; }
+
+.lyric-line {
+  display: block; width: 100%; border: 0; background: transparent; text-align: left;
+  padding: 7px 10px; border-radius: 9px; font: 500 14.5px/1.45 inherit;
+  color: var(--muted); cursor: pointer;
+}
+.lyric-line:hover { background: var(--hover); color: var(--text); }
+.lyric-line.is-active {
+  color: var(--text); font-weight: 660; font-size: 16px;
+  background: color-mix(in srgb, var(--tonal) 55%, transparent);
+}
+
+/* Scrubber */
+.audio-scrub {
+  width: 100%; max-width: 420px; display: flex; flex-direction: column; gap: 6px;
+}
+.scrub-bar {
+  position: relative; height: 6px; border-radius: 999px; background: var(--hover); cursor: pointer;
+}
+.scrub-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+.scrub-times { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+
+/* Direction A: AppFrame Docked Bottom Transport Sheet (Desktop & Phone) */
+.dock-a-wrap {
+  grid-row: 3;
+  padding: 0 var(--sheet-gap) var(--sheet-gap);
+  display: flex;
+  min-width: 0;
+  z-index: 65;
+}
+.dock-a {
+  flex: 1;
+  min-width: 0;
+  border-radius: var(--sheet-radius);
+  border: 1px solid var(--sheet-border);
+  background: var(--raised);
+  box-shadow: 0 8px 26px var(--shadow);
+  padding: 0 16px;
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(260px, 1.4fr) minmax(160px, 1fr);
+  align-items: center;
+  gap: 14px;
+}
+.dar-stage.is-phone .dock-a {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 0 10px 0 10px;
+  gap: 8px;
+}
+.dock-now { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.dock-art { width: 42px; height: 42px; border-radius: 9px; overflow: hidden; flex: none; border: 1px solid var(--sheet-border); }
+.dock-meta { min-width: 0; flex: 1; }
+.dock-meta strong { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dock-meta small { display: block; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dock-center { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
+.dock-btns { display: flex; align-items: center; gap: 6px; }
+.dock-end { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+
+/* Direction B Phone Floating Pill beside Phone + FAB (side-by-side, zero overlap!) */
+.phone-pill-b {
+  position: absolute;
+  left: 14px;
+  right: 80px;
+  bottom: 14px;
+  height: 56px;
+  z-index: 70;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--sheet-border));
+  background: var(--raised);
+  box-shadow: 0 10px 28px var(--shadow);
+  padding: 0 8px 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.phone-pill-b.is-full-width {
+  right: 14px;
+}
+
+/* Files App Phone + FAB (elevates above Dock A; sits side-by-side beside Pill B) */
+.files-phone-fab {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 72;
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  border: 0;
+  background: var(--tonal);
+  color: var(--on-tonal);
+  box-shadow: 0 6px 20px var(--shadow);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.dar-stage.is-phone.has-dock-a .files-phone-fab {
+  bottom: 82px;
+}
+
+/* Files preview inside cross-app screen */
+.folder-shelf {
+  display: flex; gap: 10px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 14px;
+}
+.folder-chip {
+  flex: 0 0 168px; display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px; border-radius: 13px; border: 1px solid var(--sheet-border);
+  background: var(--raised); text-align: left; color: var(--text); cursor: pointer;
+}
+.folder-chip:hover { background: var(--hover); }
+.file-row {
+  display: grid; grid-template-columns: 32px minmax(0, 1fr) 90px 72px;
+  align-items: center; gap: 10px; min-height: 46px; padding: 4px 10px; border-radius: 12px;
+}
+.file-row:hover { background: var(--hover); }
+.dar-stage.is-phone .file-row { grid-template-columns: 32px minmax(0, 1fr) 64px; }
+
+/* Edit tags form */
+.field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.text-input, .text-area {
+  width: 100%; min-height: 36px; padding: 7px 11px; border-radius: 10px;
+  border: 1px solid var(--control-border); background: var(--raised); color: var(--text);
+  font: 450 13px/1.35 inherit;
+}
+.text-area { min-height: 82px; resize: vertical; }
+.dar-stage.is-phone .text-input { min-height: 44px; font-size: 14px; }
+
+.write-file-box {
+  padding: 12px; border-radius: 12px; border: 1px solid var(--sheet-border);
+  background: var(--surface-soft); display: flex; flex-direction: column; gap: 8px;
+}
+
+/* States & Popovers */
+.state-center {
+  max-width: 460px; margin: 32px auto; padding: 28px 24px;
+  border-radius: 16px; border: 1px dashed var(--border); background: var(--raised);
+  text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px;
+}
+.state-icon-ring {
+  width: 52px; height: 52px; border-radius: 16px; background: var(--tonal); color: var(--on-tonal);
+  display: grid; place-items: center;
+}
+.state-icon-ring.is-err { background: var(--error-soft); color: var(--danger); }
+.banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 12px 14px; border-radius: 13px; border: 1px solid var(--sheet-border);
+  background: var(--raised); margin-bottom: 16px;
+}
+.banner.is-err { background: var(--error-soft); border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); }
+
+.popover {
+  position: absolute; z-index: 120; background: var(--popover-bg);
+  backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--popover-border); border-radius: 15px; color: var(--text);
+  box-shadow: 0 16px 40px var(--shadow); padding: 8px;
+}
+.apps-popover { top: 52px; left: 12px; width: min(332px, calc(100% - 24px)); }
+.apps-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 6px; }
+.app-row {
+  display: flex; align-items: center; gap: 9px; padding: 6px 8px; border-radius: 10px;
+  border: 0; background: transparent; color: var(--text); font: 520 13px/1 inherit; cursor: pointer; text-align: left;
+}
+.app-row:hover { background: var(--hover); }
+.app-row.is-current { background: var(--tonal); color: var(--on-tonal); font-weight: 600; }
+.app-badge { width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; flex: none; }
+.tint-files { background: rgba(242, 162, 169, 0.2); color: var(--accent); }
+.tint-photos { background: rgba(216, 137, 175, 0.2); color: var(--rose); }
+.tint-books { background: rgba(255, 196, 147, 0.2); color: var(--warning); }
+.tint-videos { background: rgba(151, 220, 223, 0.2); color: #6bc4c8; }
+.tint-audio { background: rgba(188, 165, 240, 0.2); color: #b9a4ec; }
+.tint-news { background: rgba(235, 198, 132, 0.2); color: var(--warning); }
+.dar-stage[data-theme="light"] .tint-videos { background: #dff1f4; color: #155e6b; }
+.dar-stage[data-theme="light"] .tint-audio { background: #ede6fa; color: #543b8c; }
+
+.prop-card { border: 1px solid var(--sheet-border); border-radius: 13px; background: var(--raised); overflow: hidden; }
+.prop-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border-bottom: 1px solid var(--sheet-border); font-size: 12.5px;
+}
+.prop-row:last-child { border-bottom: 0; }
+.switch {
+  width: 38px; height: 22px; border-radius: 11px; border: 1.5px solid var(--control-border);
+  background: var(--hover); position: relative; cursor: pointer; flex: none; padding: 0;
+}
+.switch::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 15px; height: 15px;
+  border-radius: 50%; background: var(--muted); transition: transform 0.14s;
+}
+.switch[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
+.switch[aria-checked="true"]::after { transform: translateX(16px); background: var(--on-accent); }
+
+.toast {
+  position: absolute; left: 50%; bottom: 86px; transform: translateX(-50%);
+  z-index: 160; padding: 9px 16px; border-radius: 12px; background: var(--text); color: var(--panel);
+  font-size: 12.5px; font-weight: 560; box-shadow: 0 10px 28px var(--shadow); white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+</style>
+</head>
+<body>
+
+<header class="mock-chrome" aria-label="Mockup controls">
+  <span class="mock-badge">Audio mock</span>
+  <div class="mock-group" role="group" aria-label="Direction">
+    <button type="button" class="mock-btn" data-dir="A">A · Bottom transport</button>
+    <button type="button" class="mock-btn" data-dir="B">B · Queue rail &amp; sidebar dock</button>
+  </div>
+  <span class="mock-sep" aria-hidden="true"></span>
+  <div class="mock-group" role="group" aria-label="Screen">
+    <button type="button" class="mock-btn" data-screen="home">Home</button>
+    <button type="button" class="mock-btn" data-screen="library">Library</button>
+    <button type="button" class="mock-btn" data-screen="album">Album</button>
+    <button type="button" class="mock-btn" data-screen="artist">Artist</button>
+    <button type="button" class="mock-btn" data-screen="playlist">Playlist</button>
+    <button type="button" class="mock-btn" data-screen="spoken">Audiobooks</button>
+    <button type="button" class="mock-btn" data-screen="now-playing">Now playing</button>
+    <button type="button" class="mock-btn" data-screen="cross-app">In Files</button>
+    <button type="button" class="mock-btn" data-screen="edit-tags">Edit tags</button>
+    <button type="button" class="mock-btn" data-screen="states">States</button>
+  </div>
+  <span class="mock-sep" aria-hidden="true"></span>
+  <div class="mock-group" role="group" aria-label="Theme">
+    <button type="button" class="mock-btn" data-theme="dark">Nightfall</button>
+    <button type="button" class="mock-btn" data-theme="light">Afterglow</button>
+  </div>
+  <div class="mock-group" role="group" aria-label="Device">
+    <button type="button" class="mock-btn" data-device="desktop">Desktop</button>
+    <button type="button" class="mock-btn" data-device="phone">Phone (390px)</button>
+  </div>
+  <div class="mock-note" id="direction-note"></div>
+</header>
+
+<main class="stage-host" id="stage-host">
+  <div class="dar-stage" id="dar-stage" data-theme="dark"></div>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  const ICON_PATHS = {
+    apps: "M4 5a1 1 0 1 0 2 0a1 1 0 1 0-2 0M11 5a1 1 0 1 0 2 0a1 1 0 1 0-2 0M18 5a1 1 0 1 0 2 0a1 1 0 1 0-2 0M4 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0M11 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0M18 12a1 1 0 1 0 2 0a1 1 0 1 0-2 0M4 19a1 1 0 1 0 2 0a1 1 0 1 0-2 0M11 19a1 1 0 1 0 2 0a1 1 0 1 0-2 0M18 19a1 1 0 1 0 2 0a1 1 0 1 0-2 0",
+    search: "M16 16l5 5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0",
+    settings: "M10 3h4l.6 3 2 .9 2.7-1 2 3.4-2.2 2v2.4l2.2 2-2 3.4-2.7-1-2 .9-.6 3h-4l-.6-3-2-.9-2.7 1-2-3.4 2.2-2v-2.4l-2.2-2 2-3.4 2.7 1 2-.9ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0",
+    menu: "M4 6h16M4 12h16M4 18h16",
+    plus: "M12 4v16M4 12h16",
+    close: "M6 6l12 12M6 18 18 6",
+    back: "m14 5-7 7 7 7",
+    chevron: "m9 5 7 7-7 7",
+    arrowUp: "M12 19V5M6 11l6-6 6 6",
+    arrowDown: "M12 5v14M6 13l6 6 6-6",
+    check: "m5 12 4 4L19 6",
+    play: "M7 5l12 7-12 7Z",
+    pause: "M9 5v14M15 5v14",
+    skipPrev: "M6 5v14M18 6l-9 6 9 6Z",
+    skipNext: "M18 5v14M6 6l9 6-9 6Z",
+    shuffle: "M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5",
+    repeat: "M17 2l3 3-3 3M4 11V9a4 4 0 0 1 4-4h12M7 22l-3-3 3-3M20 13v2a4 4 0 0 1-4 4H4",
+    home: "M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z",
+    media: "M9 18V6l11-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0M20 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0",
+    book: "M4 19.5V4.5A1.5 1.5 0 0 1 5.5 3H20v15H5.5A1.5 1.5 0 0 0 4 19.5ZM4 19.5A1.5 1.5 0 0 0 5.5 21H20v-3",
+    mic: "M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3ZM19 10v1a7 7 0 0 1-14 0v-1M12 18v4",
+    rss: "M5 11a8 8 0 0 1 8 8M5 5a14 14 0 0 1 14 14M6 19.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3",
+    list: "M8 5h13M8 12h13M8 19h13M3 5h.01M3 12h.01M3 19h.01",
+    folder: "M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10H3Z",
+    file: "M6 3h8l4 4v14H6ZM14 3v5h4M9 12h6M9 16h6",
+    speaker: "M11 5 6 9H3v6h3l5 4ZM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13",
+    headphones: "M3 18v-6a9 9 0 0 1 18 0v6M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3ZM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3Z",
+    pencil: "M4 20h4L20 8l-4-4L4 16ZM13 7l4 4",
+    grip: "M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01",
+    moon: "M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z",
+    clock: "M12 7v5l3 2M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0",
+    alert: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 8v5M12 16h.01",
+    expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
+    external: "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5",
+    upload: "M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5",
+    refresh: "M20 7V2m0 5h-5M4 17v5m0-5h5M20 7A9 9 0 0 0 4 8M4 17a9 9 0 0 0 16-1",
+    users: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0M17 4a4 4 0 0 1 0 8M22 21v-2a4 4 0 0 0-3-3.87",
+    star: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z",
+    trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7",
+    video: "M3 6h13v12H3ZM16 10l5-3v10l-5-3",
+    image: "M4 4h16v16H4ZM10.6 9a1.6 1.6 0 1 1-3.2 0 1.6 1.6 0 0 1 3.2 0M4 17l5-5 4 4 2-2 5 5",
+    lyrics: "M5 6h14M5 11h10M5 16h12M18 14l2 2-2 2",
+    bookmark: "M6 3h12v18l-6-4-6 4Z"
+  };
+
+  function ic(name, cls = '') {
+    return `<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON_PATHS[name] || ''}"/></svg>`;
+  }
+
+  function coverSvg(alb) {
+    if (alb.missingArt) {
+      return `<svg width="100%" height="100%" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${alb.title} generated cover">
+        <rect width="200" height="200" fill="${alb.c1}"/>
+        <rect x="14" y="14" width="172" height="172" rx="10" fill="none" stroke="#faeaf3" stroke-opacity="0.18"/>
+        <circle cx="100" cy="82" r="28" fill="none" stroke="${alb.c3}" stroke-width="2" opacity="0.65"/>
+        <circle cx="100" cy="82" r="8" fill="${alb.c3}" opacity="0.65"/>
+        <text x="100" y="144" text-anchor="middle" fill="#faeaf3" font-family="system-ui,sans-serif" font-size="14" font-weight="660">${alb.short || alb.title}</text>
+        <text x="100" y="164" text-anchor="middle" fill="#d9c2d5" font-family="system-ui,sans-serif" font-size="10.5">${alb.artist}</text>
+      </svg>`;
+    }
+    return `<svg width="100%" height="100%" viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${alb.title} cover">
+      <defs>
+        <linearGradient id="ac-${alb.id}" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="${alb.c1}"/>
+          <stop offset="100%" stop-color="${alb.c2}"/>
+        </linearGradient>
+      </defs>
+      <rect width="200" height="200" fill="url(#ac-${alb.id})"/>
+      ${alb.motif === 'waves' ? `
+        <path d="M0 116 Q50 86 100 116 T200 116 L200 200 L0 200 Z" fill="${alb.c3}" opacity="0.34"/>
+        <path d="M0 144 Q50 118 100 144 T200 144 L200 200 L0 200 Z" fill="#150b14" opacity="0.58"/>
+        <circle cx="144" cy="56" r="24" fill="${alb.c3}" opacity="0.72"/>
+      ` : alb.motif === 'bars' ? `
+        <rect x="28" y="42" width="18" height="116" rx="9" fill="${alb.c3}" opacity="0.8"/>
+        <rect x="58" y="64" width="18" height="94" rx="9" fill="${alb.c3}" opacity="0.55"/>
+        <rect x="88" y="34" width="18" height="124" rx="9" fill="${alb.c3}" opacity="0.7"/>
+        <rect x="118" y="76" width="18" height="82" rx="9" fill="${alb.c3}" opacity="0.4"/>
+        <rect x="148" y="54" width="18" height="104" rx="9" fill="${alb.c3}" opacity="0.62"/>
+      ` : alb.motif === 'rings' ? `
+        <circle cx="100" cy="100" r="68" fill="none" stroke="${alb.c3}" stroke-width="2" opacity="0.55"/>
+        <circle cx="100" cy="100" r="46" fill="none" stroke="${alb.c3}" stroke-width="2.5" opacity="0.78"/>
+        <circle cx="100" cy="100" r="22" fill="${alb.c3}" opacity="0.42"/>
+      ` : `
+        <polygon points="34,158 100,40 166,158" fill="${alb.c3}" opacity="0.28"/>
+        <circle cx="100" cy="106" r="32" fill="${alb.c3}" opacity="0.68"/>
+      `}
+    </svg>`;
+  }
+
+  const ALBUMS = [
+    { id: 'still-water', title: 'Still Water Sessions', short: 'Still Water', artist: 'Nadia & The Loom', year: 2024, genre: 'Chamber folk', format: 'FLAC 24/96', tracks: 9, dur: '41m', c1: '#233c48', c2: '#2d1c36', c3: '#8ed6dc', motif: 'waves', missingArt: false },
+    { id: 'night-tram', title: 'Night Tram Echoes', short: 'Night Tram', artist: 'Kamil Okafor', year: 2023, genre: 'Ambient', format: 'FLAC 16/44', tracks: 7, dur: '38m', c1: '#3a254d', c2: '#1b1124', c3: '#cbb7f7', motif: 'rings', missingArt: false },
+    { id: 'cedar-tapes', title: 'Cedar Room Tapes', short: 'Cedar Room', artist: 'Hana Solberg', year: 2025, genre: 'Acoustic', format: 'Opus 192', tracks: 11, dur: '44m', c1: '#4c3224', c2: '#24161f', c3: '#ffc493', motif: 'bars', missingArt: false },
+    { id: 'harbor-vinyl', title: 'Harbor Street 1979', short: 'Harbor Street', artist: 'Tariq Ensemble', year: 1979, genre: 'Jazz', format: 'FLAC 24/48', tracks: 6, dur: '36m', c1: '#4d273b', c2: '#201322', c3: '#f2a2a9', motif: 'geo', missingArt: false, shared: true },
+    { id: 'field-sketches', title: 'Field Sketches Vol. 2', short: 'Field Sketches', artist: 'Nadia & The Loom', year: 2022, genre: 'Chamber folk', format: 'FLAC 16/44', tracks: 8, dur: '33m', c1: '#2a343b', c2: '#1f1824', c3: '#b2dec4', motif: 'waves', missingArt: true },
+    { id: 'brass-study', title: 'Winter Brass Studies', short: 'Winter Brass', artist: 'Maren Lind', year: 2024, genre: 'Modern classical', format: 'MP3 320', tracks: 10, dur: '47m', c1: '#2d3f35', c2: '#1b1824', c3: '#b2dec4', motif: 'bars', missingArt: true }
+  ];
+
+  const TRACKS = [
+    { id: 't1', num: 1, disc: 1, title: 'Glass Harbor', artist: 'Nadia & The Loom', album: 'Still Water Sessions', albId: 'still-water', fmt: 'FLAC', dur: '4:18', plays: 34, rg: '-4.2 dB' },
+    { id: 't2', num: 2, disc: 1, title: 'Lantern on the Pier', artist: 'Nadia & The Loom', album: 'Still Water Sessions', albId: 'still-water', fmt: 'FLAC', dur: '3:52', plays: 28, rg: '-3.8 dB' },
+    { id: 't3', num: 3, disc: 1, title: 'Copper Rain', artist: 'Nadia & The Loom', album: 'Still Water Sessions', albId: 'still-water', fmt: 'FLAC', dur: '5:04', plays: 41, rg: '-4.6 dB' },
+    { id: 't4', num: 4, disc: 1, title: 'Slow Current', artist: 'Nadia & The Loom', album: 'Still Water Sessions', albId: 'still-water', fmt: 'FLAC', dur: '4:41', plays: 19, rg: '-4.0 dB' },
+    { id: 't5', num: 1, disc: 2, title: 'Cedar Afternoon (Tape)', artist: 'Hana Solberg', album: 'Cedar Room Tapes', albId: 'cedar-tapes', fmt: 'Opus', dur: '3:36', plays: 22, rg: '-2.9 dB' },
+    { id: 't6', num: 2, disc: 2, title: 'Platform Four at Dusk', artist: 'Kamil Okafor', album: 'Night Tram Echoes', albId: 'night-tram', fmt: 'FLAC', dur: '6:12', plays: 17, rg: '-5.1 dB' },
+    { id: 't7', num: 3, disc: 2, title: 'Blue Lamp Quartet', artist: 'Tariq Ensemble', album: 'Harbor Street 1979', albId: 'harbor-vinyl', fmt: 'FLAC', dur: '5:48', plays: 14, rg: '-3.4 dB' }
+  ];
+
+  const LYRICS = [
+    { t: '0:42', text: 'Low fog rolling past the breakwater stone' },
+    { t: '0:56', text: 'Every halyard knocking in a quiet key' },
+    { t: '1:14', text: 'Hold the lantern steady till the ferry turns' },
+    { t: '1:31', text: 'Warm light tracing rings across the harbor glass' },
+    { t: '1:49', text: 'No hurry in the tide tonight, no hurry in the wind' },
+    { t: '2:08', text: 'Just cedar wood and salt air keeping time' }
+  ];
+
+  const CHAPTERS = [
+    { idx: 1, title: 'Chapter 1 · Paper and Compass', dur: '42m', done: true },
+    { idx: 2, title: 'Chapter 2 · The Coastal Survey', dur: '51m', done: true },
+    { idx: 3, title: 'Chapter 3 · Soundings in Fog', dur: '48m', done: true },
+    { idx: 4, title: 'Chapter 4 · Winter Instruments', dur: '54m', done: true },
+    { idx: 5, title: 'Chapter 5 · Meridian Notes', dur: '46m', done: true },
+    { idx: 6, title: 'Chapter 6 · The Northern Shoal', dur: '58m', done: false, active: true, left: '24m left' },
+    { idx: 7, title: 'Chapter 7 · Return Passage', dur: '49m', done: false }
+  ];
+
+  const DIRECTIONS = {
+    A: 'Direction A (Bottom transport): Favours full-width transport controls across every app and wide browsing sheets; costs 68px of vertical workspace height while audio is playing.',
+    B: 'Direction B (Queue rail & sidebar dock): Favours an always-visible Queue & Lyrics rail in Audio and zero vertical height loss in other apps (sidebar dock on desktop, pill beside + FAB on phone); costs a narrower Audio sheet on desktop.'
+  };
+
+  const VALID_DIRS = ['A', 'B'];
+  const VALID_SCREENS = ['home', 'library', 'album', 'artist', 'playlist', 'spoken', 'now-playing', 'cross-app', 'edit-tags', 'states'];
+  const VALID_THEMES = ['dark', 'light'];
+  const VALID_DEVICES = ['desktop', 'phone'];
+
+  const state = {
+    dir: 'A',
+    screen: 'home',
+    theme: 'dark',
+    device: 'desktop',
+    sidebarView: 'home',
+    libraryTab: 'albums', // albums | artists | tracks | genres
+    spokenTab: 'audiobooks', // audiobooks | recordings | podcasts
+    npTab: 'lyrics', // queue | lyrics
+    railTab: 'queue', // queue | lyrics
+    stateTab: 'empty', // empty | indexing | fallback | unplayable
+    // Playback
+    playing: true,
+    activeTrackId: 't3',
+    scrubPct: 44,
+    activeLyricIdx: 3,
+    shuffle: false,
+    repeat: false,
+    // Spoken
+    bookChapter: 6,
+    bookSpeed: '1.25×',
+    sleepTimer: '30 min',
+    // Playlist order (reorderable!)
+    playlistOrder: ['t3', 't1', 't5', 't6', 't2'],
+    dragFrom: null,
+    // Edit tags
+    tagTitle: 'Copper Rain',
+    tagArtist: 'Nadia & The Loom',
+    tagAlbumArtist: 'Nadia & The Loom',
+    tagAlbum: 'Still Water Sessions',
+    tagYear: '2024',
+    tagTrack: '3',
+    tagDisc: '1',
+    tagGenre: 'Chamber folk',
+    // Settings / overlays
+    mbEnabled: false,
+    lrclibEnabled: false,
+    replayGain: true,
+    appsOpen: false,
+    settingsOpen: false,
+    drawerOpen: false,
+    toast: ''
+  };
+
+  let toastTimer = null;
+  function showToast(msg) {
+    state.toast = msg;
+    render();
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { state.toast = ''; render(); }, 2500);
+  }
+
+  function currentTrack() {
+    return TRACKS.find(t => t.id === state.activeTrackId) || TRACKS[2];
+  }
+  function currentAlbum() {
+    const tr = currentTrack();
+    return ALBUMS.find(a => a.id === tr.albId) || ALBUMS[0];
+  }
+
+  function parseHash() {
+    const raw = (location.hash || '').replace(/^#/, '');
+    if (!raw) return;
+    const parts = raw.split('/');
+    if (VALID_DIRS.includes(parts[0])) state.dir = parts[0];
+    if (VALID_SCREENS.includes(parts[1])) state.screen = parts[1];
+    if (VALID_THEMES.includes(parts[2])) state.theme = parts[2];
+    if (VALID_DEVICES.includes(parts[3])) state.device = parts[3];
+    syncSidebarFromScreen();
+  }
+
+  function writeHash() {
+    const target = `#${state.dir}/${state.screen}/${state.theme}/${state.device}`;
+    if (location.hash !== target) history.replaceState(null, '', target);
+  }
+
+  function syncSidebarFromScreen() {
+    if (state.screen === 'home') state.sidebarView = 'home';
+    else if (state.screen === 'library') state.sidebarView = state.libraryTab;
+    else if (state.screen === 'album' || state.screen === 'edit-tags') state.sidebarView = 'albums';
+    else if (state.screen === 'artist') state.sidebarView = 'artists';
+    else if (state.screen === 'playlist') state.sidebarView = 'pl-rainy';
+    else if (state.screen === 'spoken') state.sidebarView = state.spokenTab;
+  }
+
+  function syncOuterChrome() {
+    document.body.classList.toggle('is-light-outer', state.theme === 'light');
+    document.querySelectorAll('[data-dir]').forEach(b => b.classList.toggle('is-active', b.dataset.dir === state.dir));
+    document.querySelectorAll('[data-screen]').forEach(b => b.classList.toggle('is-active', b.dataset.screen === state.screen));
+    document.querySelectorAll('[data-theme]').forEach(b => b.classList.toggle('is-active', b.dataset.theme === state.theme));
+    document.querySelectorAll('[data-device]').forEach(b => b.classList.toggle('is-active', b.dataset.device === state.device));
+    document.getElementById('direction-note').innerHTML = `<strong>${state.dir}:</strong> ${DIRECTIONS[state.dir].replace(/^Direction [AB] \([^)]+\): /, '')}`;
+    document.getElementById('stage-host').classList.toggle('is-phone-mode', state.device === 'phone');
+  }
+
+  function renderTopbar() {
+    const appTitle = state.screen === 'cross-app' ? 'Files' : 'Audio';
+    return `
+      <header class="topbar" aria-label="Dar top bar">
+        <button type="button" class="mobile-nav-trigger" data-act="toggle-drawer" aria-label="Open navigation" aria-expanded="${state.drawerOpen}">
+          ${ic('menu')}
+        </button>
+        <div class="topbar-start">
+          <a href="#${state.dir}/home/${state.theme}/${state.device}" class="topbar-brand-mark" aria-label="Dar home">D</a>
+          <button type="button" class="icon-btn" data-act="toggle-apps" aria-label="All apps" aria-expanded="${state.appsOpen}">
+            ${ic('apps')}
+          </button>
+          <span class="topbar-title">${appTitle}</span>
+        </div>
+        <button type="button" class="global-search" data-act="search-toast" aria-label="Search all apps">
+          ${ic('search', 'sm')}
+          <span class="global-search-text">Search all apps…</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+        <div class="topbar-end">
+          <button type="button" class="icon-btn topbar-gear ${state.settingsOpen ? 'is-tonal' : ''}" data-act="toggle-settings" aria-label="${appTitle} settings" aria-expanded="${state.settingsOpen}">
+            ${ic('settings')}
+          </button>
+          <button type="button" class="avatar-btn" data-act="toggle-apps" aria-label="Account and apps">AR</button>
+        </div>
+      </header>
+    `;
+  }
+
+  function renderSidebarPlayerDockB() {
+    if (state.dir !== 'B' || state.device === 'phone') return '';
+    if (state.screen !== 'cross-app') return '';
+    const tr = currentTrack();
+    const alb = currentAlbum();
+    return `
+      <div class="sidebar-player-dock" role="region" aria-label="Audio playing in background">
+        <div style="display:flex;align-items:center;justify-content:space-between;font-size:10.5px;color:var(--muted)">
+          <span style="display:inline-flex;align-items:center;gap:4px">${ic('media', 'xs')} Playing in Audio</span>
+          <button type="button" style="border:0;background:transparent;color:var(--accent);font:600 10.5px/1 inherit;cursor:pointer;padding:0" data-go-screen="now-playing">Open</button>
+        </div>
+        <div class="spd-top">
+          <div class="spd-art">${coverSvg(alb)}</div>
+          <div class="spd-meta">
+            <strong>${tr.title}</strong>
+            <small>${tr.artist}</small>
+          </div>
+        </div>
+        <div class="meter"><div class="meter-fill" style="width:${state.scrubPct}%"></div></div>
+        <div class="spd-controls">
+          <button type="button" class="icon-btn" style="width:30px;height:30px;min-width:30px;min-height:30px" data-act="prev-track" aria-label="Previous track">${ic('skipPrev', 'xs')}</button>
+          <button type="button" class="icon-btn is-accent" style="width:32px;height:32px;min-width:32px;min-height:32px" data-act="toggle-play" aria-label="${state.playing ? 'Pause' : 'Play'}">${ic(state.playing ? 'pause' : 'play', 'xs')}</button>
+          <button type="button" class="icon-btn" style="width:30px;height:30px;min-width:30px;min-height:30px" data-act="next-track" aria-label="Next track">${ic('skipNext', 'xs')}</button>
+          <span class="num" style="font-size:10.5px;color:var(--muted);margin-left:auto">2:14</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSidebar() {
+    if (state.screen === 'cross-app') {
+      // Authentic Dar Files sidebar so maintainer sees Audio docked inside another Dar app
+      return `
+        <aside class="sidebar" aria-label="Files navigation">
+          <button type="button" class="create-btn" data-act="files-new-toast">${ic('plus', 'lg')} <span>New</span></button>
+          <button type="button" class="nav-item" data-act="files-nav-toast">${ic('clock')} <span class="nav-label">Recent</span></button>
+          <button type="button" class="nav-item is-active" aria-current="page">${ic('folder')} <span class="nav-label">All files</span></button>
+          <button type="button" class="nav-item" data-act="files-nav-toast">${ic('star')} <span class="nav-label">Favorites</span></button>
+          <button type="button" class="nav-item" data-act="files-nav-toast">${ic('users')} <span class="nav-label">Shared</span></button>
+          <button type="button" class="nav-item" data-act="files-nav-toast">${ic('trash')} <span class="nav-label">Deleted files</span></button>
+          <div class="side-card">
+            <div style="display:flex;justify-content:space-between"><strong>Storage</strong><span class="num">42.6 / 100 GB</span></div>
+            <div class="meter"><div class="meter-fill" style="width:43%"></div></div>
+            <button type="button" class="sec-link" style="padding:0;text-align:left" data-go-screen="home">Return to Audio</button>
+          </div>
+          ${renderSidebarPlayerDockB()}
+        </aside>
+      `;
+    }
+
+    const navRow = (id, icon, label, count = '', extra = '') => {
+      const active = state.sidebarView === id;
+      return `<button type="button" class="nav-item ${active ? 'is-active' : ''}" data-nav="${id}" ${active ? 'aria-current="page"' : ''}>
+        ${ic(icon)}
+        <span class="nav-label">${label}</span>
+        ${extra}
+        ${count ? `<span class="nav-count">${count}</span>` : ''}
+      </button>`;
+    };
+
+    return `
+      <aside class="sidebar" aria-label="Audio navigation">
+        <button type="button" class="create-btn" data-act="upload-toast">
+          ${ic('plus', 'lg')}
+          <span>Add audio</span>
+        </button>
+        ${navRow('home', 'home', 'Home')}
+        <div class="nav-sec-label">Library</div>
+        ${navRow('albums', 'media', 'Albums', '64')}
+        ${navRow('artists', 'users', 'Artists', '38')}
+        ${navRow('tracks', 'list', 'Tracks', '812')}
+        ${navRow('genres', 'headphones', 'Genres', '12')}
+        <div class="nav-sec-label">Spoken</div>
+        ${navRow('audiobooks', 'book', 'Audiobooks', '7')}
+        ${navRow('recordings', 'mic', 'Recordings', '23')}
+        ${navRow('podcasts', 'rss', 'Downloaded podcasts', '4')}
+        <div class="nav-sec-label">Playlists</div>
+        ${navRow('pl-rainy', 'list', 'Rainy desk sessions', '5')}
+        ${navRow('pl-walk', 'list', 'Morning walks', '14')}
+        <div class="nav-sec-label">Shared with you</div>
+        ${navRow('shared', 'users', "Tariq's Vinyl", '12', '<span class="nav-badge-ro">Read-only</span>')}
+        <div class="side-card">
+          <div style="display:flex;justify-content:space-between"><strong>Audio index</strong><span class="num">846 files</span></div>
+          <div style="font-size:11px">Tags: Embedded · Online off</div>
+        </div>
+      </aside>
+    `;
+  }
+
+  function renderHomeMain() {
+    const clearance = state.dir === 'B' && state.device === 'phone' ? 'with-phone-pill-clearance' : '';
+    return `
+      <div class="sheet-head">
+        <h1>Home</h1>
+        <span class="sheet-head-sub">846 local audio files</span>
+        <div class="sheet-head-end">
+          <button type="button" class="btn sm" data-go-screen="now-playing">${ic('media', 'xs')} Now playing</button>
+        </div>
+      </div>
+      <div class="sheet-scroll ${clearance}">
+        <section class="sec-block" aria-label="Jump back in">
+          <div class="sec-head">
+            <h2>Jump back in</h2>
+            <button type="button" class="sec-link" data-go-screen="library">Open library</button>
+          </div>
+          <div class="jump-grid">
+            <button type="button" class="jump-card" data-go-screen="album">
+              <div class="jump-art">${coverSvg(ALBUMS[0])}</div>
+              <div class="jump-meta">
+                <strong>Still Water Sessions</strong>
+                <small>Nadia &amp; The Loom · FLAC 24/96</small>
+              </div>
+              ${ic('play', 'sm')}
+            </button>
+            <button type="button" class="jump-card" data-go-screen="spoken">
+              <div class="jump-art">${coverSvg({ id: 'jb-bk', title: 'Almanac', short: 'Almanac', artist: 'M4B', c1: '#35284c', c2: '#1f1629', c3: '#cbb7f7', motif: 'rings' })}</div>
+              <div class="jump-meta">
+                <strong>The Cartographer’s Almanac</strong>
+                <small>Audiobook · Ch. 6 · 4h 18m left</small>
+              </div>
+              ${ic('book', 'sm')}
+            </button>
+            <button type="button" class="jump-card" data-go-screen="playlist">
+              <div class="jump-art">${coverSvg(ALBUMS[2])}</div>
+              <div class="jump-meta">
+                <strong>Rainy desk sessions</strong>
+                <small>Playlist · 5 tracks · 22m</small>
+              </div>
+              ${ic('list', 'sm')}
+            </button>
+            <button type="button" class="jump-card" data-go-screen="spoken">
+              <div class="jump-art">${coverSvg({ id: 'jb-rec', title: 'Dec 18', short: 'Voice', artist: 'Opus', c1: '#2d3f39', c2: '#1b1d26', c3: '#b2dec4', missingArt: true })}</div>
+              <div class="jump-meta">
+                <strong>Studio guitar sketch 04</strong>
+                <small>Recording · Resume 03:12 / 07:45</small>
+              </div>
+              ${ic('mic', 'sm')}
+            </button>
+          </div>
+        </section>
+
+        <section class="sec-block" aria-label="Mixes from your library">
+          <div class="sec-head">
+            <h2>Mixes from your library</h2>
+            <span class="sheet-head-sub">Built locally from your tags and plays</span>
+          </div>
+          <div class="mix-grid">
+            <button type="button" class="mix-card" data-go-screen="playlist">
+              <div class="mix-collage">
+                ${coverSvg(ALBUMS[0])}${coverSvg(ALBUMS[1])}${coverSvg(ALBUMS[2])}${coverSvg(ALBUMS[3])}
+              </div>
+              <div style="min-width:0;flex:1">
+                <div style="font-weight:620;font-size:13.5px">Late night ambient</div>
+                <div style="font-size:11.5px;color:var(--muted)">18 tracks · Ambient &amp; Chamber folk</div>
+              </div>
+            </button>
+            <button type="button" class="mix-card" data-go-screen="playlist">
+              <div class="mix-collage">
+                ${coverSvg(ALBUMS[3])}${coverSvg(ALBUMS[0])}${coverSvg(ALBUMS[4])}${coverSvg(ALBUMS[2])}
+              </div>
+              <div style="min-width:0;flex:1">
+                <div style="font-weight:620;font-size:13.5px">Most played lossless</div>
+                <div style="font-size:11.5px;color:var(--muted)">24 tracks · FLAC only · 1h 42m</div>
+              </div>
+            </button>
+            <button type="button" class="mix-card" data-go-screen="playlist">
+              <div class="mix-collage">
+                ${coverSvg(ALBUMS[2])}${coverSvg(ALBUMS[5])}${coverSvg(ALBUMS[1])}${coverSvg(ALBUMS[0])}
+              </div>
+              <div style="min-width:0;flex:1">
+                <div style="font-weight:620;font-size:13.5px">Unplayed additions</div>
+                <div style="font-size:11.5px;color:var(--muted)">12 tracks · Added in the last 30 days</div>
+              </div>
+            </button>
+          </div>
+        </section>
+
+        <section class="sec-block" aria-label="Recently added">
+          <div class="sec-head">
+            <h2>Recently added</h2>
+            <button type="button" class="sec-link" data-go-screen="library">All 64 albums</button>
+          </div>
+          <div class="album-grid">
+            ${ALBUMS.map(a => `
+              <button type="button" class="album-card" data-go-screen="album">
+                <div class="album-cover">${coverSvg(a)}</div>
+                <span class="album-title">${a.title}</span>
+                <span class="album-sub">${a.artist} · ${a.year}${a.shared ? ' · Shared' : ''}</span>
+              </button>
+            `).join('')}
+          </div>
+        </section>
+      </div>
+    `;
+  }
+
+  function renderLibraryMain() {
+    const t = state.libraryTab;
+    const clearance = state.dir === 'B' && state.device === 'phone' ? 'with-phone-pill-clearance' : '';
+    return `
+      <div class="sheet-head">
+        <h1>Library</h1>
+        <span class="pill num">${t === 'tracks' ? '812 tracks' : t === 'albums' ? '64 albums' : t === 'artists' ? '38 artists' : '12 genres'}</span>
+        <div class="sheet-head-end">
+          <button type="button" class="btn sm" data-go-screen="edit-tags">${ic('pencil', 'xs')} Edit tags</button>
+        </div>
+      </div>
+      <nav class="tab-strip" role="tablist" aria-label="Library sections">
+        ${[
+          ['albums', 'Albums'],
+          ['artists', 'Artists'],
+          ['tracks', 'Tracks'],
+          ['genres', 'Genres']
+        ].map(([k, l]) => `<button type="button" role="tab" aria-selected="${t === k}" class="tab-btn ${t === k ? 'is-active' : ''}" data-ltab="${k}">${l}</button>`).join('')}
+      </nav>
+      <div class="sheet-scroll ${clearance}">
+        ${t === 'albums' ? `
+          <div class="album-grid">
+            ${ALBUMS.map(a => `
+              <button type="button" class="album-card" data-go-screen="album">
+                <div class="album-cover">${coverSvg(a)}</div>
+                <span class="album-title">${a.title}</span>
+                <span class="album-sub num">${a.artist} · ${a.format}</span>
+              </button>
+            `).join('')}
+          </div>
+        ` : t === 'artists' ? `
+          <div class="artist-grid">
+            ${[
+              { init: 'NL', name: 'Nadia & The Loom', sub: '2 albums · 17 tracks', bg: '#26444b', fg: '#c8eef2' },
+              { init: 'KO', name: 'Kamil Okafor', sub: '3 albums · 24 tracks', bg: '#3e2d57', fg: '#e9dffb' },
+              { init: 'HS', name: 'Hana Solberg', sub: '1 album · 11 tracks', bg: '#473628', fg: '#f8dfc6' },
+              { init: 'TE', name: 'Tariq Ensemble', sub: '2 albums · Shared', bg: '#4e2d3f', fg: '#fbd8e6' },
+              { init: 'ML', name: 'Maren Lind', sub: '1 album · 10 tracks', bg: '#284136', fg: '#b2dec4' }
+            ].map(ar => `
+              <button type="button" class="artist-card" data-go-screen="artist">
+                <div class="artist-orb" style="background:${ar.bg};color:${ar.fg}">${ar.init}</div>
+                <strong style="font-size:13.5px">${ar.name}</strong>
+                <span style="font-size:11.5px;color:var(--muted)">${ar.sub}</span>
+              </button>
+            `).join('')}
+          </div>
+        ` : t === 'tracks' ? `
+          <div>
+            <div class="track-table-head">
+              <span>#</span><span>Title</span><span class="hide-phone">Artist</span><span class="hide-phone">Album</span><span class="hide-phone">Format</span><span style="text-align:right">Time</span><span></span>
+            </div>
+            ${TRACKS.map(tr => {
+              const active = tr.id === state.activeTrackId;
+              return `<div class="track-row ${active ? 'is-playing' : ''}" data-play-track="${tr.id}">
+                <span class="num muted-cell">${active && state.playing ? ic('speaker', 'xs') : tr.num}</span>
+                <div style="min-width:0">
+                  <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${tr.title}</div>
+                  <div class="muted-cell" style="display:none">${tr.artist}</div>
+                </div>
+                <span class="muted-cell hide-phone">${tr.artist}</span>
+                <span class="muted-cell hide-phone">${tr.album}</span>
+                <span class="hide-phone"><span class="pill">${tr.fmt}</span></span>
+                <span class="num muted-cell" style="text-align:right">${tr.dur}</span>
+                <button type="button" class="icon-btn" style="width:32px;height:32px;min-width:32px;min-height:32px" data-go-screen="edit-tags" aria-label="Edit tags for ${tr.title}">${ic('pencil', 'xs')}</button>
+              </div>`;
+            }).join('')}
+          </div>
+        ` : `
+          <div class="genre-grid">
+            ${[
+              ['Chamber folk', '14 albums · 118 tracks'],
+              ['Ambient', '11 albums · 94 tracks'],
+              ['Acoustic', '9 albums · 88 tracks'],
+              ['Jazz', '12 albums · 96 tracks'],
+              ['Modern classical', '8 albums · 72 tracks'],
+              ['Field recordings', '10 collections · 64 files']
+            ].map(([g, c]) => `
+              <button type="button" class="genre-card" data-ltab="albums">
+                <strong style="font-size:14px">${g}</strong>
+                <span style="font-size:12px;color:var(--muted)">${c}</span>
+              </button>
+            `).join('')}
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderAlbumMain() {
+    const alb = ALBUMS[0];
+    const disc1 = TRACKS.filter(t => t.albId === 'still-water');
+    const clearance = state.dir === 'B' && state.device === 'phone' ? 'with-phone-pill-clearance' : '';
+    return `
+      <div class="sheet-head">
+        <button type="button" class="icon-btn" data-go-screen="library" aria-label="Back to library">${ic('back')}</button>
+        <h2 style="font-size:16px">Album</h2>
+        <div class="sheet-head-end">
+          <button type="button" class="btn sm" data-go-screen="edit-tags">${ic('pencil', 'xs')} Edit tags</button>
+        </div>
+      </div>
+      <div class="sheet-scroll no-pad ${clearance}">
+        <div class="detail-hero">
+          <div class="detail-cover-lg">${coverSvg(alb)}</div>
+          <div class="detail-hero-meta">
+            <h1>${alb.title}</h1>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">
+              <button type="button" class="sec-link" style="padding:0;font-size:13px" data-go-screen="artist">${alb.artist}</button>
+              <span style="color:var(--muted)">· ${alb.year} · ${alb.tracks} tracks · ${alb.dur}</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <span class="pill ok">${alb.format} · Direct play</span>
+              <span class="pill">ReplayGain active</span>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+              <button type="button" class="btn primary" data-act="toggle-play">${ic(state.playing ? 'pause' : 'play', 'sm')} ${state.playing ? 'Pause' : 'Play album'}</button>
+              <button type="button" class="btn" data-act="shuffle-toast">${ic('shuffle', 'sm')} Shuffle</button>
+              <button type="button" class="btn quiet" data-act="show-in-files">${ic('folder', 'sm')} Show in Files</button>
+            </div>
+          </div>
+        </div>
+        <div style="padding:14px 20px 24px">
+          <div style="font-size:11.5px;font-weight:620;color:var(--muted);padding:4px 12px 6px">Disc 1 · /audio/music/Nadia &amp; The Loom/Still Water Sessions</div>
+          ${disc1.map(tr => {
+            const active = tr.id === state.activeTrackId;
+            return `<div class="track-row ${active ? 'is-playing' : ''}" data-play-track="${tr.id}">
+              <span class="num muted-cell">${active && state.playing ? ic('speaker', 'xs') : tr.num}</span>
+              <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${tr.title}</div>
+              <span class="muted-cell hide-phone">${tr.artist}</span>
+              <span class="muted-cell hide-phone num">RG ${tr.rg}</span>
+              <span class="hide-phone"><span class="pill">${tr.fmt}</span></span>
+              <span class="num muted-cell" style="text-align:right">${tr.dur}</span>
+              <button type="button" class="icon-btn" style="width:32px;height:32px;min-width:32px;min-height:32px" data-go-screen="edit-tags" aria-label="Edit tags">${ic('pencil', 'xs')}</button>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderArtistMain() {
+    const artistAlbums = ALBUMS.filter(a => a.artist === 'Nadia & The Loom');
+    const topTracks = TRACKS.filter(t => t.artist === 'Nadia & The Loom');
+    const clearance = state.dir === 'B' && state.device === 'phone' ? 'with-phone-pill-clearance' : '';
+    return `
+      <div class="sheet-head">
+        <button type="button" class="icon-btn" data-go-screen="library" aria-label="Back to library">${ic('back')}</button>
+        <h2 style="font-size:16px">Artist</h2>
+      </div>
+      <div class="sheet-scroll no-pad ${clearance}">
+        <div class="detail-hero">
+          <div class="artist-orb" style="width:104px;height:104px;font-size:32px;background:#26444b;color:#c8eef2">NL</div>
+          <div class="detail-hero-meta">
+            <h1>Nadia &amp; The Loom</h1>
+            <div style="color:var(--muted);font-size:13px">2 albums · 17 tracks in your library · Chamber folk</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+              <button type="button" class="btn primary" data-go-screen="now-playing">${ic('play', 'sm')} Play all</button>
+              <button type="button" class="btn" data-act="shuffle-toast">${ic('shuffle', 'sm')} Shuffle</button>
+            </div>
+          </div>
+        </div>
+        <div style="padding:18px 20px 24px">
+          <section class="sec-block">
+            <div class="sec-head"><h2>Most played in your library</h2></div>
+            ${topTracks.map((tr, i) => `
+              <div class="track-row ${tr.id === state.activeTrackId ? 'is-playing' : ''}" data-play-track="${tr.id}">
+                <span class="num muted-cell">${i + 1}</span>
+                <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${tr.title}</div>
+                <span class="muted-cell hide-phone">${tr.album}</span>
+                <span class="muted-cell hide-phone num">${tr.plays} plays</span>
+                <span class="hide-phone"><span class="pill">${tr.fmt}</span></span>
+                <span class="num muted-cell" style="text-align:right">${tr.dur}</span>
+                <button type="button" class="icon-btn" style="width:32px;height:32px;min-width:32px;min-height:32px" data-go-screen="edit-tags" aria-label="Edit tags">${ic('pencil', 'xs')}</button>
+              </div>
+            `).join('')}
+          </section>
+          <section class="sec-block">
+            <div class="sec-head"><h2>Albums</h2></div>
+            <div class="album-grid">
+              ${artistAlbums.map(a => `
+                <button type="button" class="album-card" data-go-screen="album">
+                  <div class="album-cover">${coverSvg(a)}</div>
+                  <span class="album-title">${a.title}</span>
+                  <span class="album-sub num">${a.year} · ${a.format}${a.missingArt ? ' · Generated cover' : ''}</span>
+                </button>
+              `).join('')}
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPlaylistMain() {
+    const items = state.playlistOrder.map(id => TRACKS.find(t => t.id === id)).filter(Boolean);
+    const clearance = state.dir === 'B' && state.device === 'phone' ? 'with-phone-pill-clearance' : '';
+    return `
+      <div class="sheet-head">
+        <h1>Rainy desk sessions</h1>
+        <span class="pill num">${items.length} tracks · 21m</span>
+        <div class="sheet-head-end">
+          <button type="button" class="btn sm primary" data-go-screen="now-playing">${ic('play', 'xs')} Play</button>
+        </div>
+      </div>
+      <div class="sheet-scroll ${clearance}">
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px">
+          <div class="mix-collage" style="width:76px;height:76px;border-radius:12px">
+            ${coverSvg(ALBUMS[0])}${coverSvg(ALBUMS[1])}${coverSvg(ALBUMS[2])}${coverSvg(ALBUMS[3])}
+          </div>
+          <div style="flex:1;min-width:180px">
+            <div style="font-size:13px;color:var(--muted)">Drag rows by the grip handle or use the up/down buttons to reorder tracks.</div>
+            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+              <button type="button" class="btn sm" data-act="shuffle-toast">${ic('shuffle', 'xs')} Shuffle</button>
+              <button type="button" class="btn sm" data-act="add-tracks-toast">${ic('plus', 'xs')} Add tracks</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="playlist-dropzone">
+          ${items.map((tr, idx) => {
+            const alb = ALBUMS.find(a => a.id === tr.albId) || ALBUMS[0];
+            return `
+              <div class="pl-row" draggable="true" data-pl-idx="${idx}">
+                <span class="drag-grip" title="Drag to reorder" aria-hidden="true">${ic('grip', 'sm')}</span>
+                <div class="dock-art" style="width:38px;height:38px">${coverSvg(alb)}</div>
+                <div style="min-width:0">
+                  <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${tr.title}</div>
+                  <div style="font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${tr.artist} · ${tr.album}</div>
+                </div>
+                <span class="num muted-cell" style="text-align:right">${tr.dur}</span>
+                <div class="pl-move-btns">
+                  <button type="button" class="icon-btn" style="width:32px;height:32px;min-width:32px;min-height:32px" data-move-pl="${idx}:-1" ${idx === 0 ? 'disabled' : ''} aria-label="Move ${tr.title} up">${ic('arrowUp', 'xs')}</button>
+                  <button type="button" class="icon-btn" style="width:32px;height:32px;min-width:32px;min-height:32px" data-move-pl="${idx}:1" ${idx === items.length - 1 ? 'disabled' : ''} aria-label="Move ${tr.title} down">${ic('arrowDown', 'xs')}</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSpokenMain() {
+    const t = state.spokenTab;
+    const clearance = state.dir === 'B' && state.device === 'phone' ? 'with-phone-pill-clearance' : '';
+    return `
+      <div class="sheet-head">
+        <h1>Audiobooks &amp; recordings</h1>
+      </div>
+      <nav class="tab-strip" role="tablist" aria-label="Spoken audio sections">
+        <button type="button" role="tab" aria-selected="${t === 'audiobooks'}" class="tab-btn ${t === 'audiobooks' ? 'is-active' : ''}" data-sptab="audiobooks">Audiobooks (7)</button>
+        <button type="button" role="tab" aria-selected="${t === 'recordings'}" class="tab-btn ${t === 'recordings' ? 'is-active' : ''}" data-sptab="recordings">Recordings (23)</button>
+        <button type="button" role="tab" aria-selected="${t === 'podcasts'}" class="tab-btn ${t === 'podcasts' ? 'is-active' : ''}" data-sptab="podcasts">Downloaded podcasts (4)</button>
+      </nav>
+      <div class="sheet-scroll ${clearance}">
+        ${t === 'audiobooks' ? `
+          <div class="audiobook-hero">
+            <div class="book-cover-tall">${coverSvg({ id: 'ab1', title: 'Almanac', short: 'Almanac', artist: 'M4B', c1: '#35284c', c2: '#1f1629', c3: '#cbb7f7', motif: 'rings' })}</div>
+            <div style="min-width:0;display:flex;flex-direction:column;gap:6px">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="pill tonal">Audiobook · M4B chapters</span>
+                <span class="num" style="font-size:12px;color:var(--muted)">52% · 4h 18m left</span>
+              </div>
+              <h2 style="margin:0;font-size:19px">The Cartographer’s Almanac</h2>
+              <div style="font-size:12.5px;color:var(--muted)">Written by Amina Darwish · Read by Henrik Lind</div>
+              <div class="meter" style="margin:4px 0"><div class="meter-fill" style="width:52%"></div></div>
+              <div class="spoken-controls">
+                <button type="button" class="btn primary" data-act="toggle-play">${ic(state.playing ? 'pause' : 'play', 'sm')} Resume Ch. ${state.bookChapter}</button>
+                <button type="button" class="btn sm" data-act="skip-15-toast">-15s</button>
+                <button type="button" class="btn sm" data-act="skip-30-toast">+30s</button>
+                <button type="button" class="btn sm num" data-act="cycle-speed">Speed ${state.bookSpeed}</button>
+                <button type="button" class="btn sm" data-act="cycle-sleep">${ic('moon', 'xs')} Sleep: ${state.sleepTimer}</button>
+                <button type="button" class="btn sm quiet" data-act="bookmark-toast">${ic('bookmark', 'xs')} Add bookmark</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="sec-head"><h2>Chapters</h2><span class="sheet-head-sub">Saved position per account</span></div>
+          <div class="prop-card">
+            ${CHAPTERS.map(ch => `
+              <button type="button" class="chapter-row ${state.bookChapter === ch.idx ? 'is-active' : ''}" data-book-ch="${ch.idx}">
+                <span style="width:18px;display:grid;place-items:center">${ch.done ? ic('check', 'xs') : state.bookChapter === ch.idx ? ic('play', 'xs') : ''}</span>
+                <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${ch.title}</span>
+                ${ch.left ? `<span class="pill tonal">${ch.left}</span>` : ''}
+                <span class="num" style="font-size:12px;opacity:.8">${ch.dur}</span>
+              </button>
+            `).join('')}
+          </div>
+        ` : t === 'recordings' ? `
+          <div style="font-size:12.5px;color:var(--muted);margin-bottom:12px">Loose files and voice memos from <span class="mono">/audio/recordings/</span> with resume position and speed control.</div>
+          ${[
+            { name: 'Studio guitar sketch 04.opus', date: 'Dec 18 · 21:14', pos: '03:12 / 07:45', pct: 42, bars: [35,62,48,80,55,90,42,72,64,38,85,50,44,68,30] },
+            { name: 'Interview notes — Layla.m4a', date: 'Dec 11 · 14:30', pos: '18:04 / 32:20', pct: 56, bars: [42,50,78,66,45,88,72,58,92,40,60,74,52,36,48] },
+            { name: 'Rain on conservatory roof.wav', date: 'Nov 29 · 06:40', pos: '00:00 / 12:15', pct: 0, bars: [28,34,42,38,44,36,40,32,46,38,35,42,30,36,32] }
+          ].map((rec, idx) => `
+            <div class="recording-row">
+              <button type="button" class="icon-btn is-accent" data-act="toggle-play" aria-label="Play ${rec.name}">${ic(idx === 0 && state.playing ? 'pause' : 'play', 'sm')}</button>
+              <div style="min-width:150px;flex:1">
+                <div style="font-weight:600;font-size:13px">${rec.name}</div>
+                <div class="num" style="font-size:11.5px;color:var(--muted)">${rec.date} · Resume ${rec.pos}</div>
+              </div>
+              <div class="waveform" aria-hidden="true">
+                ${rec.bars.map((h, bi) => `<span class="${(bi / rec.bars.length) * 100 < rec.pct ? 'is-played' : ''}" style="height:${h}%"></span>`).join('')}
+              </div>
+              <button type="button" class="btn sm num" data-act="cycle-speed">${state.bookSpeed}</button>
+              <button type="button" class="btn sm quiet" data-act="show-in-files">${ic('folder', 'xs')} Files</button>
+            </div>
+          `).join('')}
+        ` : `
+          <div class="banner">
+            ${ic('rss')}
+            <div style="flex:1;min-width:180px">
+              <div style="font-weight:600">Podcast subscriptions live in News</div>
+              <div style="font-size:12px;color:var(--muted)">Audio lists podcast episodes you have downloaded into Files. Subscribe and refresh feeds in the News app.</div>
+            </div>
+            <button type="button" class="btn sm tonal" data-act="open-news-toast">${ic('external', 'xs')} Open News</button>
+          </div>
+          <div class="prop-card">
+            <div class="prop-row"><div><strong>Systems Craft #48 — Local-first storage</strong><div style="font-size:11.5px;color:var(--muted)">Downloaded .mp3 · 42m · 14m left</div></div><button type="button" class="btn sm primary" data-act="toggle-play">Resume</button></div>
+            <div class="prop-row"><div><strong>Field Notes #19 — Acoustic architecture</strong><div style="font-size:11.5px;color:var(--muted)">Downloaded .m4a · 56m · Unplayed</div></div><button type="button" class="btn sm" data-act="toggle-play">Play</button></div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderQueueAndLyricsPanel(tabKey, isCompact = false) {
+    const activeTab = state[tabKey];
+    const queue = state.playlistOrder.map(id => TRACKS.find(t => t.id === id)).filter(Boolean);
+    return `
+      <div class="tab-strip" role="tablist" aria-label="Queue and lyrics">
+        <button type="button" role="tab" aria-selected="${activeTab === 'queue'}" class="tab-btn ${activeTab === 'queue' ? 'is-active' : ''}" data-qtab="${tabKey}:queue">Queue (${queue.length})</button>
+        <button type="button" role="tab" aria-selected="${activeTab === 'lyrics'}" class="tab-btn ${activeTab === 'lyrics' ? 'is-active' : ''}" data-qtab="${tabKey}:lyrics">Lyrics</button>
+        ${isCompact ? `<button type="button" class="icon-btn" style="margin-left:auto" data-go-screen="now-playing" aria-label="Expand now playing">${ic('expand', 'sm')}</button>` : ''}
+      </div>
+      <div class="sheet-scroll" style="padding:12px 14px">
+        ${activeTab === 'queue' ? `
+          <div style="display:flex;flex-direction:column;gap:4px">
+            ${queue.map(tr => {
+              const alb = ALBUMS.find(a => a.id === tr.albId) || ALBUMS[0];
+              const isCur = tr.id === state.activeTrackId;
+              return `<button type="button" class="jump-card" style="padding:6px 8px;${isCur ? 'background:var(--tonal);color:var(--on-tonal);border-color:transparent' : ''}" data-play-track="${tr.id}">
+                <div class="dock-art" style="width:36px;height:36px">${coverSvg(alb)}</div>
+                <div class="jump-meta">
+                  <strong>${tr.title}</strong>
+                  <small style="${isCur ? 'color:inherit;opacity:.85' : ''}">${tr.artist}</small>
+                </div>
+                <span class="num" style="font-size:11.5px;opacity:.8">${tr.dur}</span>
+              </button>`;
+            }).join('')}
+          </div>
+        ` : `
+          <div style="font-size:11px;color:var(--muted);padding:0 10px 8px">Synced lyrics · Embedded <span class="mono">.lrc</span> (online lookup off)</div>
+          <div>
+            ${LYRICS.map((l, i) => `
+              <button type="button" class="lyric-line ${state.activeLyricIdx === i ? 'is-active' : ''}" data-lyric="${i}">
+                <span class="num" style="font-size:10.5px;color:var(--muted);margin-right:8px">${l.t}</span>${l.text}
+              </button>
+            `).join('')}
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderNowPlayingMain() {
+    const tr = currentTrack();
+    const alb = currentAlbum();
+    return `
+      <div class="sheet-head">
+        <button type="button" class="icon-btn" data-go-screen="home" aria-label="Back to Audio">${ic('back')}</button>
+        <h2 style="font-size:16px">Now playing</h2>
+        <div class="sheet-head-end">
+          <span class="pill ok hide-phone">${tr.fmt} · Direct play · RG ${tr.rg}</span>
+          <button type="button" class="btn sm" data-go-screen="edit-tags">${ic('pencil', 'xs')} Edit tags</button>
+        </div>
+      </div>
+      <div class="np-stage">
+        <div class="np-left">
+          <div class="np-art-big">${coverSvg(alb)}</div>
+          <div style="text-align:center;max-width:420px">
+            <h1 style="margin:0 0 4px;font-size:22px;font-weight:660">${tr.title}</h1>
+            <div style="font-size:13.5px;color:var(--muted)">${tr.artist} · ${tr.album}</div>
+          </div>
+          <div class="audio-scrub">
+            <div class="scrub-bar" id="audio-scrub" role="slider" tabindex="0" aria-label="Track progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${state.scrubPct}">
+              <div class="scrub-fill" style="width:${state.scrubPct}%"></div>
+            </div>
+            <div class="scrub-times num"><span>2:14</span><span>${tr.dur}</span></div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <button type="button" class="icon-btn ${state.shuffle ? 'is-tonal' : ''}" data-act="toggle-shuffle" aria-label="Shuffle" aria-pressed="${state.shuffle}">${ic('shuffle')}</button>
+            <button type="button" class="icon-btn" data-act="prev-track" aria-label="Previous track">${ic('skipPrev')}</button>
+            <button type="button" class="icon-btn is-accent" style="width:48px;height:48px;min-width:48px;min-height:48px" data-act="toggle-play" aria-label="${state.playing ? 'Pause' : 'Play'}">${ic(state.playing ? 'pause' : 'play', 'lg')}</button>
+            <button type="button" class="icon-btn" data-act="next-track" aria-label="Next track">${ic('skipNext')}</button>
+            <button type="button" class="icon-btn ${state.repeat ? 'is-tonal' : ''}" data-act="toggle-repeat" aria-label="Repeat" aria-pressed="${state.repeat}">${ic('repeat')}</button>
+          </div>
+        </div>
+        <div class="np-right">
+          ${renderQueueAndLyricsPanel('npTab', false)}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCrossAppFilesMain() {
+    const clearance = state.dir === 'B' && state.device === 'phone' ? 'with-phone-pill-clearance' : '';
+    return `
+      <div class="sheet-head">
+        <h1>All files / Projects</h1>
+        <span class="pill tonal hide-phone">${state.dir === 'A' ? 'Dock A: Bottom bar' : 'Dock B: Sidebar card'}</span>
+        <div class="sheet-head-end">
+          <button type="button" class="btn sm" data-go-screen="now-playing">${ic('media', 'xs')} Audio</button>
+        </div>
+      </div>
+      <div class="sheet-scroll ${clearance}">
+        <div class="folder-shelf">
+          <button type="button" class="folder-chip" data-act="files-nav-toast">${ic('folder')} <div><strong>Field Notes</strong><div style="font-size:11px;color:var(--muted)">14 items</div></div></button>
+          <button type="button" class="folder-chip" data-act="files-nav-toast">${ic('folder')} <div><strong>Audio Masters</strong><div style="font-size:11px;color:var(--muted)">28 items</div></div></button>
+          <button type="button" class="folder-chip" data-act="files-nav-toast">${ic('folder')} <div><strong>Archive 2026</strong><div style="font-size:11px;color:var(--muted)">9 items</div></div></button>
+        </div>
+        <div>
+          ${[
+            ['Recording checklist.md', '2 hours ago', '14 KB'],
+            ['Studio layout diagram.svg', 'Yesterday', '86 KB'],
+            ['Tracklist notes.txt', 'Dec 19', '6 KB'],
+            ['Cover print proof.pdf', 'Dec 16', '4.2 MB'],
+            ['Budget 2026.csv', 'Dec 12', '22 KB'],
+            ['Liner notes draft.md', 'Dec 10', '19 KB'],
+            ['Session stems.tar.zst', 'Dec 04', '1.4 GB']
+          ].map(([name, mod, size]) => `
+            <div class="file-row">
+              ${ic('file', 'sm')}
+              <span style="font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${name}</span>
+              <span class="muted-cell hide-phone">${mod}</span>
+              <span class="num muted-cell" style="text-align:right">${size}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderEditTagsPane() {
+    return `
+      <aside class="right-sheet is-overlay-mobile" aria-label="Edit tags pane">
+        <div class="sheet-head">
+          <h2 style="font-size:16px">Edit tags</h2>
+          <div class="sheet-head-end">
+            <button type="button" class="icon-btn" data-go-screen="album" aria-label="Close Edit tags">${ic('close', 'sm')}</button>
+          </div>
+        </div>
+        <div class="sheet-scroll" style="display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;align-items:center;gap:12px">
+            <div class="dock-art" style="width:56px;height:56px">${coverSvg(ALBUMS[0])}</div>
+            <div style="min-width:0;flex:1">
+              <div style="font-weight:600;font-size:13px">03_Copper_Rain.flac</div>
+              <div class="mono" style="font-size:11px;color:var(--muted);word-break:break-all">/audio/music/Nadia &amp; The Loom/Still Water Sessions/</div>
+            </div>
+          </div>
+
+          <label class="field"><span>Title</span><input type="text" class="text-input" value="${state.tagTitle}" data-input="tagTitle"></label>
+          <div class="field-row">
+            <label class="field"><span>Artist</span><input type="text" class="text-input" value="${state.tagArtist}" data-input="tagArtist"></label>
+            <label class="field"><span>Album artist</span><input type="text" class="text-input" value="${state.tagAlbumArtist}" data-input="tagAlbumArtist"></label>
+          </div>
+          <div class="field-row">
+            <label class="field"><span>Album</span><input type="text" class="text-input" value="${state.tagAlbum}" data-input="tagAlbum"></label>
+            <label class="field"><span>Genre</span><input type="text" class="text-input" value="${state.tagGenre}" data-input="tagGenre"></label>
+          </div>
+          <div class="field-row" style="grid-template-columns:1fr 1fr 1fr">
+            <label class="field"><span>Year</span><input type="text" class="text-input num" value="${state.tagYear}" data-input="tagYear"></label>
+            <label class="field"><span>Track</span><input type="text" class="text-input num" value="${state.tagTrack}" data-input="tagTrack"></label>
+            <label class="field"><span>Disc</span><input type="text" class="text-input num" value="${state.tagDisc}" data-input="tagDisc"></label>
+          </div>
+
+          <div class="write-file-box">
+            <div style="font-size:12px;font-weight:620;color:var(--text)">File write-back</div>
+            <div style="font-size:11.5px;color:var(--muted);line-height:1.45">
+              Saving keeps changes in Dar without modifying the original file. Writing tags to the file creates a new Files version that counts toward your storage quota.
+            </div>
+            <div>
+              <button type="button" class="btn sm" data-act="write-to-file">${ic('file', 'xs')} Write to file</button>
+            </div>
+          </div>
+        </div>
+        <div class="pane-foot">
+          <button type="button" class="btn" data-go-screen="album">Cancel</button>
+          <button type="button" class="btn primary" data-act="save-tags-dar">Save in Dar</button>
+        </div>
+      </aside>
+    `;
+  }
+
+  function renderStatesMain() {
+    const t = state.stateTab;
+    const clearance = state.dir === 'B' && state.device === 'phone' ? 'with-phone-pill-clearance' : '';
+    return `
+      <div class="sheet-head">
+        <h1>Library states</h1>
+        <div class="sheet-head-end">
+          <div class="seg" role="tablist" aria-label="State preview">
+            <button type="button" role="tab" aria-selected="${t === 'empty'}" class="${t === 'empty' ? 'is-active' : ''}" data-stab="empty">Empty</button>
+            <button type="button" role="tab" aria-selected="${t === 'indexing'}" class="${t === 'indexing' ? 'is-active' : ''}" data-stab="indexing">Indexing</button>
+            <button type="button" role="tab" aria-selected="${t === 'fallback'}" class="${t === 'fallback' ? 'is-active' : ''}" data-stab="fallback">No art</button>
+            <button type="button" role="tab" aria-selected="${t === 'unplayable'}" class="${t === 'unplayable' ? 'is-active' : ''}" data-stab="unplayable">Error</button>
+          </div>
+        </div>
+      </div>
+      <div class="sheet-scroll ${clearance}">
+        ${t === 'empty' ? `
+          <div class="state-center">
+            <div class="state-icon-ring">${ic('media', 'lg')}</div>
+            <h3>No audio in your library yet</h3>
+            <p>Audio indexes <span class="mono">audio/music</span>, <span class="mono">audio/audiobooks</span> and <span class="mono">audio/recordings</span> in Files. Upload tracks or pick folders in Audio settings.</p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:6px">
+              <button type="button" class="btn primary" data-act="upload-toast">${ic('upload', 'sm')} Add audio</button>
+              <button type="button" class="btn" data-act="toggle-settings">Choose folders</button>
+            </div>
+          </div>
+        ` : t === 'indexing' ? `
+          <div class="banner">
+            <div class="state-icon-ring" style="width:38px;height:38px;border-radius:11px">${ic('refresh', 'sm')}</div>
+            <div style="flex:1;min-width:180px">
+              <div style="font-weight:600;margin-bottom:3px">Indexing audio/music · 1,420 of 3,840 tracks</div>
+              <div class="meter" style="margin-bottom:4px"><div class="meter-fill" style="width:37%"></div></div>
+              <div style="font-size:11.5px;color:var(--muted)">Reading embedded tags, ReplayGain and cover.jpg sidecars. MusicBrainz lookup is off.</div>
+            </div>
+            <button type="button" class="btn sm" data-act="pause-index-toast">Pause</button>
+          </div>
+          <div class="album-grid">
+            ${ALBUMS.slice(0, 4).map(a => `<div class="album-card"><div class="album-cover">${coverSvg(a)}</div><span class="album-title">${a.title}</span><span class="album-sub">${a.artist}</span></div>`).join('')}
+          </div>
+        ` : t === 'fallback' ? `
+          <div style="font-size:12.5px;color:var(--muted);margin-bottom:14px">Online cover lookup is off by default. Albums and recordings without embedded art or <span class="mono">cover.jpg</span> render calm generated covers from local tags.</div>
+          <div class="album-grid">
+            ${[ALBUMS[4], ALBUMS[5], { id: 'fb-rec', title: 'Field Tape 09', short: 'Field Tape 09', artist: 'Recordings · WAV', year: 2026, format: 'WAV', c1: '#352538', c3: '#f2a2a9', missingArt: true }].map(a => `
+              <div class="album-card">
+                <div class="album-cover">${coverSvg(a)}</div>
+                <span class="album-title">${a.title}</span>
+                <span class="album-sub">${a.artist} · Generated fallback</span>
+              </div>
+            `).join('')}
+          </div>
+        ` : `
+          <div class="banner is-err" role="alert">
+            ${ic('alert')}
+            <div style="flex:1;min-width:200px">
+              <div style="font-weight:620">Cannot play tape_transfer_04.ape</div>
+              <div style="font-size:12px;opacity:.92">Unsupported Monkey’s Audio profile or damaged header. Conversion failed; original file is untouched in Files.</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn sm" style="border-color:currentColor;color:inherit" data-act="show-in-files">Show in Files</button>
+              <button type="button" class="btn sm" style="border-color:currentColor;color:inherit" data-act="retry-toast">Retry</button>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderDockA() {
+    if (state.dir !== 'A' || state.screen === 'now-playing') return '';
+    const tr = currentTrack();
+    const alb = currentAlbum();
+    const isPhone = state.device === 'phone';
+    return `
+      <div class="dock-a-wrap">
+        <footer class="dock-a" aria-label="Persistent audio player">
+          <button type="button" class="dock-now" style="border:0;background:transparent;color:inherit;padding:0;cursor:pointer;text-align:left" data-go-screen="now-playing">
+            <div class="dock-art">${coverSvg(alb)}</div>
+            <div class="dock-meta">
+              <strong>${tr.title}</strong>
+              <small>${tr.artist}${state.screen === 'cross-app' ? ' · Audio' : ''}</small>
+            </div>
+          </button>
+
+          ${!isPhone ? `
+            <div class="dock-center">
+              <div class="dock-btns">
+                <button type="button" class="icon-btn" style="width:32px;height:32px;min-width:32px;min-height:32px" data-act="prev-track" aria-label="Previous">${ic('skipPrev', 'sm')}</button>
+                <button type="button" class="icon-btn is-accent" style="width:36px;height:36px;min-width:36px;min-height:36px" data-act="toggle-play" aria-label="${state.playing ? 'Pause' : 'Play'}">${ic(state.playing ? 'pause' : 'play', 'sm')}</button>
+                <button type="button" class="icon-btn" style="width:32px;height:32px;min-width:32px;min-height:32px" data-act="next-track" aria-label="Next">${ic('skipNext', 'sm')}</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;width:100%;max-width:340px">
+                <span class="num" style="font-size:10.5px;color:var(--muted)">2:14</span>
+                <div class="meter" style="flex:1"><div class="meter-fill" style="width:${state.scrubPct}%"></div></div>
+                <span class="num" style="font-size:10.5px;color:var(--muted)">${tr.dur}</span>
+              </div>
+            </div>
+            <div class="dock-end">
+              <span class="pill">${tr.fmt}</span>
+              <button type="button" class="icon-btn" data-go-screen="now-playing" aria-label="Open queue and lyrics">${ic('lyrics', 'sm')}</button>
+              <button type="button" class="icon-btn" data-act="volume-toast" aria-label="Volume">${ic('speaker', 'sm')}</button>
+            </div>
+          ` : `
+            <div class="dock-btns">
+              <button type="button" class="icon-btn is-accent" data-act="toggle-play" aria-label="${state.playing ? 'Pause' : 'Play'}">${ic(state.playing ? 'pause' : 'play', 'sm')}</button>
+              <button type="button" class="icon-btn" data-act="next-track" aria-label="Next track">${ic('skipNext', 'sm')}</button>
+            </div>
+          `}
+        </footer>
+      </div>
+    `;
+  }
+
+  function renderPhonePillB() {
+    if (state.dir !== 'B' || state.device !== 'phone' || state.screen === 'now-playing' || state.screen === 'edit-tags' || state.settingsOpen) return '';
+    const tr = currentTrack();
+    const alb = currentAlbum();
+    const nextToFab = state.screen === 'cross-app';
+    return `
+      <div class="phone-pill-b ${nextToFab ? '' : 'is-full-width'}" role="region" aria-label="Persistent audio mini-player">
+        <button type="button" class="dock-now" style="border:0;background:transparent;color:inherit;padding:0;cursor:pointer;text-align:left;flex:1" data-go-screen="now-playing">
+          <div class="dock-art" style="width:40px;height:40px">${coverSvg(alb)}</div>
+          <div class="dock-meta">
+            <strong>${tr.title}</strong>
+            <small>${tr.artist}</small>
+          </div>
+        </button>
+        <button type="button" class="icon-btn is-accent" data-act="toggle-play" aria-label="${state.playing ? 'Pause' : 'Play'}">${ic(state.playing ? 'pause' : 'play', 'sm')}</button>
+      </div>
+    `;
+  }
+
+  function renderSettingsSheet() {
+    if (!state.settingsOpen) return '';
+    return `
+      <aside class="right-sheet is-overlay-mobile" aria-label="Audio settings">
+        <div class="sheet-head">
+          <h2 style="font-size:16px">Audio settings</h2>
+          <div class="sheet-head-end">
+            <button type="button" class="icon-btn" data-act="toggle-settings" aria-label="Close settings">${ic('close', 'sm')}</button>
+          </div>
+        </div>
+        <div class="sheet-scroll" style="display:flex;flex-direction:column;gap:14px">
+          <div class="prop-card">
+            <div class="prop-row"><span>Music folder</span><strong class="mono">audio/music</strong></div>
+            <div class="prop-row"><span>Audiobooks folder</span><strong class="mono">audio/audiobooks</strong></div>
+            <div class="prop-row"><span>Recordings folder</span><strong class="mono">audio/recordings</strong></div>
+          </div>
+          <div class="prop-card">
+            <div class="prop-row">
+              <div><strong>ReplayGain loudness</strong><div style="font-size:11.5px;color:var(--muted)">Normalize track volume from embedded tags.</div></div>
+              <button type="button" class="switch" role="switch" aria-checked="${state.replayGain}" data-act="toggle-rg" aria-label="ReplayGain"></button>
+            </div>
+            <div class="prop-row">
+              <div><strong>MusicBrainz metadata</strong><div style="font-size:11.5px;color:var(--muted)">Off by default. Background lookup (~1 req/s).</div></div>
+              <button type="button" class="switch" role="switch" aria-checked="${state.mbEnabled}" data-act="toggle-mb" aria-label="MusicBrainz"></button>
+            </div>
+            <div class="prop-row">
+              <div><strong>Online lyrics (LRCLIB)</strong><div style="font-size:11.5px;color:var(--muted)">Off by default. Uses embedded &amp; .lrc files first.</div></div>
+              <button type="button" class="switch" role="switch" aria-checked="${state.lrclibEnabled}" data-act="toggle-lrc" aria-label="LRCLIB"></button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    `;
+  }
+
+  function renderPopovers() {
+    if (!state.appsOpen) return '';
+    return `
+      <div class="popover apps-popover" role="dialog" aria-label="All apps">
+        <div style="font-size:11px;font-weight:600;color:var(--muted);padding:4px 8px 6px">Apps</div>
+        <div class="apps-grid">
+          <button type="button" class="app-row ${state.screen === 'cross-app' ? 'is-current' : ''}" data-go-screen="cross-app"><span class="app-badge tint-files">${ic('folder', 'xs')}</span><span>Files</span></button>
+          <button type="button" class="app-row" data-act="close-popovers"><span class="app-badge tint-photos">${ic('image', 'xs')}</span><span>Photos</span></button>
+          <button type="button" class="app-row" data-act="close-popovers"><span class="app-badge tint-videos">${ic('video', 'xs')}</span><span>Videos</span></button>
+          <button type="button" class="app-row ${state.screen !== 'cross-app' ? 'is-current' : ''}" data-go-screen="home"><span class="app-badge tint-audio">${ic('media', 'xs')}</span><span>Audio</span></button>
+          <button type="button" class="app-row" data-act="close-popovers"><span class="app-badge tint-books">${ic('book', 'xs')}</span><span>Books</span></button>
+          <button type="button" class="app-row" data-act="close-popovers"><span class="app-badge tint-news">${ic('rss', 'xs')}</span><span>News</span></button>
+        </div>
+      </div>
+    `;
+  }
+
+  function render() {
+    syncOuterChrome();
+    writeHash();
+
+    const stage = document.getElementById('dar-stage');
+    stage.dataset.theme = state.theme;
+    stage.classList.toggle('is-phone', state.device === 'phone');
+    stage.classList.toggle('drawer-open', state.drawerOpen);
+    const hasDockA = state.dir === 'A' && state.screen !== 'now-playing';
+    stage.classList.toggle('has-dock-a', hasDockA);
+
+    const isNP = state.screen === 'now-playing';
+    const isEdit = state.screen === 'edit-tags';
+    const isCross = state.screen === 'cross-app';
+    const showDirBRail = state.dir === 'B' && !isNP && !isCross && !isEdit && !state.settingsOpen;
+
+    let mainHtml = '';
+    if (state.screen === 'home') mainHtml = `<section class="sheet" aria-label="Audio home">${renderHomeMain()}</section>`;
+    else if (state.screen === 'library') mainHtml = `<section class="sheet" aria-label="Audio library">${renderLibraryMain()}</section>`;
+    else if (state.screen === 'album') mainHtml = `<section class="sheet" aria-label="Album">${renderAlbumMain()}</section>`;
+    else if (state.screen === 'artist') mainHtml = `<section class="sheet" aria-label="Artist">${renderArtistMain()}</section>`;
+    else if (state.screen === 'playlist') mainHtml = `<section class="sheet" aria-label="Playlist">${renderPlaylistMain()}</section>`;
+    else if (state.screen === 'spoken') mainHtml = `<section class="sheet" aria-label="Audiobooks and recordings">${renderSpokenMain()}</section>`;
+    else if (isNP) mainHtml = `<section class="sheet" aria-label="Now playing">${renderNowPlayingMain()}</section>`;
+    else if (isCross) mainHtml = `<section class="sheet" aria-label="Files with Audio playing">${renderCrossAppFilesMain()}</section>`;
+    else if (isEdit) mainHtml = `<section class="sheet" aria-label="Album">${renderAlbumMain()}</section>`;
+    else if (state.screen === 'states') mainHtml = `<section class="sheet" aria-label="Audio states">${renderStatesMain()}</section>`;
+
+    let rightHtml = '';
+    if (state.settingsOpen) rightHtml = renderSettingsSheet();
+    else if (isEdit) rightHtml = renderEditTagsPane();
+    else if (showDirBRail) {
+      const tr = currentTrack();
+      const alb = currentAlbum();
+      rightHtml = `
+        <aside class="right-sheet is-rail-desktop" aria-label="Now playing rail">
+          <div style="padding:14px 14px 12px;border-bottom:1px solid var(--sheet-border);display:flex;flex-direction:column;gap:10px">
+            <div style="display:flex;align-items:center;gap:10px">
+              <div class="dock-art" style="width:48px;height:48px">${coverSvg(alb)}</div>
+              <div class="dock-meta">
+                <strong>${tr.title}</strong>
+                <small>${tr.artist}</small>
+              </div>
+              <button type="button" class="icon-btn" data-go-screen="now-playing" aria-label="Full now playing">${ic('expand', 'sm')}</button>
+            </div>
+            <div class="meter"><div class="meter-fill" style="width:${state.scrubPct}%"></div></div>
+            <div style="display:flex;align-items:center;justify-content:space-between">
+              <span class="num" style="font-size:11px;color:var(--muted)">2:14 / ${tr.dur}</span>
+              <div class="dock-btns">
+                <button type="button" class="icon-btn" style="width:32px;height:32px;min-width:32px;min-height:32px" data-act="prev-track" aria-label="Previous">${ic('skipPrev', 'xs')}</button>
+                <button type="button" class="icon-btn is-accent" style="width:34px;height:34px;min-width:34px;min-height:34px" data-act="toggle-play" aria-label="${state.playing ? 'Pause' : 'Play'}">${ic(state.playing ? 'pause' : 'play', 'xs')}</button>
+                <button type="button" class="icon-btn" style="width:32px;height:32px;min-width:32px;min-height:32px" data-act="next-track" aria-label="Next">${ic('skipNext', 'xs')}</button>
+              </div>
+            </div>
+          </div>
+          ${renderQueueAndLyricsPanel('railTab', false)}
+        </aside>
+      `;
+    }
+
+    const wsClasses = [
+      'workspace',
+      state.dir === 'B' ? 'is-dir-b' : '',
+      state.dir === 'B' && !showDirBRail && !isEdit && !state.settingsOpen ? 'no-rail' : '',
+      state.dir === 'B' && (isEdit || state.settingsOpen) ? 'has-edit-pane' : '',
+      state.dir === 'A' && (isEdit || state.settingsOpen) ? 'has-right-pane' : '',
+      isNP ? 'is-full-stage' : ''
+    ].filter(Boolean).join(' ');
+
+    const phoneFilesFab = (isCross && state.device === 'phone')
+      ? `<button type="button" class="files-phone-fab" data-act="files-new-toast" aria-label="New file or folder">${ic('plus', 'lg')}</button>`
+      : '';
+
+    stage.innerHTML = `
+      ${renderTopbar()}
+      <div class="${wsClasses}">
+        <button type="button" class="mobile-scrim" data-act="close-drawer" aria-label="Close navigation"></button>
+        ${renderSidebar()}
+        ${mainHtml}
+        ${rightHtml}
+      </div>
+      ${renderDockA()}
+      ${renderPhonePillB()}
+      ${phoneFilesFab}
+      ${renderPopovers()}
+      ${state.toast ? `<div class="toast" role="status" aria-live="polite">${state.toast}</div>` : ''}
+    `;
+
+    // Wire HTML5 drag-to-reorder on Playlist screen
+    const dropzone = document.getElementById('playlist-dropzone');
+    if (dropzone) {
+      dropzone.querySelectorAll('.pl-row').forEach(row => {
+        row.addEventListener('dragstart', () => {
+          state.dragFrom = Number(row.dataset.plIdx);
+          row.classList.add('is-dragging');
+        });
+        row.addEventListener('dragend', () => row.classList.remove('is-dragging'));
+        row.addEventListener('dragover', e => e.preventDefault());
+        row.addEventListener('drop', e => {
+          e.preventDefault();
+          const to = Number(row.dataset.plIdx);
+          if (state.dragFrom !== null && state.dragFrom !== to) {
+            const [moved] = state.playlistOrder.splice(state.dragFrom, 1);
+            state.playlistOrder.splice(to, 0, moved);
+            state.dragFrom = null;
+            showToast('Playlist order updated');
+          }
+        });
+      });
+    }
+
+    const scrub = document.getElementById('audio-scrub');
+    if (scrub) {
+      scrub.addEventListener('click', e => {
+        const r = scrub.getBoundingClientRect();
+        state.scrubPct = Math.max(0, Math.min(100, Math.round(((e.clientX - r.left) / r.width) * 100)));
+        render();
+      });
+    }
+  }
+
+  // Mock bar events
+  document.querySelector('.mock-chrome').addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.dir) { state.dir = b.dataset.dir; state.settingsOpen = false; }
+    if (b.dataset.screen) {
+      state.screen = b.dataset.screen;
+      state.settingsOpen = false;
+      state.drawerOpen = false;
+      syncSidebarFromScreen();
+    }
+    if (b.dataset.theme) state.theme = b.dataset.theme;
+    if (b.dataset.device) { state.device = b.dataset.device; state.drawerOpen = false; }
+    render();
+  });
+
+  // Delegated stage events
+  document.getElementById('dar-stage').addEventListener('click', e => {
+    const nav = e.target.closest('[data-nav]');
+    if (nav) {
+      const id = nav.dataset.nav;
+      state.sidebarView = id;
+      state.drawerOpen = false;
+      state.settingsOpen = false;
+      if (id === 'home') state.screen = 'home';
+      else if (['albums', 'artists', 'tracks', 'genres', 'shared'].includes(id)) {
+        state.libraryTab = id === 'shared' ? 'albums' : id;
+        state.screen = 'library';
+      } else if (['audiobooks', 'recordings', 'podcasts'].includes(id)) {
+        state.spokenTab = id;
+        state.screen = 'spoken';
+      } else if (id.startsWith('pl-')) {
+        state.screen = 'playlist';
+      }
+      render();
+      return;
+    }
+
+    const go = e.target.closest('[data-go-screen]');
+    if (go) {
+      state.screen = go.dataset.goScreen;
+      state.appsOpen = false;
+      state.settingsOpen = false;
+      syncSidebarFromScreen();
+      render();
+      return;
+    }
+
+    const ltab = e.target.closest('[data-ltab]');
+    if (ltab) { state.libraryTab = ltab.dataset.ltab; state.sidebarView = state.libraryTab; render(); return; }
+
+    const sptab = e.target.closest('[data-sptab]');
+    if (sptab) { state.spokenTab = sptab.dataset.sptab; state.sidebarView = state.spokenTab; render(); return; }
+
+    const qtab = e.target.closest('[data-qtab]');
+    if (qtab) {
+      const [key, val] = qtab.dataset.qtab.split(':');
+      state[key] = val;
+      render();
+      return;
+    }
+
+    const stab = e.target.closest('[data-stab]');
+    if (stab) { state.stateTab = stab.dataset.stab; render(); return; }
+
+    const pt = e.target.closest('[data-play-track]');
+    if (pt && !e.target.closest('[data-go-screen]')) {
+      state.activeTrackId = pt.dataset.playTrack;
+      state.playing = true;
+      render();
+      return;
+    }
+
+    const lyric = e.target.closest('[data-lyric]');
+    if (lyric) {
+      state.activeLyricIdx = Number(lyric.dataset.lyric);
+      state.scrubPct = Math.min(95, 18 + state.activeLyricIdx * 13);
+      render();
+      return;
+    }
+
+    const ch = e.target.closest('[data-book-ch]');
+    if (ch) { state.bookChapter = Number(ch.dataset.bookCh); showToast(`Jumped to Chapter ${state.bookChapter}`); return; }
+
+    const mv = e.target.closest('[data-move-pl]');
+    if (mv) {
+      const [idxStr, dirStr] = mv.dataset.movePl.split(':');
+      const idx = Number(idxStr), d = Number(dirStr);
+      const next = idx + d;
+      if (next >= 0 && next < state.playlistOrder.length) {
+        const tmp = state.playlistOrder[idx];
+        state.playlistOrder[idx] = state.playlistOrder[next];
+        state.playlistOrder[next] = tmp;
+        render();
+      }
+      return;
+    }
+
+    const act = e.target.closest('[data-act]');
+    if (act) {
+      const a = act.dataset.act;
+      if (a === 'toggle-apps') { state.appsOpen = !state.appsOpen; render(); }
+      else if (a === 'close-popovers') { state.appsOpen = false; render(); }
+      else if (a === 'toggle-settings') { state.settingsOpen = !state.settingsOpen; state.drawerOpen = false; render(); }
+      else if (a === 'toggle-drawer') { state.drawerOpen = !state.drawerOpen; render(); }
+      else if (a === 'close-drawer') { state.drawerOpen = false; render(); }
+      else if (a === 'toggle-play') { state.playing = !state.playing; render(); }
+      else if (a === 'prev-track' || a === 'next-track') {
+        const idx = TRACKS.findIndex(t => t.id === state.activeTrackId);
+        const step = a === 'next-track' ? 1 : -1;
+        state.activeTrackId = TRACKS[(idx + step + TRACKS.length) % TRACKS.length].id;
+        state.playing = true;
+        render();
+      }
+      else if (a === 'toggle-shuffle') { state.shuffle = !state.shuffle; render(); }
+      else if (a === 'toggle-repeat') { state.repeat = !state.repeat; render(); }
+      else if (a === 'cycle-speed') {
+        const sp = ['0.8×', '1×', '1.25×', '1.5×', '1.75×', '2×'];
+        state.bookSpeed = sp[(sp.indexOf(state.bookSpeed) + 1) % sp.length];
+        render();
+      }
+      else if (a === 'cycle-sleep') {
+        const sl = ['Off', '15 min', '30 min', '45 min', 'End of chapter'];
+        state.sleepTimer = sl[(sl.indexOf(state.sleepTimer) + 1) % sl.length];
+        render();
+      }
+      else if (a === 'save-tags-dar') { showToast('Saved changes in Dar (original file untouched)'); state.screen = 'album'; render(); }
+      else if (a === 'write-to-file') { showToast('Wrote tags to file · new Files version created'); }
+      else if (a === 'toggle-rg') { state.replayGain = !state.replayGain; showToast('Saved'); }
+      else if (a === 'toggle-mb') { state.mbEnabled = !state.mbEnabled; showToast('Saved'); }
+      else if (a === 'toggle-lrc') { state.lrclibEnabled = !state.lrclibEnabled; showToast('Saved'); }
+      else if (a === 'open-news-toast') showToast('Opens Podcasts & media in Dar News');
+      else if (a === 'show-in-files') showToast('Opens folder in Files');
+      else if (a === 'upload-toast') showToast('Opens Files upload picker for /audio/');
+      else if (a === 'files-new-toast') showToast('Opens Files + New menu');
+      else if (a === 'files-nav-toast') showToast('Files view stays responsive while Audio plays');
+      else if (a === 'shuffle-toast') showToast('Shuffling tracks');
+      else if (a === 'add-tracks-toast') showToast('Opens track picker');
+      else if (a === 'skip-15-toast') showToast('Rewound 15 seconds');
+      else if (a === 'skip-30-toast') showToast('Skipped forward 30 seconds');
+      else if (a === 'bookmark-toast') showToast('Bookmark saved at Ch. 6 · 34:10');
+      else if (a === 'volume-toast') showToast('Volume 80%');
+      else if (a === 'search-toast') showToast('Opens Dar Spotlight search (Ctrl K)');
+      else if (a === 'pause-index-toast') showToast('Indexing paused');
+      else if (a === 'retry-toast') showToast('Retrying probe…');
+    }
+  });
+
+  document.getElementById('dar-stage').addEventListener('input', e => {
+    const inp = e.target.closest('[data-input]');
+    if (inp) state[inp.dataset.input] = inp.value;
+  });
+
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      state.appsOpen = false;
+      state.drawerOpen = false;
+      render();
+    }
+  });
+
+  window.addEventListener('hashchange', () => { parseHash(); render(); });
+  parseHash();
+  render();
+})();
+</script>
+</body>
+</html>
