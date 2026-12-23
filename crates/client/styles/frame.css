@@ -279,20 +279,21 @@
   border:1px solid var(--sheet-border);
 }
 .user-theme-switch button{
+  display:grid;
+  place-items:center;
   min-height:28px;
   padding:4px 6px;
   border:0;
   border-radius:8px;
   background:transparent;
   color:var(--muted);
-  font:520 11.5px/1 inherit;
   cursor:pointer;
 }
+.user-theme-switch .icon{width:18px;height:18px}
 .user-theme-switch button:hover{color:var(--text)}
 .user-theme-switch button.is-active{
   background:var(--raised);
   color:var(--text);
-  font-weight:600;
   box-shadow:0 1px 3px var(--shadow);
 }
 .user-menu-list{display:flex;flex-direction:column;padding-top:4px}

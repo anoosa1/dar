@@ -383,19 +383,30 @@ fn InlineThemeSwitch(session: BrowserSession) -> impl IntoView {
     };
     view! {
         <div class="user-theme-switch" role="radiogroup" aria-label="Appearance">
-            {[("latte", "Afterglow"), ("mocha", "Nightfall"), ("system", "System")]
+            {[
+                ("latte", "Afterglow", "Light", view! { <Icon name="sun"/> }.into_any()),
+                ("mocha", "Nightfall", "Dark", view! { <Icon name="moon"/> }.into_any()),
+                ("system", "System", "Follow system", view! {
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/>
+                        <path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor"/>
+                    </svg>
+                }.into_any()),
+            ]
                 .into_iter()
-                .map(|(val, label)| {
+                .map(|(val, label, title, icon)| {
                     view! {
                         <button
                             type="button"
                             role="radio"
+                            aria-label=label
+                            title=title
                             aria-checked=move || (current.get() == val).to_string()
                             class=move || if current.get() == val { "is-active" } else { "" }
                             disabled=move || busy.get()
                             on:click=move |_| pick(val)
                         >
-                            {label}
+                            {icon}
                         </button>
                     }
                 })

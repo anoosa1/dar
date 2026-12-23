@@ -31,6 +31,9 @@ Built from `crates/client/styles/frame.css` and `WorkspaceHeader` / `AllAppsSwit
 - Twilight Afterglow (light) and Nightfall (dark), plus System. Plum/violet
   structure, orchid/rose actions, neutral text, distinct error/success/warning.
   Stored `latte`/`mocha` preference values stay compatible.
+- The desktop and mobile account menus use icon-only appearance buttons. A sun
+  selects Afterglow, a moon selects Nightfall and a half-filled circle follows
+  the system theme.
 - Quiet Twilight controls: outlined fields, square checkboxes, circular radios,
   accent checked states, rounded neutral scroll thumbs, themed upload buttons.
   Keep native keyboard behavior, mixed/disabled states and forced colors.
