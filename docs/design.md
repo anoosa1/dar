@@ -393,7 +393,9 @@ Selected from [settings mock B](spacetimedb/settings-revamp-mock-b.html) over
   open details and reader full-bleed with `Back` and respect Focus mode. See [Books](books.md).
 - **Git:** selected [mock B](spacetimedb/git-mocks.html) over A (November 16), updated with the
   [Git redesign](spacetimedb/git-redesign-mock.html): its own app. Every Files folder that keeps
-  history is a repository. Sidebar views (Overview, Repositories, Pull requests, Agent branches),
+  history is a repository. Empty tracked folders explain that Files follows main and link to Git.
+  When main is missing, Code shows the available branch in the picker and keeps it selected
+  while browsing files. Sidebar views (Overview, Repositories, Pull requests, Agent branches),
   owned and shared repositories, and a compact HTTPS & keys trigger at the bottom; New repository
   (right pane) creates a folder with a README and first commit, or keeps history on an existing
   folder. In the isolated pilot, the same selector offers Native Git for a new empty

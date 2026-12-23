@@ -13,8 +13,105 @@ pub const SUITE: Suite = Suite {
     cases: &[
         case!(git_interop_and_web_merges, 600),
         case!(large_push_and_restore, 180),
+        case!(first_push_to_another_branch, 120),
     ],
 };
+
+/// A repository whose first push is not `main` can be read in Git without naming a ref. Files
+/// stays empty until `main` exists; then both follow it.
+async fn first_push_to_another_branch(t: &Ctx) -> Result<()> {
+    let base = t.fixture().await?.base.clone();
+    let session = login(&base).await?;
+    let db = session.connect().await?;
+    let id = uuid();
+    let name = format!("Branch first {}", &uuid()[..6]);
+    reducer(|done| {
+        db.reducers
+            .create_folder_then(id.clone(), String::new(), name.clone(), done)
+    })
+    .await?;
+    session
+        .post(
+            &format!("/api/v1/files/history/{id}"),
+            &json!({ "action": "track" }),
+        )
+        .await?
+        .expect(200)?;
+    let repo = format!("/api/v1/git/repositories/{id}");
+    let picker = format!("/api/v1/files/picker?parentId={id}&cursor=&kind=file");
+
+    // Nothing pushed: an empty listing, and no ZIP to read.
+    let empty = session.get_json(&format!("{repo}/tree")).await?;
+    assert_eq!(empty["ref"], "main");
+    assert_eq!(empty["entries"], json!([]));
+    session.get(&format!("{repo}/archive")).await?.expect(404)?;
+
+    let secret = create_app_password(&session, "Branch first", "write").await?;
+    let work = t.temp("dar-git-branch-first")?;
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        run_git(
+            cwd,
+            &work,
+            "Ada Lovelace",
+            "ada@example.com",
+            "admin",
+            &secret,
+            args,
+            true,
+            None,
+        )
+    };
+    let url = format!("{base}/dav/git/{id}.git");
+    git(&work, &["init", "-q", "-b", "feat/first", "local"])?;
+    let local = work.join("local");
+    std::fs::create_dir(local.join("src"))?;
+    std::fs::write(local.join("README.md"), "# Branch first\n")?;
+    std::fs::write(local.join("src/lib.rs"), "// lib\n")?;
+    git(&local, &["add", "-A"])?;
+    git(&local, &["commit", "-qm", "First"])?;
+    git(&local, &["push", "-q", &url, "feat/first"])?;
+
+    let names = |tree: &Value| -> Vec<String> {
+        tree["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let tree = session.get_json(&format!("{repo}/tree")).await?;
+    assert_eq!(tree["ref"], "feat/first");
+    assert_eq!(names(&tree), ["src", "README.md"]);
+    let nested = session.get_json(&format!("{repo}/tree?path=src")).await?;
+    assert_eq!(names(&nested), ["lib.rs"]);
+    session
+        .get(&format!("{repo}/blob?path=README.md"))
+        .await?
+        .expect(200)?;
+    session.get(&format!("{repo}/archive")).await?.expect(200)?;
+    assert_eq!(session.get_json(&repo).await?["commits"], 1);
+    // A ref that was asked for is never replaced by another one.
+    session
+        .get(&format!("{repo}/tree?ref=main"))
+        .await?
+        .expect(404)?;
+    assert_eq!(session.get_json(&picker).await?["items"], json!([]));
+
+    // Creating main from the pushed branch fills the folder and becomes the default.
+    git(&local, &["push", "-q", &url, "feat/first:refs/heads/main"])?;
+    assert_eq!(
+        session.get_json(&format!("{repo}/tree")).await?["ref"],
+        "main"
+    );
+    let files = session.get_json(&picker).await?;
+    assert!(
+        files["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["name"] == "README.md")),
+        "{files}"
+    );
+    Ok(())
+}
 
 async fn large_push_and_restore(t: &Ctx) -> Result<()> {
     let work = t.temp("dar-git-large")?;

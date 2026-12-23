@@ -311,6 +311,30 @@ async fn ref_of(dir: &Path, name: Option<&str>, kinds: &[&str]) -> Result<String
 }
 const BOTH: [&str; 2] = ["heads", "tags"];
 
+/// Git can be browsed before the first push to main. Prefer an ordinary
+/// branch to a tag and use ref order so the choice is stable across reads.
+/// Files and writes still follow main exclusively.
+fn browse_ref(state: &GitState) -> Option<&str> {
+    if state.main.is_some() {
+        return Some(MAIN_REF);
+    }
+    state
+        .refs
+        .iter()
+        .map(|r| r.name.as_str())
+        .filter(|name| {
+            (name.starts_with("refs/heads/") && !name.starts_with("refs/heads/agent/"))
+                || name.starts_with("refs/tags/")
+        })
+        .min()
+}
+
+fn short_ref(name: &str) -> &str {
+    name.strip_prefix("refs/heads/")
+        .or_else(|| name.strip_prefix("refs/tags/"))
+        .unwrap_or(name)
+}
+
 /// A full commit ID the repository has.
 async fn commit_of(dir: &Path, value: &str) -> Result<String> {
     if !is_sha(value) {
@@ -460,8 +484,9 @@ impl Git<'_> {
                 )
                 .await?,
             );
-            let commits: u64 = if state.main.is_some() {
-                text(&run(&dir, &["rev-list", "--count", "refs/heads/main"]).await?)
+            let default = browse_ref(&state);
+            let commits: u64 = if let Some(reference) = default {
+                text(&run(&dir, &["rev-list", "--count", reference]).await?)
                     .parse()
                     .unwrap_or(0)
             } else {
@@ -494,8 +519,8 @@ impl Git<'_> {
                 }
             }
             let mut description = String::new();
-            if state.main.is_some() {
-                let listing = lines(&run(&dir, &["ls-tree", "-l", "refs/heads/main"]).await?);
+            if let Some(reference) = default {
+                let listing = lines(&run(&dir, &["ls-tree", "-l", reference]).await?);
                 let readme = listing.iter().find_map(|line| {
                     let (meta, name) = line.split_once('\t')?;
                     let parts: Vec<&str> = meta.split_whitespace().collect();
@@ -690,12 +715,12 @@ pub(crate) async fn files_read(r: &Api<'_>, id: &str, content: bool) -> Result<R
         ));
     };
     let pin = r.query.get("commit").unwrap_or(main);
-    if !is_sha(pin)
-        || (pin != main
-            && plain(&dir, &["merge-base", "--is-ancestor", pin, main])
-                .await?
-                .code
-                != 0)
+    commit_of(&dir, pin).await?;
+    if pin != main
+        && plain(&dir, &["merge-base", "--is-ancestor", pin, main])
+            .await?
+            .code
+            != 0
     {
         return Err(AppError::not_found());
     }
@@ -704,29 +729,16 @@ pub(crate) async fn files_read(r: &Api<'_>, id: &str, content: bool) -> Result<R
         if !r.query.contains_key("commit") {
             return Err(AppError::invalid());
         }
-        return blob(r, &dir, Some(pin), path).await;
+        return blob(r, &dir, pin, path).await;
     }
-    let mut listing = tree(&dir, &state, Some(pin), path).await?;
+    let mut listing = tree(&dir, pin, path).await?;
     listing["storage"] = json!("native");
     listing["commit"] = json!(pin);
     listing["ref"] = json!("main");
     Ok(json_response(&listing, StatusCode::OK))
 }
 
-async fn tree(
-    dir: &Path,
-    state: &GitState,
-    reference: Option<&String>,
-    path_value: Option<&String>,
-) -> Result<Value> {
-    if state.main.is_none() && state.refs.is_empty() {
-        return Ok(json!({ "ref": "main", "sha": "", "path": "", "entries": [] }));
-    }
-    let full = match reference {
-        Some(r) if is_sha(r) => commit_of(dir, r).await?,
-        Some(r) => ref_of(dir, Some(r), &BOTH).await?,
-        None => MAIN_REF.to_owned(),
-    };
+async fn tree(dir: &Path, full: &str, path_value: Option<&String>) -> Result<Value> {
     let path = tree_path(path_value)?;
     let sha = text(
         &run(
@@ -843,11 +855,7 @@ async fn tree(
                 && e["size"].as_u64().unwrap_or(0) <= README
         })
         .map(|e| e["path"].as_str().unwrap_or_default().to_owned());
-    let short = full
-        .strip_prefix("refs/heads/")
-        .or_else(|| full.strip_prefix("refs/tags/"))
-        .unwrap_or(&full)
-        .to_owned();
+    let short = short_ref(full);
     let mut value = json!({ "ref": short, "sha": sha, "path": path, "entries": entries });
     if let Some(readme) = readme {
         let content = String::from_utf8_lossy(
@@ -1259,12 +1267,7 @@ fn download_name(value: &str) -> String {
     out
 }
 
-async fn archive(dir: &Path, reference: &str, name: &str) -> Result<Response> {
-    let full = if is_sha(reference) {
-        commit_of(dir, reference).await?
-    } else {
-        ref_of(dir, Some(reference), &BOTH).await?
-    };
+async fn archive(dir: &Path, full: &str, name: &str) -> Result<Response> {
     let sha = text(
         &run(
             dir,
@@ -1276,7 +1279,7 @@ async fn archive(dir: &Path, reference: &str, name: &str) -> Result<Response> {
     let label = format!(
         "{}-{}",
         if base.is_empty() { "repository" } else { &base },
-        download_name_ref(reference)
+        download_name_ref(short_ref(full))
     );
     let prefix = format!("--prefix={label}/");
     let mut child = git_command(
@@ -1333,20 +1336,9 @@ fn download_name_ref(value: &str) -> String {
 async fn blob(
     r: &Api<'_>,
     dir: &Path,
-    reference: Option<&String>,
+    full: &str,
     path_value: Option<&String>,
 ) -> Result<Response> {
-    let full = match reference {
-        Some(v) if is_sha(v) => commit_of(dir, v).await?,
-        other => {
-            ref_of(
-                dir,
-                Some(other.map(String::as_str).unwrap_or("main")),
-                &BOTH,
-            )
-            .await?
-        }
-    };
     let path = tree_path(path_value)?;
     if path.is_empty() {
         return Err(AppError::not_found());
@@ -1359,7 +1351,7 @@ async fn blob(
                 "ls-tree",
                 "-z",
                 "-l",
-                &full,
+                full,
                 "--",
                 &path,
             ],
@@ -2078,23 +2070,27 @@ pub async fn handle(r: &Api<'_>, body: Body) -> Result<Response> {
         return Err(AppError::not_found());
     }
     let repos = &r.runtime.git;
-    if segment == "archive" {
-        let _guard = repos.lock(folder_id).await;
-        let (dir, state) = repos.sync_locked(g.session(), folder_id).await?;
-        return archive(
-            &dir,
-            &r.q_opt("ref").unwrap_or_else(|| "main".into()),
-            &state.name,
-        )
-        .await;
-    }
     let _guard = repos.lock(folder_id).await;
     let (dir, state) = repos.sync_locked(g.session(), folder_id).await?;
-    if segment == "blob" {
-        return blob(r, &dir, r.query.get("ref"), r.query.get("path")).await;
+    if matches!(segment, "tree" | "blob" | "archive") {
+        let full = match r.query.get("ref") {
+            Some(name) if is_sha(name) => commit_of(&dir, name).await?,
+            Some(name) => ref_of(&dir, Some(name), &BOTH).await?,
+            None => match browse_ref(&state) {
+                Some(name) => name.to_owned(),
+                None if segment == "tree" => {
+                    return send(json!({ "ref": "main", "sha": "", "path": "", "entries": [] }));
+                }
+                None => return Err(AppError::not_found()),
+            },
+        };
+        return match segment {
+            "archive" => archive(&dir, &full, &state.name).await,
+            "blob" => blob(r, &dir, &full, r.query.get("path")).await,
+            _ => send(tree(&dir, &full, r.query.get("path")).await?),
+        };
     }
     let value = match (segment, sha) {
-        ("tree", _) => tree(&dir, &state, r.query.get("ref"), r.query.get("path")).await?,
         ("commits", Some(sha)) => {
             let mut detail = commit_detail(&dir, &sha).await?;
             if state.storage == Storage::Native {

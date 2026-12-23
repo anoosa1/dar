@@ -92,6 +92,10 @@ an app password: Files read access clones and fetches, Files write access pushes
   kept without changing the folder; force pushes and deletions work. Their content
   belongs to no file and counts against the quota until nothing reaches it.
   `refs/heads/agent/*` belongs to Agent.
+- **Browsing before main exists.** Git opens the first non-Agent branch in
+  alphabetical order, or the first tag if there are no such branches. Explicit
+  refs still take precedence. Only a push or commit to `main` populates the
+  tracked folder from Git.
 - **Large pushes and restores** use the SpacetimeDB SDK's binary connection
   for metadata that could exceed the 2 MiB HTTP limit. The runtime sends
   each operation once and waits for the same database transaction to finish.

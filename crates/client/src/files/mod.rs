@@ -2329,6 +2329,10 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         let q = !query.with(String::is_empty);
         let filtered = type_filter.get() != "all";
         let locked_here = in_locked.get();
+        let tracked = s == "files"
+            && !q
+            && !filtered
+            && folder.with(|id| overview.with(|o| o.tracked_folder_ids.contains(id)));
         let icon = if s == "trash" {
             "trash"
         } else if s == "shared" {
@@ -2369,6 +2373,8 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             "Search matches the beginning of a filename in this folder."
         } else if locked_here {
             "Choose Move to Locked folder on a file or folder, or use New to upload here. Deleting here is permanent."
+        } else if tracked {
+            "Files follows the main branch. Browse other branches in Git or push to main to show files here."
         } else if s == "files" {
             "Drop files or folders here, or use New to upload or create something."
         } else if s == "recent" {
@@ -2387,12 +2393,20 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         view! {
             <div class="empty-state"><span class="empty-icon"><Icon name=icon/></span><h2>{heading}</h2><p>{text}</p>
                 {filtered.then(|| view! { <button class="secondary-button" on:click=move |_| type_filter.set("all")>"Show all types"</button> })}
-                {(writable_here.get() && !q && !filtered).then(|| view! {
-                    <div class="empty-state-actions">
-                        <button class="primary-button" disabled=move || !connected.get() on:click=move |_| if let Some(i) = upload_input.get_untracked() { i.click() }><Icon name="upload"/>"Upload your first file"</button>
-                        <button class="secondary-button" disabled=move || !connected.get() on:click=move |_| open_modal(Modal { kind: ModalKind::Folder, entry: None, entries: Vec::new() })><Icon name="folder"/>"New folder"</button>
-                    </div>
-                })}
+                {
+                    let addable = writable_here.get() && !q && !filtered;
+                    (tracked || addable).then(|| view! {
+                        <div class="empty-state-actions">
+                            {addable.then(|| view! {
+                                <button class="primary-button" disabled=move || !connected.get() on:click=move |_| if let Some(i) = upload_input.get_untracked() { i.click() }><Icon name="upload"/>"Upload your first file"</button>
+                                <button class="secondary-button" disabled=move || !connected.get() on:click=move |_| open_modal(Modal { kind: ModalKind::Folder, entry: None, entries: Vec::new() })><Icon name="folder"/>"New folder"</button>
+                            })}
+                            {tracked.then(|| view! {
+                                <a class="secondary-button" href=format!("/git?repo={}", folder.get())><Icon name="commit"/>"Open in Git"</a>
+                            })}
+                        </div>
+                    })
+                }
             </div>
         }
     };

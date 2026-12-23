@@ -10,8 +10,91 @@ use dar_acceptance::session::Upload;
 
 pub const SUITE: Suite = Suite {
     name: "git-browser",
-    cases: &[case!(git_app_browser_journey, 180)],
+    cases: &[
+        case!(git_app_browser_journey, 180),
+        case!(branch_without_main, 120),
+    ],
 };
+
+/// A repository with only another branch opens on it, and its empty folder in Files links there.
+async fn branch_without_main(t: &Ctx) -> Result<()> {
+    let base = t.fixture().await?.base.clone();
+    let admin = login(&base).await?;
+    let username = format!("git-first-{}", &uuid()[..6]);
+    create_user(&admin, &username, "Branch Tester", PASSWORD).await?;
+    let user = login_as(&base, &username, PASSWORD).await?;
+    let db = user.connect().await?;
+    let folder_id = uuid();
+    reducer(|done| {
+        db.reducers
+            .create_folder_then(folder_id.clone(), String::new(), "Draft".into(), done)
+    })
+    .await?;
+    db.disconnect();
+    user.post(
+        &format!("/api/v1/files/history/{folder_id}"),
+        &json!({ "action": "track" }),
+    )
+    .await?
+    .expect(200)?;
+    let secret = create_app_password(&user, "Git", "write").await?;
+    let work = t.temp("dar-git-first")?;
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        run_git(
+            cwd,
+            &work,
+            "Ada Lovelace",
+            "ada@example.com",
+            &username,
+            &secret,
+            args,
+            true,
+            None,
+        )
+    };
+    git(&work, &["init", "-q", "-b", "feat/first", "local"])?;
+    let local = work.join("local");
+    std::fs::write(local.join("README.md"), "# Draft\n")?;
+    std::fs::write(local.join("notes.txt"), "from the branch\n")?;
+    git(&local, &["add", "-A"])?;
+    git(&local, &["commit", "-qm", "First"])?;
+    let url = format!("{base}/dav/git/{folder_id}.git");
+    git(&local, &["push", "-q", &url, "feat/first"])?;
+
+    let context = Browser::shared()
+        .await?
+        .new_context(ContextOptions::sized(1440, 1000))
+        .await?;
+    let page = context.new_page().await?;
+    let errors = page.collect_errors(|text| text.contains("401") && text.contains("Unauthorized"));
+    sign_in_at(
+        &page,
+        &format!("{base}/files?folder={folder_id}"),
+        &username,
+        PASSWORD,
+    )
+    .await?;
+    page.get_by_text(contains("Files follows the main branch"))
+        .wait_for()
+        .await?;
+    page.screenshot(t.screenshot("files-without-main-1440.png"), false)
+        .await?;
+    page.get_by_role("link", "Open in Git").click().await?;
+
+    let repo = page.get_by_role("main", "Draft");
+    repo.get_by_role("button", "notes.txt").wait_for().await?;
+    page.screenshot(t.screenshot("git-without-main-1440.png"), false)
+        .await?;
+    assert_eq!(url_param(&page.url(), "ref").as_deref(), Some("feat/first"));
+    repo.get_by_role("button", "notes.txt").click().await?;
+    page.get_by_role("complementary", "File")
+        .get_by_label(contains("Contents of notes.txt"))
+        .filter_has_text("from the branch")
+        .wait_for()
+        .await?;
+    assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+    Ok(())
+}
 
 pub async fn git_app_browser_journey(t: &Ctx) -> Result<()> {
     let base = t.fixture().await?.base.clone();

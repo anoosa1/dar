@@ -133,26 +133,37 @@ pub fn Code(
         let pairs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
         Some(format!("{}/tree?{}", repo_api(&r.id), query_string(&pairs)))
     });
-    let latest_url = Signal::derive(move || {
-        let r = repo.get();
-        let _rev = r.revision;
-        let current_ref = git_ref.get();
-        let ref_val = if current_ref.is_empty() {
-            "main"
-        } else {
-            current_ref.as_str()
-        };
-        Some(format!(
-            "{}/commits?{}",
-            repo_api(&r.id),
-            query_string(&[("ref", ref_val), ("limit", "1")]),
-        ))
-    });
-
     let tree = use_load::<GitTree>(
         tree_url,
         Signal::derive(move || repo.with(|r| r.revision as u64)),
     );
+    // A first push can create a branch other than main. Keep the picker,
+    // URL, file reader and ZIP download on the ref the server actually read.
+    let resolved_ref = Memo::new(move |_| {
+        tree.value.with(|v| {
+            v.as_ref()
+                .filter(|t| !t.sha.is_empty())
+                .map(|t| t.git_ref.clone())
+        })
+    });
+    Effect::new(move |_| {
+        if let Some(name) = resolved_ref.get()
+            && name != "main"
+            && git_ref.with_untracked(String::is_empty)
+        {
+            let _ = on_ref.try_run(name);
+        }
+    });
+    let latest_url = Signal::derive(move || {
+        let r = repo.get();
+        let ref_val = resolved_ref.get()?;
+        Some(format!(
+            "{}/commits?{}",
+            repo_api(&r.id),
+            query_string(&[("ref", &ref_val), ("limit", "1")]),
+        ))
+    });
+
     let latest = use_load::<GitCommitPage>(
         latest_url,
         Signal::derive(move || repo.with(|r| r.revision as u64)),
