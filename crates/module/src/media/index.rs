@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use spacetimedb::{ReducerContext, Table};
 
@@ -237,6 +238,107 @@ fn sections_on(ctx: &ReducerContext) -> [bool; SECTIONS.len()] {
     })
 }
 
+/// Where a pass is: every account's section folders in turn, each walked depth first. Only media
+/// folders are read. A range over all of Files would be copied whole from the database at each
+/// step, even for its first row.
+#[derive(Default, Serialize, Deserialize)]
+struct Walk {
+    owner: String,
+    /// The section being walked, and the one after it.
+    section: usize,
+    next: usize,
+    /// The folders from the section's down to the current one.
+    stack: Vec<Frame>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Frame {
+    folder: String,
+    /// The `list_key` of the last entry taken.
+    after: String,
+    #[serde(skip)]
+    entries: Option<std::vec::IntoIter<FileEntry>>,
+}
+
+impl Walk {
+    fn enter(&mut self, folder: String) {
+        self.stack.push(Frame {
+            folder,
+            after: String::new(),
+            entries: None,
+        });
+    }
+
+    /// The next entry in a section that is on, or none at the end of the pass.
+    fn next(
+        &mut self,
+        ctx: &ReducerContext,
+        places: &Places,
+        on: &[bool; SECTIONS.len()],
+    ) -> Option<FileEntry> {
+        loop {
+            let here = |folder: &str, section| places.folder(folder).section == Some(section);
+            let Some(frame) = self.stack.last_mut() else {
+                let root = places
+                    .roots(&self.owner)
+                    .iter()
+                    .filter(|(_, index)| *index >= self.next && on[*index])
+                    .min_by_key(|(_, index)| *index)
+                    .cloned();
+                if let Some((folder, index)) = root {
+                    self.section = index;
+                    self.next = index + 1;
+                    self.enter(folder);
+                } else {
+                    let accounts = ctx.db.accounts();
+                    let ids = accounts.iter().map(|a| a.id);
+                    self.owner = ids.filter(|id| *id > self.owner).min()?;
+                    self.next = 0;
+                }
+                continue;
+            };
+            if frame.entries.is_none() {
+                // It may have moved away since the last call.
+                if !here(&frame.folder, self.section) {
+                    self.stack.pop();
+                    continue;
+                }
+                let (first, end) =
+                    crate::folder_window(&format!("{}/{}/", self.owner, frame.folder));
+                let first = if frame.after.is_empty() {
+                    first
+                } else {
+                    std::ops::Bound::Excluded(frame.after.clone())
+                };
+                let window = (first, end);
+                let entries: Vec<FileEntry> = ctx
+                    .db
+                    .file_entries()
+                    .list_key()
+                    .filter(crate::bounds(&window))
+                    .collect();
+                frame.entries = Some(entries.into_iter());
+            }
+            let Some(entry) = frame.entries.as_mut().and_then(Iterator::next) else {
+                self.stack.pop();
+                continue;
+            };
+            frame.after = entry.list_key.clone();
+            // A section's folder inside another's is walked on its own turn.
+            if entry.kind == "folder"
+                && here(&entry.id, self.section)
+                && !places
+                    .roots(&self.owner)
+                    .iter()
+                    .any(|(id, _)| *id == entry.id)
+            {
+                self.enter(entry.id.clone());
+            }
+            return Some(entry);
+        }
+    }
+}
+
 /// One bounded step through Files, one folder at a time, then through the index for files that
 /// left. An idle instance answers at once: only a file event or `full` starts another pass.
 pub fn scan(ctx: &ReducerContext, p: &Doc) -> Res<Value> {
@@ -274,58 +376,13 @@ pub fn scan(ctx: &ReducerContext, p: &Doc) -> Res<Value> {
     };
     let mut jobs: Vec<Value> = Vec::new();
     let mut steps = 0;
-    while sweep.is_empty() && steps < 6000 && jobs.len() < max {
-        let from = |cursor: &str| {
-            (
-                if cursor.is_empty() {
-                    std::ops::Bound::Unbounded
-                } else {
-                    std::ops::Bound::Excluded(cursor.to_owned())
-                },
-                std::ops::Bound::Unbounded,
-            )
-        };
-        let next = ctx
-            .db
-            .file_entries()
-            .list_key()
-            .filter(crate::bounds(&from(&cursor)))
-            .next();
-        let Some(first) = next else {
-            cursor.clear();
-            sweep = " ".into();
-            break;
-        };
-        steps += 1;
-        let parts: Vec<&str> = first.list_key.splitn(3, '/').collect();
-        let [owner, parent, _] = parts[..] else {
-            cursor = first.list_key.clone();
-            continue;
-        };
-        let end = format!("{owner}/{parent}0");
-        let place = if parent.is_empty() || parent == "trash" {
-            Place::default()
-        } else {
-            places.folder(parent)
-        };
-        if !place.section.is_some_and(|s| on[s]) {
-            cursor = end;
-            continue;
-        }
-        let window = (from(&cursor).0, std::ops::Bound::Excluded(end.clone()));
-        let entries: Vec<FileEntry> = ctx
-            .db
-            .file_entries()
-            .list_key()
-            .filter(crate::bounds(&window))
-            .take(6000)
-            .collect();
-        let whole = entries.len() < 6000;
-        cursor = end;
-        if !whole && let Some(last) = entries.last() {
-            cursor = last.list_key.clone();
-        }
-        for entry in entries {
+    if sweep.is_empty() {
+        let mut walk: Walk = serde_json::from_str(&cursor).unwrap_or_default();
+        while steps < 6000 && jobs.len() < max {
+            let Some(entry) = walk.next(ctx, &places, &on) else {
+                sweep = " ".into();
+                break;
+            };
             steps += 1;
             let Some(place) = places.of(&entry) else {
                 continue;
@@ -347,15 +404,14 @@ pub fn scan(ctx: &ReducerContext, p: &Doc) -> Res<Value> {
                         refresh_title(ctx, &title_id);
                     }
                 }
-                _ => {
-                    jobs.push(doc);
-                    if jobs.len() >= max {
-                        cursor = entry.list_key.clone();
-                        break;
-                    }
-                }
+                _ => jobs.push(doc),
             }
         }
+        cursor = if sweep.is_empty() {
+            serde_json::to_string(&walk).unwrap_or_default()
+        } else {
+            String::new()
+        };
     }
     let mut done = false;
     if !sweep.is_empty() && jobs.len() < max {

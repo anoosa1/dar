@@ -194,6 +194,55 @@ fn only_media_folders_are_indexed_and_an_idle_scan_costs_nothing() {
 }
 
 #[test]
+fn a_pass_in_small_steps_meets_every_file_once() {
+    let test = accounts();
+    tx(&test, |ctx| {
+        // Home videos around the other two: their files stay movies and series.
+        ctx.db.pim_preferences().insert(PimPreference {
+            user_id: OWNER.into(),
+            value: json!({ "videosHomeFolder": "videos" }).to_string(),
+            revision: 1,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let mut expected: Vec<(String, &str)> = [
+        (OWNER, "videos/clip.mp4", "home"),
+        (OWNER, "videos/2024/May/a.mp4", "home"),
+        (OWNER, "videos/2024/May/b.mp4", "home"),
+        (OWNER, "videos/2024/z.mp4", "home"),
+        (OWNER, "videos/movies/One.mkv", "movies"),
+        (OWNER, "videos/series/Two/S01E01.mkv", "series"),
+        (OWNER, "audio/music/Three/song.mp3", "music"),
+        (OTHER, "audio/music/song.mp3", "music"),
+        (OTHER, "videos/home/c.mp4", "home"),
+    ]
+    .into_iter()
+    .map(|(owner, path, section)| (file(&test, owner, path), section))
+    .collect();
+    file(&test, OTHER, "other/clip.mp4");
+    let mut met = Vec::new();
+    loop {
+        let step = worker(&test, "scan", json!({ "jobs": 1 }));
+        for job in step["jobs"].as_array().unwrap() {
+            let section = job["section"].as_str().unwrap().to_owned();
+            met.push((job["fileId"].as_str().unwrap().to_owned(), section));
+        }
+        if step["done"] == true {
+            break;
+        }
+        assert!(met.len() < 50, "the pass never ends");
+    }
+    met.sort();
+    expected.sort();
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|(id, section)| (id, section.to_owned()))
+        .collect();
+    assert_eq!(met, expected);
+}
+
+#[test]
 fn versions_share_a_title_and_a_rename_keeps_it() {
     let test = accounts();
     file(&test, OWNER, "videos/movies/Drift (2024)/Drift 1080p.mkv");
@@ -735,4 +784,95 @@ fn names_sort_without_articles_and_by_number() {
     assert!(sort_text("The Alps") < sort_text("Bergen"));
     assert!(sort_text("Part 2") < sort_text("Part 10"));
     assert_eq!(plain("???"), "???");
+}
+
+/// How long reads take with 50,000 tracks. Run it by hand, optimized:
+/// `cargo test --release -p dar-module --lib -- --ignored --nocapture fifty_thousand`.
+#[test]
+#[ignore = "slow; prints times"]
+fn fifty_thousand_tracks() {
+    let test = accounts();
+    let artists: usize = std::env::var("ARTISTS").map_or(1000, |n| n.parse().unwrap());
+    let started = std::time::Instant::now();
+    for artist in 0..artists {
+        tx(&test, |ctx| {
+            let mut root = String::new();
+            for name in ["audio", "music"] {
+                root = insert(ctx, OWNER, &root, name, true);
+            }
+            let home = insert(ctx, OWNER, &root, &format!("Artist {artist}"), true);
+            for album in 0..5 {
+                let folder = insert(ctx, OWNER, &home, &format!("Album {album}"), true);
+                for n in 0..10 {
+                    insert(ctx, OWNER, &folder, &format!("{n:02} Track.flac"), false);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    println!("files: {:.1} s", started.elapsed().as_secs_f64());
+    let started = std::time::Instant::now();
+    let (mut stored, mut slowest, mut scans) = (0, 0.0f64, 0.0f64);
+    loop {
+        let at = std::time::Instant::now();
+        let step = worker(&test, "scan", json!({ "jobs": 48 }));
+        let took = at.elapsed().as_secs_f64();
+        slowest = slowest.max(took);
+        scans += took;
+        let jobs = step["jobs"].as_array().unwrap();
+        for job in jobs {
+            let folders = job["folders"].as_array().unwrap();
+            let name = job["name"].as_str().unwrap();
+            let (artist, album) = (folders[0].as_str().unwrap(), folders[1].as_str().unwrap());
+            let number = name[..2].parse::<u32>().unwrap() + 1;
+            store(
+                &test,
+                job,
+                track(name, artist, &format!("{album} of {artist}"), number),
+            );
+            stored += 1;
+            if stored % 5000 == 0 {
+                println!("{stored}: {:.1} s", started.elapsed().as_secs_f64());
+            }
+        }
+        if step["done"] == true && jobs.is_empty() {
+            break;
+        }
+    }
+
+    assert_eq!(stored, artists * 50);
+    println!(
+        "index: {:.1} s, of it scanning {scans:.1} s, slowest step {slowest:.3} s",
+        started.elapsed().as_secs_f64()
+    );
+    let time = |op: &str, doc: Value| {
+        let at = std::time::Instant::now();
+        let v = media(&test, OWNER, "audio", op, doc.clone()).unwrap();
+        println!(
+            "{op} {doc}: {:.3} s, {} bytes",
+            at.elapsed().as_secs_f64(),
+            v.to_string().len()
+        );
+        v
+    };
+    let album = time("titles", json!({ "kind": "album" }))["items"][0].clone();
+    time(
+        "titles",
+        json!({ "kind": "album", "sort": "played", "filter": "unwatched" }),
+    );
+    time("titles", json!({ "kind": "album", "query": "artist 77" }));
+    time("title", json!({ "id": album["id"] }));
+    time("overview", json!({}));
+    time("tracks", json!({ "limit": 100 }));
+    time(
+        "tracks",
+        json!({ "limit": 100, "offset": 49_000, "sort": "artist" }),
+    );
+    time("tracks", json!({ "limit": 100, "query": "track" }));
+    time("artists", json!({ "limit": 500 }));
+    time("artist", json!({ "name": "Artist 5" }));
+    time("genres", json!({}));
+    time("mixes", json!({}));
+    time("queue", json!({ "source": "tracks" }));
 }
