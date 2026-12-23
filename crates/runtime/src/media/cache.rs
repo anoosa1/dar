@@ -107,6 +107,21 @@ impl Cache {
                 found.push((order, used, size, path));
             }
         }
+        // Descriptions may be kept for half a year, and so may their pictures.
+        for e in std::fs::read_dir(self.root.join("remote"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let age = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| now.duration_since(m).ok());
+            if age.is_some_and(|a| a > Duration::from_secs(170 * 86_400)) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
         found.sort();
         for (order, used, size, path) in found {
             let age = now.duration_since(used).unwrap_or_default();

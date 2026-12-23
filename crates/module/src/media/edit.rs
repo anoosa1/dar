@@ -637,7 +637,12 @@ fn identify(view: &View, p: &Doc) -> Res<Value> {
             poster: keep(&t.poster, "poster"),
             backdrop: keep(&t.backdrop, "backdrop"),
             online: if info.is_some() { "found" } else { "" }.into(),
-            checked_at: if info.is_some() { now(view.ctx) } else { 0.0 },
+            // A series is looked up again for its episodes.
+            checked_at: if info.is_some() && kind == "movie" {
+                now(view.ctx)
+            } else {
+                0.0
+            },
             matched: "manual".into(),
             revision: t.revision + 1,
             ..t

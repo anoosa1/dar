@@ -9,6 +9,7 @@ mod http;
 mod identify;
 mod job;
 mod keyframes;
+mod online;
 mod play;
 mod probe;
 mod stream;
@@ -33,6 +34,7 @@ pub use http::handle_http;
 use assets::Assets;
 use cache::Cache;
 use job::{Job, Sidecar};
+use online::Online;
 use stream::{Limits, Streams};
 
 /// A pass over everything, for changes that no file event announced (a folder preference).
@@ -46,6 +48,12 @@ pub struct MediaConfig {
     pub cache_bytes: u64,
     pub conversions: usize,
     pub gpu: Option<String>,
+    /// The TMDB credential, for movies and series.
+    pub tmdb: Option<String>,
+    /// The address MusicBrainz asks programs to name, for albums.
+    pub contact: Option<String>,
+    /// Replaces the online services in the acceptance tests.
+    pub online_base: Option<String>,
 }
 
 impl MediaConfig {
@@ -72,7 +80,27 @@ impl MediaConfig {
         if gpu.as_ref().is_some_and(|d| !d.starts_with("/dev/dri/")) {
             return Err("DAR_MEDIA_GPU must be a device below /dev/dri.".into());
         }
+        let set = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let tmdb = match set("DAR_MEDIA_TMDB_KEY_FILE") {
+            None => None,
+            Some(file) => {
+                let key = std::fs::read_to_string(file)
+                    .map_err(|e| format!("DAR_MEDIA_TMDB_KEY_FILE could not be read: {e}"))?;
+                Some(key.trim().to_owned()).filter(|k| !k.is_empty())
+            }
+        };
+        let contact = set("DAR_MEDIA_MUSICBRAINZ_CONTACT");
+        if contact.as_ref().is_some_and(|c| {
+            c.len() > 200
+                || !c.bytes().all(|b| (0x20..0x7f).contains(&b))
+                || !c.contains(['@', '/'])
+        }) {
+            return Err("DAR_MEDIA_MUSICBRAINZ_CONTACT must be an email or web address.".into());
+        }
         Ok(Self {
+            tmdb,
+            contact,
+            online_base: set("DAR_MEDIA_ONLINE_BASE"),
             cache_bytes: number("DAR_MEDIA_CACHE_GB", 10, 1..=100_000)? * 1_000_000_000,
             conversions: number("DAR_MEDIA_CONVERSIONS", 2, 1..=64)? as usize,
             gpu,
@@ -86,6 +114,8 @@ struct Inner {
     cache: Arc<Cache>,
     assets: Assets,
     streams: Streams,
+    online: Online,
+    look_up: Notify,
     kick: Notify,
     full: AtomicBool,
     closing: AtomicBool,
@@ -114,6 +144,8 @@ impl MediaRuntime {
                 },
             ),
             cache,
+            online: Online::new(config.tmdb, config.contact, config.online_base),
+            look_up: Notify::new(),
             kick: Notify::new(),
             full: AtomicBool::new(true),
             closing: AtomicBool::new(false),
@@ -121,6 +153,7 @@ impl MediaRuntime {
         let tasks = vec![
             tokio::spawn(scan_loop(inner.clone())),
             tokio::spawn(sweep_loop(inner.clone())),
+            tokio::spawn(online::online_loop(inner.clone())),
         ];
         Ok(Self {
             inner,
@@ -144,6 +177,12 @@ impl MediaRuntime {
             let _ = task.await;
         }
     }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
 }
 
 async fn scan_loop(inner: Arc<Inner>) {
@@ -170,6 +209,7 @@ async fn scan_loop(inner: Arc<Inner>) {
 
 /// Indexes until nothing is left to do. An idle scan is one short call.
 async fn scan(inner: &Arc<Inner>) -> Result<()> {
+    let mut found_any = false;
     loop {
         let full = inner.full.swap(false, Ordering::Relaxed);
         let found = inner
@@ -185,6 +225,7 @@ async fn scan(inner: &Arc<Inner>) -> Result<()> {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
         let empty = jobs.is_empty();
+        found_any |= !empty;
         let parallel = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 6));
         futures_util::stream::iter(jobs)
             .for_each_concurrent(parallel, |job| async move {
@@ -194,6 +235,9 @@ async fn scan(inner: &Arc<Inner>) -> Result<()> {
             })
             .await;
         if empty && found["done"] == true {
+            if found_any {
+                inner.look_up.notify_one();
+            }
             return Ok(());
         }
     }

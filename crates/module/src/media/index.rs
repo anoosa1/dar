@@ -1,6 +1,6 @@
 //! Finding media files in Files, and storing what the runtime read from them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{Map, Value, json};
 use spacetimedb::{ReducerContext, Table};
@@ -600,7 +600,15 @@ pub fn fill_title(ctx: &ReducerContext, id: &str, info: &Value, source: &str) {
             && let (Some(Value::Object(old)), Value::Object(new)) = (details.get_mut(field), value)
         {
             for (k, v) in new {
-                old.insert(k.clone(), v.clone());
+                // A poster beside the files stays before one from the internet.
+                let mut next = v.clone();
+                if let Some(own) = old.get(k).and_then(|o| o["poster"].as_str())
+                    && own.starts_with("file:")
+                    && next.is_object()
+                {
+                    next["poster"] = json!(own);
+                }
+                old.insert(k.clone(), next);
             }
             continue;
         }
@@ -649,11 +657,11 @@ pub fn fill_title(ctx: &ReducerContext, id: &str, info: &Value, source: &str) {
         }
         let order = |a: &str| match a.split(':').next() {
             Some("file") => 3,
-            Some("remote") => 2,
-            Some("embedded") => 1,
+            Some("embedded") => 2,
+            Some("remote") => 1,
             _ => 0,
         };
-        if order(art) > order(slot) || order(art) == order(slot) && order(art) > 1 {
+        if order(art) > order(slot) || order(art) == order(slot) && order(art) != 2 {
             *slot = cut(art, 500);
         }
     }
@@ -1013,8 +1021,8 @@ pub fn unchecked(ctx: &ReducerContext, p: &Doc) -> Res<Value> {
     let titles: Vec<Value> = found
         .iter()
         .map(|t| {
-            let tracks = ctx.db.media_items().title_id().filter(t.id.as_str()).filter(|i| i.present).count();
-            json!({ "id": t.id, "kind": t.kind, "name": t.name, "artist": t.artist, "year": t.year, "revision": t.revision, "matched": t.matched, "tracks": tracks, "ids": object(&t.details).get("ids").cloned().unwrap_or(json!({})) })
+            let seasons: BTreeSet<u32> = ctx.db.media_items().title_id().filter(t.id.as_str()).filter(|i| i.present).map(|i| i.season).collect();
+            json!({ "id": t.id, "kind": t.kind, "name": t.name, "artist": t.artist, "year": t.year, "revision": t.revision, "matched": t.matched, "seasons": seasons, "ids": object(&t.details).get("ids").cloned().unwrap_or(json!({})) })
         })
         .collect();
     Ok(json!({ "titles": titles }))

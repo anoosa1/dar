@@ -856,6 +856,13 @@ impl<'a> View<'a> {
             return Ok(frame(&item, &entry));
         }
         let title = self.title(&id)?;
+        if let Some(season) = kind.strip_prefix("season")
+            && let Some(v) = parse(&title.details)["seasons"][season]["poster"]
+                .as_str()
+                .and_then(|p| from(p, &title.owner_id))
+        {
+            return Ok(v);
+        }
         let art = if kind == "backdrop" {
             &title.backdrop
         } else {

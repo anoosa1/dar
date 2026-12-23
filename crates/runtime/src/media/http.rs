@@ -133,6 +133,16 @@ impl Request<'_> {
                 },
                 "frame",
             ),
+            "remote" => {
+                let (provider, path) = (
+                    art["provider"].as_str().unwrap_or_default(),
+                    art["path"].as_str().unwrap_or_default(),
+                );
+                let file = self.media.inner.remote_picture(provider, path, width).await;
+                let file = file.ok_or_else(AppError::not_found)?;
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                return self.send(&file, "image/jpeg", &name).await;
+            }
             _ => return Err(AppError::not_found()),
         };
         let file = self
@@ -521,7 +531,10 @@ pub async fn handle_http(
         return match parts[..] {
             ["overview"] => {
                 media.kick(false);
-                r.read("overview").await
+                let mut v = r.call("overview", query_document(query)).await?;
+                let online = &media.inner.online;
+                v["online"] = json!({ "video": online.video(), "music": online.music() });
+                ok(v)
             }
             [
                 op @ ("titles" | "files" | "tracks" | "artists" | "artist" | "genres" | "lists"
@@ -531,6 +544,23 @@ pub async fn handle_http(
             ["titles", id, "art"] => r.picture(id, "poster").await,
             ["titles", id, "backdrop"] => r.picture(id, "backdrop").await,
             ["titles", id, "seasons", n] => r.picture(id, &format!("season{n}")).await,
+            ["search"] if r.app == "videos" => {
+                let q = |k: &str| query.get(k).map(String::as_str).unwrap_or_default();
+                let year = q("year").parse().unwrap_or(0);
+                ok(media
+                    .inner
+                    .online_search(q("kind"), q("query"), year)
+                    .await?)
+            }
+            // The posters of search answers. The browser never talks to the service itself.
+            ["online", name] if r.app == "videos" => {
+                let file = media
+                    .inner
+                    .remote_picture("tmdb", &format!("/{name}"), 200)
+                    .await;
+                let file = file.ok_or_else(AppError::not_found)?;
+                r.send(&file, "image/jpeg", name).await
+            }
             ["lists", id] => ok(r.call("list", json!({ "id": id })).await?),
             ["items", id] => ok(r.call("item", json!({ "id": id })).await?),
             ["items", id, "art"] => r.picture(id, "item").await,
@@ -568,7 +598,20 @@ pub async fn handle_http(
         ("PUT", ["items", id, "state"]) => ("saveState", with(p, "id", id)),
         ("POST", ["watched"]) => ("setWatched", Value::Object(p)),
         ("PATCH", ["titles", id]) => ("editTitle", with(p, "id", id)),
-        ("POST", ["identify"]) => ("identify", Value::Object(p)),
+        ("POST", ["identify"]) => {
+            let kind = p
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            // A search answer is short; the detail page has the cast and the rest.
+            if let Some(info) = p.get("info").filter(|i| i.is_object())
+                && let Some(full) = media.inner.online_details(&kind, info).await
+            {
+                p.insert("info".into(), full);
+            }
+            ("identify", Value::Object(p))
+        }
         ("POST", ["watchlist"]) => ("watchlist", Value::Object(p)),
         // Several IDs do not fit in an address.
         ("POST", ["tags"]) => ("tags", Value::Object(p)),
@@ -586,7 +629,11 @@ pub async fn handle_http(
         ("POST", ["lists", id, "move"]) => ("moveInList", with(p, "id", id)),
         _ => return Err(AppError::not_found()),
     };
-    ok(r.call(operation, document).await?)
+    let done = r.call(operation, document).await?;
+    if operation == "identify" {
+        media.inner.look_up.notify_one();
+    }
+    ok(done)
 }
 
 #[cfg(test)]
