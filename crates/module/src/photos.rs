@@ -172,6 +172,7 @@ enum State {
 /// Per-call reader over the index; folder placement and stacks are cached.
 struct Reader<'a> {
     ctx: &'a ReducerContext,
+    media: Option<crate::media::place::Places<'a>>,
     viewer: String,
     folders: RefCell<HashMap<String, State>>,
     stacks: RefCell<HashMap<String, Option<(String, usize)>>>,
@@ -181,6 +182,7 @@ impl<'a> Reader<'a> {
     fn new(ctx: &'a ReducerContext, viewer: &str) -> Self {
         Self {
             ctx,
+            media: app_enabled(ctx, "videos").then(|| crate::media::place::Places::new(ctx, "")),
             viewer: viewer.into(),
             folders: RefCell::new(HashMap::new()),
             stacks: RefCell::new(HashMap::new()),
@@ -235,7 +237,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The owner's live media file for an index row.
+    /// In a folder of the Videos app, while that app is on.
+    fn in_videos(&self, entry: &FileEntry) -> bool {
+        self.media
+            .as_ref()
+            .is_some_and(|m| crate::media::place::in_videos_folder(m, entry))
+    }
+
+    /// The owner's live media file for an index row. Videos keeps its movies to itself.
     fn file_of(&self, asset: &PhotoAsset) -> Option<FileEntry> {
         self.ctx
             .db
@@ -246,6 +255,7 @@ impl<'a> Reader<'a> {
                 e.kind == "file"
                     && e.owner_id == asset.owner_id
                     && photo_kind(&e.media_type, &e.name).is_some()
+                    && !(asset.kind == "video" && self.in_videos(e))
             })
     }
 
@@ -650,11 +660,13 @@ pub fn job(entry: &FileEntry) -> Value {
     json!({ "fileId": entry.id, "blobId": entry.blob_id, "name": entry.name, "mediaType": entry.media_type, "modifiedAt": entry.modified_at, "kind": photo_kind(&entry.media_type, &entry.name).unwrap_or("image") })
 }
 
-fn needs_index(ctx: &ReducerContext, entry: &FileEntry) -> bool {
+fn needs_index(r: &Reader, entry: &FileEntry) -> bool {
+    let ctx = r.ctx;
     if entry.kind != "file"
         || entry.trashed
         || entry.blob_id.is_empty()
         || photo_kind(&entry.media_type, &entry.name).is_none()
+        || photo_kind(&entry.media_type, &entry.name) == Some("video") && r.in_videos(entry)
     {
         return false;
     }
@@ -1715,7 +1727,7 @@ pub fn photos_operation(
             else {
                 return fail("notFound");
             };
-            Ok(json!({ "job": if needs_index(ctx, &entry) { job(&entry) } else { Value::Null } }))
+            Ok(json!({ "job": if needs_index(&r, &entry) { job(&entry) } else { Value::Null } }))
         }
         "update" => {
             keys(p, &["ids", "favorite", "archived"])?;
@@ -2804,6 +2816,7 @@ pub fn photos_worker(ctx: &ReducerContext, operation: &str, p: &Doc) -> Res<Valu
             );
             let mut jobs = Vec::new();
             let mut last = String::new();
+            let reader = Reader::new(ctx, "");
             let mut scanned = 0;
             for entry in ctx
                 .db
@@ -2812,7 +2825,7 @@ pub fn photos_worker(ctx: &ReducerContext, operation: &str, p: &Doc) -> Res<Valu
                 .filter(crate::bounds(&range))
             {
                 last = entry.list_key.clone();
-                if needs_index(ctx, &entry) {
+                if needs_index(&reader, &entry) {
                     jobs.push(job(&entry));
                 }
                 scanned += 1;

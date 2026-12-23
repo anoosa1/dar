@@ -22,7 +22,7 @@ use crate::root::{RootLock, create_durable_file, libc_nofollow, open_root, sync_
 
 type Outcome = Result<String, String>;
 
-const SNAPSHOT_FORMATS: [&str; 16] = [
+const SNAPSHOT_FORMATS: [&str; 17] = [
     "dar-backup-v1",
     "dar-backup-v2",
     "dar-backup-v3",
@@ -39,6 +39,7 @@ const SNAPSHOT_FORMATS: [&str; 16] = [
     "dar-backup-v14",
     "dar-backup-v15",
     "dar-backup-v16",
+    "dar-backup-v17",
 ];
 
 fn required(name: &str) -> Result<String, String> {
@@ -303,7 +304,10 @@ async fn restore(db: &Database, source: &Path, root: &Path) -> Outcome {
         return Err("Restore requires an empty content and identity root.".into());
     }
     let _barrier = native::barrier(&root, true).await.map_err(|e| e.message)?;
-    if matches!(format, "dar-backup-v15" | "dar-backup-v16") {
+    if matches!(
+        format,
+        "dar-backup-v15" | "dar-backup-v16" | "dar-backup-v17"
+    ) {
         native::backup::restore(&root, source, &snapshot)
             .await
             .map_err(|e| e.message)?;
@@ -337,7 +341,7 @@ async fn restore(db: &Database, source: &Path, root: &Path) -> Outcome {
     sync_directory(&root.join("blobs")).map_err(|e| e.to_string())?;
     sync_directory(&secrets).map_err(|e| e.to_string())?;
     db.restore(&text).await.map_err(|e| e.to_string())?;
-    if format == "dar-backup-v16"
+    if matches!(format, "dar-backup-v16" | "dar-backup-v17")
         && snapshot["gitArchives"]
             .as_array()
             .is_some_and(|v| !v.is_empty())

@@ -309,6 +309,12 @@ fn file_of(ctx: &ReducerContext, asset: &PhotoAsset) -> Option<FileEntry> {
             e.kind == "file"
                 && e.owner_id == asset.owner_id
                 && photo_kind(&e.media_type, &e.name).is_some()
+                && !(asset.kind == "video"
+                    && crate::app_settings::app_enabled(ctx, "videos")
+                    && crate::media::place::in_videos_folder(
+                        &crate::media::place::Places::new(ctx, ""),
+                        e,
+                    ))
         })
 }
 

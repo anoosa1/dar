@@ -1,6 +1,6 @@
 //! App-password scopes (`next/shared/app-scopes.ts`).
 
-pub const PASSWORD_APPS: [&str; 5] = ["files", "contacts", "calendar", "news", "photos"];
+pub const PASSWORD_APPS: [&str; 6] = ["files", "contacts", "calendar", "news", "photos", "audio"];
 
 /// Legacy write scopes included read access; new space-separated (`v2 …`) grants are independent.
 pub fn password_grants(scope: &str) -> Vec<String> {
@@ -39,7 +39,7 @@ pub fn valid_password_scope(scope: &str) -> bool {
     let grants = password_grants(scope);
     let unique: std::collections::BTreeSet<&String> = grants.iter().collect();
     !grants.is_empty()
-        && grants.len() <= 10
+        && grants.len() <= 12
         && unique.len() == grants.len()
         && grants.iter().all(|g| {
             PASSWORD_APPS

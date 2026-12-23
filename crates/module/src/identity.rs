@@ -491,6 +491,7 @@ pub fn directory_operation(
             crate::mail::delete_mail_account(ctx, &a.id);
             crate::chat::delete_chat_account(ctx, &a.id);
             crate::photos::delete_photos_account(ctx, &a.id);
+            crate::media::delete_media_account(ctx, &a.id);
             let next = DirectoryProfile {
                 user_id: a.id.clone(),
                 document: old.as_ref().map_or("{}".into(), |o| o.document.clone()),

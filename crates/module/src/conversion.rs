@@ -142,6 +142,15 @@ pub(crate) fn inspect(ctx: &ReducerContext, root: &FileEntry, repo: &FileRepo) -
         {
             dependencies.insert("Photos");
         }
+        if let Some(item) = ctx.db.media_items().file_id().find(key.clone()) {
+            dependencies.insert(
+                if crate::media::place::section_app(&item.section) == "audio" {
+                    "Audio"
+                } else {
+                    "Videos"
+                },
+            );
+        }
         if ctx.db.book_states().file_id().filter(k).next().is_some() {
             dependencies.insert("Books");
         }
@@ -179,6 +188,12 @@ pub(crate) fn inspect(ctx: &ReducerContext, root: &FileEntry, repo: &FileRepo) -
     }
     let path = crate::git::path_of(ctx, root);
     let prefix = format!("{}/", path.to_lowercase());
+    let media = crate::media::place::SECTIONS.iter().map(|s| {
+        (
+            if s.app == "audio" { "Audio" } else { "Videos" },
+            crate::folders::media_folder_parts(ctx, &root.owner_id, s.preference, s.folder),
+        )
+    });
     for (app, parts) in [
         (
             "Notes",
@@ -190,7 +205,10 @@ pub(crate) fn inspect(ctx: &ReducerContext, root: &FileEntry, repo: &FileRepo) -
         ),
         ("Photos", crate::folders::photo_folder(ctx, &root.owner_id)),
         ("Mail", vec!["docs".into(), "mail".into()]),
-    ] {
+    ]
+    .into_iter()
+    .chain(media)
+    {
         let app_path = format!("{}/", parts.join("/").to_lowercase());
         if prefix.starts_with(&app_path) || app_path.starts_with(&prefix) {
             dependencies.insert(app);

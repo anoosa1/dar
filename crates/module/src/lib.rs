@@ -22,6 +22,7 @@ pub mod history;
 pub mod identity;
 pub mod immich;
 pub mod mail;
+pub mod media;
 pub mod native_git;
 pub mod news;
 pub mod photo_sync;

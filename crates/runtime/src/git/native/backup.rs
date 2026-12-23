@@ -110,7 +110,7 @@ pub async fn capture(root: &Path, destination: &Path, snapshot: &mut Value) -> R
 }
 
 pub(crate) fn verify_bundles(source: &Path, snapshot: &Value) -> Result<()> {
-    if snapshot["format"] == "dar-backup-v16" {
+    if ["dar-backup-v16", "dar-backup-v17"].iter().any(|f| snapshot["format"] == *f) {
         for item in snapshot["gitArchives"]
             .as_array()
             .ok_or_else(recovery_required)?

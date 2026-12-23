@@ -13,7 +13,7 @@ const ACCOUNT: &str = "11111111-1111-4111-8111-111111111111";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BLOB: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
-fn setup() -> TestContext {
+pub(crate) fn setup() -> TestContext {
     let test = TestContext::new().unwrap();
     // November 18, 2026: file times from 2023 are in the past.
     test.clock
@@ -30,7 +30,7 @@ fn setup() -> TestContext {
     test
 }
 
-fn tx<T>(
+pub(crate) fn tx<T>(
     test: &TestContext,
     body: impl FnOnce(&ReducerContext) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -38,7 +38,7 @@ fn tx<T>(
 }
 
 /// A procedure's JSON, or the code it aborted with (`lib.rs` `abort`: a panic named after it).
-fn call(
+pub(crate) fn call(
     test: &TestContext,
     body: impl FnOnce(&mut spacetimedb::ProcedureContext) -> String,
 ) -> Result<serde_json::Value, String> {

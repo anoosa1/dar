@@ -20,7 +20,7 @@ use crate::{Res, fail, from_session, now, run_json, service};
 type Doc = Map<String, Value>;
 
 const BLOB_MIGRATION: u32 = 1;
-const FORMATS: [&str; 16] = [
+const FORMATS: [&str; 17] = [
     "dar-backup-v1",
     "dar-backup-v2",
     "dar-backup-v3",
@@ -37,6 +37,7 @@ const FORMATS: [&str; 16] = [
     "dar-backup-v14",
     "dar-backup-v15",
     "dar-backup-v16",
+    "dar-backup-v17",
 ];
 
 fn object(text: &str, max: usize) -> Res<Doc> {
@@ -704,6 +705,7 @@ pub fn service_backup(ctx: &mut ProcedureContext, id: String) -> String {
             "books": crate::books::books_snapshot(tx),
             "history": crate::history::history_snapshot(tx),
             "photos": crate::photos::photos_snapshot(tx),
+            "media": crate::media::media_snapshot(tx),
             "news": crate::news::news_snapshot(tx),
             "agent": crate::agent::agent_snapshot(tx),
             "apps": crate::app_settings::app_snapshot(tx),
@@ -820,6 +822,7 @@ pub fn service_restore(ctx: &ReducerContext, snapshot: String) -> Res<()> {
         (15, "nativeGit"),
         (15, "grants"),
         (16, "gitArchives"),
+        (17, "media"),
     ];
     if version == 0 || required.iter().any(|(v, key)| version >= *v && !has(key)) {
         return fail("invalidInput");
@@ -1008,6 +1011,7 @@ pub fn service_restore(ctx: &ReducerContext, snapshot: String) -> Res<()> {
     crate::agent::restore_agent(ctx, value.get("agent"))?;
     crate::news::restore_news(ctx, value.get("news"))?;
     crate::photos::restore_photos(ctx, value.get("photos"))?;
+    crate::media::restore_media(ctx, value.get("media"))?;
     crate::books::restore_books(ctx, value.get("books"))?;
     crate::chat::restore_chat(ctx, value.get("chat"))?;
     // v13 adds torrents; earlier backups have none.

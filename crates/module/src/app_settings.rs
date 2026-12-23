@@ -274,7 +274,7 @@ pub fn service_app_settings(
         }
         if ![
             "notes", "tasks", "agent", "news", "mail", "chat", "photos", "books", "git", "prayers",
-            "torrents",
+            "torrents", "videos", "audio",
         ]
         .contains(&appId.as_str())
             && !valid_app_id(&appId)

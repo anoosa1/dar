@@ -250,6 +250,7 @@ pub(crate) fn event(
     touch_folder(ctx, owner_id, &parent);
     crate::desktop::changed(ctx, owner_id, file_id, action);
     crate::photo_sync::photo_file_event(ctx, owner_id, file_id, action);
+    crate::media::touched(ctx);
 }
 
 /// Moves or renames an entry, keeping its favorite and share listings in step (`historyFiles.move`).

@@ -116,6 +116,16 @@ fn preference_folder_parts(
         .unwrap_or_else(|| fallback.split('/').map(str::to_owned).collect())
 }
 
+/// A Videos or Audio folder (`media::place::SECTIONS`).
+pub fn media_folder_parts(
+    ctx: &ReducerContext,
+    user_id: &str,
+    name: &str,
+    fallback: &str,
+) -> Vec<String> {
+    preference_folder_parts(ctx, user_id, name, fallback)
+}
+
 pub fn notes_folder_parts(ctx: &ReducerContext, user_id: &str) -> Vec<String> {
     preference_folder_parts(ctx, user_id, "notesFolder", DEFAULT_NOTES_FOLDER)
 }

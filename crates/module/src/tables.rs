@@ -1715,3 +1715,163 @@ pub struct TorrentCommittedFile {
     pub file_entry_id: String,
     pub committed_at: f64,
 }
+
+// Videos and Audio (media/). Rows never own bytes: they point at Files entries.
+
+/// One playable file in a media folder. `list_key` is `owner/section/sort name/file`.
+#[table(accessor = media_items)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaItem {
+    #[primary_key]
+    pub file_id: String,
+    #[index(btree)]
+    pub owner_id: String,
+    #[index(btree)]
+    pub title_id: String,
+    #[index(btree)]
+    pub list_key: String,
+    pub blob_id: String,
+    /// movies, series, home, music, audiobooks, recordings or podcasts.
+    pub section: String,
+    /// Folders below the section folder, joined with "/".
+    pub folder: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub genre: String,
+    pub year: u32,
+    /// Season, or disc for audio.
+    pub season: u32,
+    /// Episode or track; 0 is unknown.
+    pub number: u32,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub container: String,
+    pub video: String,
+    pub audio: String,
+    /// "" (unmatched), name, nfo, tags, online or manual.
+    pub matched: String,
+    /// Why the file could not be read, or "".
+    pub error: String,
+    /// False while the file is in the trash, locked or outside the media folders.
+    pub present: bool,
+    pub added_at: f64,
+    pub indexed_at: f64,
+    pub index_version: u32,
+    /// Changes with the file, its place and its sidecar files.
+    pub signature: String,
+    pub revision: u32,
+}
+
+/// What a media file holds: probed facts, what they say it is, and the owner's corrections (JSON).
+#[table(accessor = media_details)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaDetail {
+    #[primary_key]
+    pub file_id: String,
+    pub facts: String,
+    pub identity: String,
+    pub overrides: String,
+}
+
+/// A movie, series, album, audiobook or podcast that groups files.
+#[table(accessor = media_titles)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaTitle {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub owner_id: String,
+    /// `owner/kind/name/artist or year`: files with the same key join the same title.
+    #[unique]
+    pub key: String,
+    /// movie, series, album, audiobook or podcast.
+    pub kind: String,
+    pub name: String,
+    pub sort_name: String,
+    pub artist: String,
+    pub year: u32,
+    /// Overview, genres, cast, provider IDs and season names (JSON).
+    pub details: String,
+    /// `file:<id>`, `embedded:<file id>`, `remote:<provider>:<path>` or "".
+    pub poster: String,
+    pub backdrop: String,
+    pub matched: String,
+    /// Fields the owner edited, comma-separated: no source overwrites them.
+    pub locked: String,
+    /// The last online lookup: "", found, missing or failed.
+    pub online: String,
+    pub checked_at: f64,
+    pub items: u32,
+    pub duration: f64,
+    pub added_at: f64,
+    pub updated_at: f64,
+    pub revision: u32,
+}
+
+/// One viewer's progress in one file.
+#[table(accessor = media_states)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaState {
+    /// `user/file`
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub user_id: String,
+    #[index(btree)]
+    pub file_id: String,
+    pub position: f64,
+    pub duration: f64,
+    pub finished: bool,
+    pub plays: u32,
+    pub played_at: f64,
+    pub device: String,
+    pub revision: u32,
+}
+
+/// A viewer's watchlist, collection or playlist.
+#[table(accessor = media_lists)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaList {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub owner_id: String,
+    /// watchlist, collection or playlist.
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub created_at: f64,
+    pub updated_at: f64,
+    pub revision: u32,
+}
+
+#[table(accessor = media_list_items)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaListItem {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub list_id: String,
+    /// The title or file it names.
+    #[index(btree)]
+    pub item_id: String,
+    pub position: f64,
+    pub added_at: f64,
+}
+
+/// Indexing cursors and marks.
+#[table(accessor = media_marks)]
+#[derive(Clone)]
+pub struct MediaMark {
+    #[primary_key]
+    pub name: String,
+    pub value: String,
+}

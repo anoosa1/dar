@@ -436,6 +436,11 @@ pub fn global_search(
     if app_enabled(ctx, "photos") {
         crate::photos::photos_search(ctx, user_id, &mut s);
     }
+    for app in ["videos", "audio"] {
+        if app_enabled(ctx, app) {
+            crate::media::media_search(ctx, user_id, app, &mut s);
+        }
+    }
     if app_enabled(ctx, "chat") && !crate::chat::chat_search(ctx, user_id, &mut s) {
         s.truncated = true;
     }
@@ -500,6 +505,8 @@ pub fn global_search(
         ("news", "News", "/news"),
         ("mail", "Mail", "/mail"),
         ("photos", "Photos", "/photos"),
+        ("videos", "Videos", "/videos"),
+        ("audio", "Audio", "/audio"),
         ("prayers", "Prayer Times", "/prayers"),
         ("torrents", "Torrents", "/torrents"),
         ("settings", "Settings", "/settings"),
