@@ -1,7 +1,7 @@
 //! Playing videos: the route chosen for a browser, segments wherever playback jumps, other sound
 //! tracks, subtitles, previews, revoked access, a killed ffmpeg and a cleared cache.
 
-use super::media_support::{call, indexed, library, prepared, read};
+use super::media_support::{call, indexed, library, place, prepared, read};
 use super::photos_books_apps_support::{create_user, run_cmd};
 use dar_acceptance::prelude::*;
 use std::collections::HashMap;
@@ -70,7 +70,7 @@ pub async fn videos_play_everywhere(t: &Ctx) -> Result<()> {
     let instance = t.fixture().await?;
     let session = login(&instance.base).await?;
     let db = session.connect().await?;
-    library(&t.temp("media")?, &session, &db).await?;
+    let (mut placed, _) = library(&t.temp("media")?, &session, &db).await?;
     indexed(&session, "videos", 6).await?;
     let list = read(&session, "videos/titles?kind=movie").await?;
     let files: HashMap<String, String> = list["items"]
@@ -193,6 +193,66 @@ pub async fn videos_play_everywhere(t: &Ctx) -> Result<()> {
         .get(&format!("/api/v1/videos/items/{movie}/previews/0.jpg"))
         .await?
         .expect(200)?;
+
+    // The theme two episodes share, wherever each one has it.
+    let dir = t.temp("episodes")?;
+    for (n, before) in [(1, 20), (2, 35)] {
+        let file = dir.join(format!("{n}.mp4"));
+        let noise = |seed: u32, length: u32| format!("anoisesrc=r=16000:a=0.3:s={seed}:d={length}");
+        run_cmd(
+            "ffmpeg",
+            &[
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=64x36:r=5",
+                "-f",
+                "lavfi",
+                "-i",
+                &noise(n, before),
+                "-f",
+                "lavfi",
+                "-i",
+                &noise(9, 20),
+                "-f",
+                "lavfi",
+                "-i",
+                &noise(n + 20, 100),
+                "-filter_complex",
+                "[1:a][2:a][3:a]concat=n=3:v=0:a=1[a]",
+                "-map",
+                "0:v",
+                "-map",
+                "[a]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+                "-shortest",
+                &file.to_string_lossy(),
+            ],
+        )
+        .await?;
+        let name = format!("videos/series/Pilot Boat/Season 01/Pilot Boat - S01E0{n}.mp4");
+        place(&session, &db, &mut placed, &name, std::fs::read(&file)?).await?;
+    }
+    indexed(&session, "videos", 8).await?;
+    for (n, start) in [(1, 20.0), (2, 35.0)] {
+        let name = format!("videos/series/Pilot Boat/Season 01/Pilot Boat - S01E0{n}.mp4");
+        let url = format!("/api/v1/videos/items/{}/markers", placed[&name]);
+        let found = prepared(&session, &url).await?.expect(200)?.json()?;
+        let intro = &found["markers"][0];
+        assert_eq!(intro["kind"], "intro", "{found}");
+        for (field, expected) in [("start", start), ("end", start + 20.0)] {
+            let at = intro[field].as_f64().context("time")?;
+            assert!((at - expected).abs() < 2.0, "{field}: {found}");
+        }
+    }
 
     // ffmpeg dying between segments is made good.
     let slow = play(&session, old, json!({})).await?;

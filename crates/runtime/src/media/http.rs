@@ -21,9 +21,9 @@ use crate::http::{Runtime, body_object, json_response, ok};
 use crate::root::uuid;
 
 /// Module operations that change nothing.
-const READS: [&str; 16] = [
+const READS: [&str; 17] = [
     "overview", "titles", "title", "files", "item", "file", "art", "tracks", "artists", "artist",
-    "genres", "list", "lists", "queue", "mixes", "tags",
+    "genres", "list", "lists", "queue", "mixes", "tags", "season",
 ];
 /// Addresses carry the version of what they show, but permission is checked every time.
 const PRIVATE: &str = "private, no-cache";
@@ -389,6 +389,28 @@ impl Request<'_> {
         }
     }
 
+    /// Where the intro and the credits are.
+    async fn markers(&self, id: &str) -> Result<Response> {
+        let file = self.media.file(self.session, self.app, id).await?;
+        let near = self.call("season", json!({ "id": id })).await?;
+        let mut others = Vec::new();
+        for e in near["episodes"].as_array().into_iter().flatten() {
+            let blob = e["blobId"].as_str().unwrap_or_default().to_owned();
+            others.push((
+                blob,
+                self.media.blob(e)?,
+                e["duration"].as_f64().unwrap_or(0.0),
+            ));
+        }
+        let blob = file["blobId"].as_str().unwrap_or_default();
+        let source = self.media.blob(&file)?;
+        let assets = &self.media.inner.assets;
+        match assets.markers(blob, &source, &file["facts"], others).await {
+            Some(markers) => ok(json!({ "markers": markers })),
+            None => Ok(preparing()),
+        }
+    }
+
     /// An audio file in a form browsers play: itself, or AAC made from it.
     async fn sound(&self, id: &str) -> Result<Response> {
         let file = self.media.file(self.session, self.app, id).await?;
@@ -576,6 +598,7 @@ pub async fn handle_http(
             ["items", id, "subtitles", name] => r.subtitle(id, name).await,
             ["items", id, "previews"] => r.previews(id, None).await,
             ["items", id, "previews", n] => r.previews(id, Some(n)).await,
+            ["items", id, "markers"] if r.app == "videos" => r.markers(id).await,
             ["items", id, "sound"] => r.sound(id).await,
             ["items", id, "lyrics"] => r.lyrics(id).await,
             _ => Err(AppError::not_found()),

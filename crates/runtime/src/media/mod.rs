@@ -7,6 +7,7 @@ mod cache;
 mod fmp4;
 mod http;
 mod identify;
+mod intro;
 mod job;
 mod keyframes;
 mod online;

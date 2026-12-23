@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
 
 use super::cache::{Cache, write_atomic};
+use super::intro::{self, Episode};
 use super::probe::input;
 use crate::photos::media::{run_bytes, run_text};
 use crate::root::uuid;
@@ -372,6 +373,54 @@ impl Assets {
                 let _ = tokio::fs::remove_dir_all(&work).await;
             }
             done
+        });
+        None
+    }
+
+    /// The intro and the credits, compared with `others`, the nearest episodes as blob, file and
+    /// duration. Starts looking on the first call; `None` until it is done.
+    pub async fn markers(
+        &self,
+        blob_id: &str,
+        source: &Path,
+        facts: &Value,
+        others: Vec<(String, PathBuf, f64)>,
+    ) -> Option<Value> {
+        let dir = self.cache.file_dir(blob_id).await.ok()?;
+        let kept = dir.join("markers.json");
+        let with: Vec<String> = others.iter().map(|o| o.0.clone()).collect();
+        if let Ok(data) = tokio::fs::read(&kept).await
+            && let Ok(mut known) = serde_json::from_slice::<Value>(&data)
+            // Newer episodes can show what the earlier ones did not.
+            && (known["with"] == json!(with)
+                || known["markers"].as_array().is_some_and(|m| m.len() > 1))
+        {
+            return Some(known["markers"].take());
+        }
+        let own = Episode {
+            blob: blob_id.to_owned(),
+            dir,
+            file: source.to_owned(),
+            duration: facts["duration"].as_f64().unwrap_or(0.0),
+        };
+        let (facts, cache) = (facts.clone(), self.cache.clone());
+        self.start(format!("{blob_id}/markers"), &self.slow, async move {
+            let mut episodes = Vec::new();
+            for (blob, file, duration) in others {
+                if let Ok(dir) = cache.file_dir(&blob).await {
+                    episodes.push(Episode {
+                        blob,
+                        dir,
+                        file,
+                        duration,
+                    });
+                }
+            }
+            let markers = intro::find(&facts, &own, &episodes).await;
+            let document = json!({ "with": with, "markers": markers });
+            write_atomic(&kept, document.to_string().as_bytes())
+                .await
+                .is_ok()
         });
         None
     }

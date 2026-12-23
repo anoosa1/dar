@@ -91,9 +91,9 @@ fn new_id(ctx: &ReducerContext) -> String {
 }
 
 /// Operations that change nothing: an app password with only read access may use them.
-const READS: [&str; 16] = [
+const READS: [&str; 17] = [
     "overview", "titles", "title", "files", "item", "file", "art", "tracks", "artists", "artist",
-    "genres", "list", "lists", "queue", "mixes", "tags",
+    "genres", "list", "lists", "queue", "mixes", "tags", "season",
 ];
 
 /// The apps' operations, for a browser session (or an Audio app password).

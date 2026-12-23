@@ -72,9 +72,11 @@ The client's `player` module does all of this: `Player` for sound, `Plan` and `V
   `mix:<id>`, `artist:<name>`, `genre:<name>`, `tracks`, or `files` with `ids`.
 - `POST videos/items/{id}/play` `{ browser, audio?, quality?, subtitle?, burn?, playback? }` answers how
   to play it: `mode` (`direct`, `remux`, `transcode`), `type` (`file`, `hls`), `url`, `base`, `segments`,
-  `playback`, `duration`, `audio`, `audioIndex`, `subtitles`, `qualities`, `chapters`, `markers`
-  (`[{ kind: "intro" | "credits", start, end }]`), `previews`. Ask again, with the same `playback`, for
-  another audio track, quality or burned-in subtitle.
+  `playback`, `duration`, `audio`, `audioIndex`, `subtitles`, `qualities`, `chapters`,
+  `previews`. Ask again, with the same `playback`, for another audio track, quality or burned-in subtitle.
+- `GET videos/items/{id}/markers`: `{ markers: [{ kind: "intro" | "credits", start, end }] }`, 202 while the
+  server compares the sound with other episodes of the season. Ask once playback has started
+  (`player::video::markers` waits for the answer).
 - A text subtitle's `url` is WebVTT, 202 while it is being read. An image subtitle has `url: null`: it
   shows only when asked for with `subtitle` and `burn: true`, which converts the video.
 - `GET videos/items/{id}/previews`: `{ step, width, height, columns, rows, count, sheets }`, 202 while

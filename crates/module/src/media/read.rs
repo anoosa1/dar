@@ -317,6 +317,7 @@ impl<'a> View<'a> {
             "files" => self.files(p),
             "item" => self.item_detail(p),
             "file" => self.file(p),
+            "season" => self.season(p),
             "art" => self.art(p),
             "tracks" => self.tracks(p),
             "artists" => self.artists(p),
@@ -796,6 +797,36 @@ impl<'a> View<'a> {
             "name": entry.name, "size": entry.size, "mediaType": entry.media_type,
             "facts": facts, "identity": identity, "sidecars": sidecars,
         }))
+    }
+
+    /// The nearest episodes of the same season, whose sound the runtime compares.
+    fn season(&self, p: &Doc) -> Res<Value> {
+        keys(p, &["id"])?;
+        let (item, _) = self.item(&opaque(p.get("id"))?)?;
+        let mut near: Vec<(u32, MediaItem, FileEntry)> = Vec::new();
+        if item.section == "series" && item.number > 0 && !item.title_id.is_empty() {
+            near = self
+                .ctx
+                .db
+                .media_items()
+                .title_id()
+                .filter(item.title_id.as_str())
+                .filter(|i| i.season == item.season && i.number > 0 && i.number != item.number)
+                .filter_map(|i| {
+                    self.places
+                        .visible(&i)
+                        .map(|e| (i.number.abs_diff(item.number), i, e))
+                })
+                .collect();
+        }
+        near.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.number.cmp(&a.1.number)));
+        near.dedup_by_key(|n| n.1.number);
+        near.truncate(3);
+        let episodes: Vec<Value> = near
+            .iter()
+            .map(|(_, i, e)| json!({ "blobId": e.blob_id, "duration": i.duration }))
+            .collect();
+        Ok(json!({ "episodes": episodes }))
     }
 
     /// Where a picture comes from, for the runtime.

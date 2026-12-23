@@ -45,7 +45,6 @@ pub struct Plan {
     pub audio_index: Option<u32>,
     pub subtitles: Vec<Subtitle>,
     pub qualities: Vec<Quality>,
-    pub markers: Vec<Marker>,
     pub chapters: Vec<Chapter>,
     pub previews: String,
     pub gpu: bool,
@@ -101,6 +100,22 @@ pub struct Chapter {
     pub start: f64,
     pub end: f64,
     pub title: String,
+}
+
+/// The intro and the credits of a video. The server listens for them on the first request.
+pub async fn markers(id: &str) -> Vec<Marker> {
+    #[derive(Deserialize)]
+    struct Answer {
+        markers: Option<Vec<Marker>>,
+    }
+    for _ in 0..60 {
+        match api::get::<Answer>(&format!("/api/v1/videos/items/{id}/markers")).await {
+            Ok(Answer { markers: None }) => wait(3000).await,
+            Ok(Answer { markers: Some(found) }) => return found,
+            Err(_) => break,
+        }
+    }
+    Vec::new()
 }
 
 fn media_source() -> bool {
