@@ -253,6 +253,16 @@ pub fn path(name: &str) -> &'static str {
         "rewind15" => "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5",
         "forward30" => "M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5",
         "disc" => "M12 22a10 10 0 1 1 0-20 10 10 0 0 1 0 20ZM12 15a3 3 0 1 1 0-6 3 3 0 0 1 0 6Z",
+        "music" => {
+            "M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0M21 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0"
+        }
+        "tv" => "M3 7h18v12H3ZM8 21h8M9 3l3 4 3-4",
+        "subtitles" => "M3 5h18v14H3ZM7 13h4M13 13h4M7 16h6M15 16h2",
+        "pip" => "M3 5h18v14H3ZM12 11h7v6h-7Z",
+        "shrink" => "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5",
+        "skipBack" => "M11 17l-5-5 5-5M18 17l-5-5 5-5",
+        "skipFwd" => "M6 7l5 5-5 5M13 7l5 5-5 5",
+        "unlock" => "M5 10h14v11H5ZM8 10V7a4 4 0 0 1 7.4-2",
         _ => "",
     }
 }

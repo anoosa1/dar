@@ -193,6 +193,7 @@ struct Feed {
     buffer: RefCell<Option<SourceBuffer>>,
     closed: Cell<bool>,
     working: Cell<bool>,
+    initial_start: Cell<f64>,
     /// Segments that hold less than they say (the end of a short sound track, for one). They are not
     /// loaded again until the next seek.
     short: RefCell<HashSet<usize>>,
@@ -208,6 +209,12 @@ pub struct VideoSource {
 }
 
 impl VideoSource {
+    /// Keeps the server-side playback slot alive when dropping this source to immediately attach
+    /// another variant with the same `playback` ID (e.g. changing quality, audio, or subtitles).
+    pub fn keep_playback(&mut self) {
+        self.stop = None;
+    }
+
     /// Starts loading `plan` at `start` seconds. The caller sets `currentTime` nowhere else than
     /// through the element, as usual. Errors that end playback go to `on_error`.
     pub fn attach(
@@ -243,6 +250,11 @@ impl VideoSource {
             on_error.run("This browser cannot play this video.".into());
             return this;
         };
+        let clamped_start = if start > 0.0 && plan.duration > 0.5 {
+            start.min((plan.duration - 0.5).max(0.0))
+        } else {
+            start.max(0.0)
+        };
         let feed = Rc::new(Feed {
             video: video.clone(),
             plan: plan.clone(),
@@ -251,6 +263,7 @@ impl VideoSource {
             buffer: RefCell::new(None),
             closed: Cell::new(false),
             working: Cell::new(false),
+            initial_start: Cell::new(clamped_start),
             short: RefCell::default(),
             listeners: RefCell::new(Vec::new()),
         });
@@ -274,9 +287,6 @@ impl VideoSource {
         ];
         *feed.listeners.borrow_mut() = listeners;
         video.set_src(&object);
-        if start > 0.0 {
-            video.set_current_time(start);
-        }
         this.feed = Some(feed);
         this.object = Some(object);
         this
@@ -345,8 +355,17 @@ async fn wait(ms: i32) {
 }
 
 impl Feed {
+    fn current_pos(&self) -> f64 {
+        let initial = self.initial_start.get();
+        if initial > 0.0 && self.video.ready_state() == 0 {
+            initial
+        } else {
+            self.video.current_time()
+        }
+    }
+
     fn address(&self, name: &str) -> String {
-        let near = self.at(self.video.current_time());
+        let near = self.at(self.current_pos());
         format!(
             "{}{name}?p={}&near={near}",
             self.plan.base, self.plan.playback
@@ -410,14 +429,18 @@ impl Feed {
             if self.append(&init).await.is_err() {
                 return self.fail("This browser cannot play this video.".into());
             }
+            let start = self.initial_start.replace(0.0);
+            if start > 0.0 {
+                self.video.set_current_time(start);
+            }
             self.fill();
         });
     }
 
     /// Whether to ask again after an error, having waited.
     async fn again(&self, e: &RequestError, tries: &mut u32) -> bool {
-        // Gone, or not (or no longer) shared: asking again changes nothing.
-        if [400, 401, 403, 404, 502].contains(&e.status) || *tries >= 5 {
+        // Gone, unsupported, busy, or not (or no longer) shared: asking again changes nothing.
+        if [400, 401, 403, 404, 415, 502, 503].contains(&e.status) || *tries >= 5 {
             return false;
         }
         *tries += 1;
@@ -461,10 +484,11 @@ impl Feed {
         while n < self.plan.segments.len() && self.plan.segments[n] < now + AHEAD {
             let (start, end) = (self.plan.segments[n].max(0.0), self.end_of(n));
             // Look inside the segment: its edges are off by up to a frame.
+            let mid = (start + end) / 2.0;
             let inside = if n == self.at(now) {
-                (now + 0.15).min((start + end) / 2.0).max(start + 0.12)
+                (now + 0.15).min(mid).max((start + 0.12).min(mid))
             } else {
-                (start + end) / 2.0
+                mid
             };
             let held = holds(inside) && holds((end - 0.25).max(inside));
             if !held && !self.short.borrow().contains(&n) {

@@ -1,17 +1,17 @@
-//! Videos.
+//! Videos app (`/videos`): Variant B cinema stage inside Dar's shared frame.
 
+mod catalog;
+mod detail;
+mod editor;
+mod home;
+mod model;
+mod player_view;
+mod poster;
+mod settings;
+mod sidebar;
+mod tabs;
 mod tmdb;
+mod workspace;
 
-use leptos::prelude::*;
-
-use crate::api::BrowserSession;
-use crate::shell::WorkspaceHeader;
 pub use tmdb::TmdbNotice;
-
-#[component]
-pub fn VideosWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoView {
-    view! {
-        <WorkspaceHeader app="videos" session=session on_signed_out=on_signed_out/>
-        <main class="videos-workspace"><h1>"videos"</h1></main>
-    }
-}
+pub use workspace::VideosWorkspace;
