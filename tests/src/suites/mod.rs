@@ -56,6 +56,7 @@ mod identity_upgrade;
 mod mail;
 mod mail_browser;
 mod media_library;
+mod media_online;
 mod media_stream;
 mod media_support;
 mod news;
@@ -131,6 +132,7 @@ pub const SUITES: &[Suite] = &[
     agent_browser::SUITE,
     audio_browser::SUITE,
     media_library::SUITE,
+    media_online::SUITE,
     media_stream::SUITE,
     videos_browser::SUITE,
     news::SUITE,
