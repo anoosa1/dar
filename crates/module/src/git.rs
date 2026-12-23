@@ -1356,7 +1356,16 @@ fn push(
         }
     };
     crate::tracker::pulls_after_push(ctx, files, &repo, user_id, &tip, &is_ancestor)?;
-    collect(ctx, &repo);
+    // Appending only fresh commits to main cannot orphan a ref or a branch
+    // version. Promoting an existing commit can, even on a fast-forward.
+    let append_only = plan.is_some()
+        && updates.len() == 1
+        && tags.is_empty()
+        && on_main.len() == commits.len()
+        && commits.keys().all(|sha| on_main.contains(sha));
+    if !append_only {
+        collect(ctx, &repo);
+    }
     let latest = ctx
         .db
         .file_repos()
@@ -1755,16 +1764,17 @@ fn apply_main(
         head_id = changeset_id;
     }
     // The live folder: trash what main no longer has, move renamed files, then set content and add files.
-    let live = scan(ctx, root)?;
     let path_of: HashMap<String, String> = tree
         .iter()
         .map(|(p, s)| (s.file_id.clone(), p.clone()))
         .collect();
-    for (path, old) in &plan.head {
-        if !path_of.contains_key(&old.file_id)
-            && let Some(entry) = live.get(path)
-        {
-            history::trash(ctx, files, entry);
+    // plan_main already checked each removed path's live identity and content.
+    for old in plan.head.values() {
+        if !path_of.contains_key(&old.file_id) {
+            let Some(entry) = ctx.db.file_entries().id().find(old.file_id.clone()) else {
+                return fail("invalidInput");
+            };
+            history::trash(ctx, files, &entry);
         }
     }
     let moved: Vec<(String, TreeItem)> = plan
@@ -1819,18 +1829,24 @@ fn apply_main(
             }
         }
     }
-    for r in ctx
-        .db
-        .file_trees()
-        .repo_id()
-        .filter(repo.id.as_str())
-        .collect::<Vec<_>>()
-    {
-        if !tree.contains_key(&r.path) {
-            ctx.db.file_trees().id().delete(r.id);
+    // The head we planned against is still current in this transaction.
+    for path in plan.head.keys() {
+        if !tree.contains_key(path) {
+            ctx.db
+                .file_trees()
+                .id()
+                .delete(format!("{}/{path}", repo.id));
         }
     }
     for (path, slot) in &tree {
+        let old = plan.head.get(path);
+        if old.is_some_and(|item| {
+            item.file_id == slot.file_id
+                && item.version_id == slot.version_id
+                && item.mode == slot.mode
+        }) {
+            continue;
+        }
         let next = FileTree {
             id: format!("{}/{path}", repo.id),
             repo_id: repo.id.clone(),
@@ -1839,7 +1855,7 @@ fn apply_main(
             version_id: slot.version_id.clone(),
             mode: slot.mode.clone(),
         };
-        if ctx.db.file_trees().id().find(next.id.clone()).is_some() {
+        if old.is_some() {
             ctx.db.file_trees().id().update(next);
         } else {
             ctx.db.file_trees().insert(next);

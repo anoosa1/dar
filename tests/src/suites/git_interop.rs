@@ -52,9 +52,16 @@ async fn large_push_and_restore(t: &Ctx) -> Result<()> {
             input,
         )
     };
+    git(&secret, &["init", "-q", "-b", "main"], None)?;
+    // Cross the 8 MiB buffer limit with several blobs and stream one larger
+    // than the whole buffer. The restored clone below verifies all their IDs.
+    for (i, mib) in [3, 3, 3, 9].into_iter().enumerate() {
+        let name = format!("data-{i}.bin");
+        std::fs::write(work.join(&name), vec![i as u8; mib * 1024 * 1024])?;
+        git(&secret, &["add", &name], None)?;
+    }
     // Highly compressible commits keep the pack small while their raw objects
     // take more than 2 MiB in both the push document and the backup.
-    git(&secret, &["init", "-q", "-b", "main"], None)?;
     let message = "large commit 🚀\n".repeat(12000);
     for i in 0..8 {
         std::fs::write(work.join("file.txt"), format!("{i}\n"))?;

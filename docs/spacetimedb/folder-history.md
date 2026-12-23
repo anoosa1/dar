@@ -98,13 +98,15 @@ an app password: Files read access clones and fetches, Files write access pushes
 - **Kept from Git:** executable files and symbolic links keep their Git modes in
   history; in Files a link is a regular file holding its target.
 - **Refused:** submodules, names Dar cannot keep (a backslash, case-only
-  differences), shallow pushes, packs over 4 GiB, objects over 256 KiB, and more
-  than 5,000 commits or 50,000 changed paths in one push (push in parts). Pushed
-  objects are checked with `git index-pack --strict`.
+  differences), shallow pushes, packs over 4 GiB, commit or tag objects over
+  256 KiB, and more than 5,000 commits or 50,000 changed paths in one push
+  (push in parts). Pushed objects are checked with `git index-pack --strict`.
 - **Uploads:** while applying a push, Dar sends a keep-alive every ten seconds when
   the client negotiates side-band status reports. For each new blob, the
   [runtime](../../crates/runtime/src/blobs.rs) flushes the temporary file, links it
   into the blob store and flushes the directory. Existing content is reused.
+  Each push buffers up to 192 blobs and 8 MiB at a time. Larger blobs stream
+  directly from Git. Only changed paths are written to the head tree.
   See the [Git baseline](../git-baseline.md) for the cost of importing many files.
 
 ## API

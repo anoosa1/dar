@@ -1915,15 +1915,12 @@ async fn receive_pack(
             let env = quarantine_env(&dir, &quarantine);
             let env_ref: Vec<(&str, &str)> =
                 env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            let mut args = Vec::new();
+            // Avoid a separate .rev file and flush for every incoming pack,
+            // including tiny incremental pushes. Git can derive it from .idx.
+            let mut args = vec!["-c", "pack.writeReverseIndex=false"];
             if state.storage == Storage::Native {
                 // Quarantined files are explicitly flushed before installation.
-                args.extend([
-                    "-c",
-                    "pack.writeReverseIndex=false",
-                    "-c",
-                    "core.fsync=-pack,-pack-metadata",
-                ]);
+                args.extend(["-c", "core.fsync=-pack,-pack-metadata"]);
             }
             args.extend(["index-pack", "--stdin", "--fix-thin", &strict, &max]);
             let mut child = git_command(&dir, &args, &env_ref)
@@ -2595,12 +2592,12 @@ async fn apply_push(
         ));
     }
     // Content: sizes from Git; the database says which it already has.
-    let mut wanted: Vec<String> = Vec::new();
-    for change in all_changes.iter().filter(|c| c.kind != "deleted") {
-        if !wanted.contains(&change.blob) {
-            wanted.push(change.blob.clone());
-        }
-    }
+    let mut seen = HashSet::new();
+    let wanted: Vec<String> = all_changes
+        .iter()
+        .filter(|c| c.kind != "deleted" && seen.insert(c.blob.as_str()))
+        .map(|c| c.blob.clone())
+        .collect();
     let mut sizes: HashMap<String, u64> = HashMap::new();
     if !wanted.is_empty() {
         for line in batch_check(dir, &env, &wanted).await? {
@@ -2671,10 +2668,12 @@ async fn apply_push(
         let mut batch = BatchReader {
             reader: BufReader::new(child.stdout.take().expect("stdout")),
         };
-        // Let small blobs flush concurrently, with at most 8 MiB of buffered
-        // content per push. Larger files still stream straight from Git.
-        for group in uploads.chunks(32) {
+        // Bound both the open files and the actual bytes in each flush. Most
+        // source files are tiny, so they can share a much larger batch.
+        const BATCH_BYTES: u64 = 8 * 1024 * 1024;
+        for group in uploads.chunks(192) {
             let mut writes = Vec::new();
+            let mut buffered = 0;
             for (sha, upload_id) in group {
                 let size = sizes[sha];
                 let header = batch.header().await?;
@@ -2682,7 +2681,14 @@ async fn apply_push(
                     return Err(BatchReader::broken());
                 }
                 let metadata = move |digest: String| json!({ "sha": sha, "size": size, "uploadId": upload_id, "digest": digest });
-                if size <= 256 * 1024 {
+                if size <= BATCH_BYTES {
+                    if buffered + size > BATCH_BYTES {
+                        for result in futures_util::future::join_all(writes.drain(..)).await {
+                            stored.push(result?);
+                        }
+                        buffered = 0;
+                    }
+                    buffered += size;
                     let data = batch.read(header.size).await?;
                     let sample = &data[..data.len().min(8192)];
                     text.insert(sha.clone(), !sample.is_empty() && utf8_sample(sample));
