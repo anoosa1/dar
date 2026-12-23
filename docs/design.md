@@ -449,15 +449,16 @@ Selected from [settings mock B](spacetimedb/settings-revamp-mock-b.html) over
   `Subtitles`, `Docs`, `Images`, `Other`), `Tree / Flat / Selected` modes, multi-token +
   `!exclude` search with `<mark>` highlights, Shift+Click range toggles, and a pinned quota +
   batched `Apply` / `Discard` footer. See [Torrents](torrents.md).
-- **Videos** (selected December 23, not built): [mock B](spacetimedb/videos-mocks.html). Section tabs
+- **Videos** (selected December 23): [mock B](spacetimedb/videos-mocks.html). Section tabs
   at the top of the main sheet, Files folders, collections and shared libraries in the sidebar, a
   resume banner with Next up on Home, and full-page movie and series details. Fix match uses the
-  right editing pane. The section tabs are an exception to sidebar-only views. See the
-  [plan](media-plan.md).
-- **Audio** (selected December 23, not built): [mock A](spacetimedb/audio-mocks.html). Sidebar and one
+  right editing pane. The section tabs are an exception to sidebar-only views. See
+  [Videos](videos.md).
+- **Audio** (selected December 23): [mock A](spacetimedb/audio-mocks.html). Sidebar and one
   wide main sheet, with a playback bar below the sheets in every app while something is loaded.
   The bar has its own row on desktop and phones, so it covers nothing, and it is not a navigation
-  bar. See the [plan](media-plan.md).
+  bar. One sound plays at a time: starting a podcast, voice note or video pauses it, and the other way
+  round. See [Audio](audio.md).
 - **Agent:** the settings sheet and editing panes sit beside the Agent's sheets
   (which make room), as in other apps; choosing and adding a project both use the
   right pane. Threads on the left, conversation and docked composer in the center,

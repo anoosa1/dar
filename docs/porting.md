@@ -31,6 +31,7 @@ U = unit test of TypeScript code; B = browser test (needs the Rust client to mat
 | News | news(I), news(U), news-browser(B) | passes |
 | Books | books, books-browser(B) | passes |
 | Photos, Immich | photos(I), photos-library(I), photos-sharing(I), photos-immich(I), photos-browser(B) | passes |
+| Videos, Audio | media-library, media-stream(I), media-online(I), media-subsonic, videos-browser(B), audio-browser(B) | passes |
 | Chat | chat(I), chat-discord(I), chat(U), chat-browser(B) | passes |
 | Agent | agent, agent-connection(U), codex(I), claude(I), agent-browser(B), agent-codex-browser(B) | passes |
 | Operations | restart, production-proxy(I) | passes |

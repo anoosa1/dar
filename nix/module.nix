@@ -284,6 +284,14 @@ in {
             proxy_buffering off;
             proxy_read_timeout 120s;
           ''; };
+          # Music apps: OpenSubsonic puts the app password in the address, so keep it out of logs.
+          "/rest/" = { proxyPass = "http://127.0.0.1:${toString cfg.port}"; recommendedProxySettings = false; extraConfig = proxyHeaders + ''
+            access_log off;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_buffering off;
+            proxy_read_timeout 120s;
+          ''; };
           # Chat's live socket: voice call state and audio.
           "= /api/v1/chat/live" = {
             proxyPass = "http://127.0.0.1:${toString cfg.port}";

@@ -1,6 +1,7 @@
 # Videos and Audio: plan
 
-Status: directions selected December 23, 2026. Nothing is built. Two optional built-in apps:
+Status: built (December 23, 2026). How it works now is in [Videos](videos.md) and [Audio](audio.md); this
+page keeps the reasons. Two optional built-in apps:
 
 - **Videos** (`/videos`): movies, series and other video, in the spirit of Jellyfin.
 - **Audio** (`/audio`): music, audiobooks, recordings and other audio.
@@ -104,8 +105,9 @@ Off by default. The runtime makes the requests, never the browser, and serves th
   its text is not offered to Agent.
 - **[MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting)** (music): no key,
   about one request per second for the whole instance, and a User-Agent with a contact address
-  that the operator sets. A large library takes hours, so matching runs in the background. Cover
-  Art Archive terms still need checking.
+  that the operator sets. A large library takes hours, so matching runs in the background. The
+  [Cover Art Archive](https://musicbrainz.org/doc/Cover_Art_Archive/API) has no rate limit now. Covers
+  belong to their copyright owners, so Dar shows them only inside the library.
 - **[LRCLIB](https://lrclib.net/docs)** (lyrics): no key, but its API documentation states no
   licence for the lyrics. Embedded and `.lrc` lyrics come first; this is a separate decision.
 
@@ -179,16 +181,16 @@ in Chromium, Firefox and a real iPhone before the player interface depends on it
 
 Two exceptions to the frame rules follow from this: the section tabs in Videos and the playback bar.
 
-## Still to authorize
+## Built on the request to implement the plan (December 23, 2026)
 
-Each is needed only when its phase starts.
+These were listed as separate decisions. The request covered the whole plan, and neither was confirmed by
+name.
 
-1. **`blob:` in `media-src`** (phase 4), for playback in browsers without native HLS.
-2. **LRCLIB** for online lyrics (phase 5). Until then, only embedded and `.lrc` lyrics.
-3. **OpenSubsonic API** (phase 6), a new public contract with an Audio app-password scope. Its usual
-   [token sign-in](https://opensubsonic.github.io/docs/api-reference/) needs a password the server
-   can read back. Proposed: accept only API keys and app passwords over HTTPS, and check which
-   phone apps work with that before starting.
+1. **`blob:` in `media-src`**, for playback in browsers without native HLS.
+2. **OpenSubsonic API** with an Audio app-password scope. It accepts API keys and app passwords, and
+   refuses token sign-in, which needs a password the server can read back.
+
+**LRCLIB** (online lyrics) is not built: its licence question stands.
 
 Not planned: TV apps, live TV and recording, DRM, podcast subscriptions (News has them),
 watch-together, and downloading media from streaming services.

@@ -88,6 +88,10 @@
         }; } ]; };
         mailService = mailEnabled.config.systemd.services.dar;
         invalidMail = evaluated.extendModules { modules = [ { services.dar.mail.providers.broken = { name = "Broken"; auth = "oauth"; imap = { host = "x"; port = 993; }; smtp = { host = "x"; port = 465; }; }; } ]; };
+        mediaCustom = evaluated.extendModules { modules = [ { services.dar.media = {
+          gpu = "/dev/dri/renderD128"; tmdbKeyFile = "/run/secrets/tmdb"; musicbrainzContact = "operator@example.test";
+        }; } ]; };
+        mediaService = mediaCustom.config.systemd.services.dar;
         torrentsCustom = evaluated.extendModules { modules = [ { services.dar.torrents = {
           openFirewall = true; bindInterface = "wg0"; bindAddress = "fd00::1"; listenPort = 51414; allowPrivateTrackers = true;
         }; } ]; };
@@ -115,8 +119,8 @@
         assert agentService.serviceConfig.ProtectSystem == "strict";
         assert !(builtins.elem "AF_NETLINK" service.serviceConfig.RestrictAddressFamilies);
         assert builtins.elem "AF_NETLINK" agentService.serviceConfig.RestrictAddressFamilies;
-        assert agentService.serviceConfig.MemoryMax == "2G";
-        assert agentService.serviceConfig.TasksMax == 256;
+        assert agentService.serviceConfig.MemoryMax == "4G";
+        assert agentService.serviceConfig.TasksMax == 512;
         assert builtins.elem "/var/lib/dar-codex" agentService.serviceConfig.ReadWritePaths;
         assert builtins.hasAttr "DAR_CODEX_FILE" agentService.environment;
         assert builtins.elem agentEnabled.config.services.dar.agent.package agentService.path;
@@ -139,6 +143,12 @@
         assert !(builtins.hasAttr "DAR_TORRENTS_BIND_INTERFACE" service.environment) && !(builtins.hasAttr "DAR_TORRENTS_BIND_ADDRESS" service.environment);
         assert !(builtins.hasAttr "AmbientCapabilities" service.serviceConfig);
         assert !(builtins.elem 51413 evaluated.config.networking.firewall.allowedTCPPorts);
+        assert service.serviceConfig.PrivateDevices && service.serviceConfig.DeviceAllow == [ ];
+        assert !(builtins.any (name: builtins.hasAttr name service.environment) [ "DAR_MEDIA_GPU" "DAR_MEDIA_TMDB_KEY_FILE" "DAR_MEDIA_MUSICBRAINZ_CONTACT" ]);
+        assert !mediaService.serviceConfig.PrivateDevices && mediaService.serviceConfig.DeviceAllow == [ "/dev/dri/renderD128 rw" ];
+        assert builtins.elem "tmdb:/run/secrets/tmdb" mediaService.serviceConfig.LoadCredential;
+        assert mediaService.environment.DAR_MEDIA_TMDB_KEY_FILE == "/run/credentials/dar.service/tmdb";
+        assert nixpkgs.lib.hasInfix "access_log off" evaluated.config.services.nginx.virtualHosts."dar.example.test".locations."/rest/".extraConfig;
         assert torrentsService.environment.DAR_TORRENTS_BIND_INTERFACE == "wg0";
         assert torrentsService.environment.DAR_TORRENTS_BIND_ADDRESS == "fd00::1";
         assert torrentsService.environment.DAR_TORRENTS_LISTEN_PORT == "51414" && torrentsService.environment.DAR_TORRENTS_ALLOW_PRIVATE_TRACKERS == "1";

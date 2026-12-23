@@ -33,15 +33,17 @@ enabling ACME. Options: `package`, `origin`, `port` (4311), `databasePort` (4310
 `databaseName` (`dar`), `stateDirectory` (`dar` under `/var/lib`),
 [`desktopSocket`](#desktop-transfers) (off by default), `configureNginx`,
 `openFirewall` (defaults to the nginx choice), `apps` ([installed apps](apps.md)),
-`agent.*` ([Codex](codex.md), [Claude Code](claude-code.md)), `news.allowPrivateNetworks` ([News](news.md)), `mail.providers` ([Mail](mail.md)), `photos.immichAllowLocalHost` ([Photos](photos.md)), `torrents.*` (`enable`, `listenPort`, `openFirewall`, `bindAddress`, `bindInterface`, `enableDht`, `allowPrivateTrackers`, `maxActiveDownloads`, global rate caps; [Torrents](torrents.md)) and `oidc.clients` (below). Keep origin, database
+`agent.*` ([Codex](codex.md), [Claude Code](claude-code.md)), `news.allowPrivateNetworks` ([News](news.md)), `mail.providers` ([Mail](mail.md)), `photos.immichAllowLocalHost` ([Photos](photos.md)), `media.*` (`cacheGigabytes`, `conversions`, `gpu`, `tmdbKeyFile`, `musicbrainzContact`; [Videos](videos.md), [Audio](audio.md)), `torrents.*` (`enable`, `listenPort`, `openFirewall`, `bindAddress`, `bindInterface`, `enableDht`, `allowPrivateTrackers`, `maxActiveDownloads`, global rate caps; [Torrents](torrents.md)) and `oidc.clients` (below). Keep origin, database
 name and state directory stable across upgrades. No credentials go in Nix.
 The package puts `git`, `gzip`, `curl`, `exiftool`, `libvips`, `ffmpeg` and `libarchive` on the service PATH for
 Git, Books and [Photos](photos.md); Photos' regenerable thumbnails and converted videos live in `photo-cache/` under
-the state directory (safe to delete; converted videos can be large). The Immich
+the state directory (safe to delete; converted videos can be large). Videos and Audio keep theirs in
+`media-cache/`, up to `media.cacheGigabytes`. Music apps use `/rest/`, with the app password in the
+address: a reverse proxy of your own must leave it out of its access log. The Immich
 mobile app uses `/.well-known/immich` and `/dav/immich/api`; a reverse proxy must pass
 both through (the generated nginx does) and allow 128 GiB request bodies.
 
-Keep the storage root private to Dar. Books and Photos use authorized blobs,
+Keep the storage root private to Dar. Books, Photos, Videos and Audio use authorized blobs,
 Torrents snapshots completed files into `uploads/` before publication, and
 Agent uses private working copies. None needs a desktop profile or FUSE.
 See [Storage](#storage) before moving an instance with unfinished edits.

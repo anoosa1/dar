@@ -30,7 +30,9 @@ both [NixOS VM checks](deployment.md#checks). Use only the disposable pilot in
 `git-native`. It exercises interrupted publication and conversion, quota
 failures, restore, and a browser review checked by fetching from a separate
 clone. `books`, `photos-sharing` and `photos-library` check authorized reads,
-cache revalidation after revocation and Locked content. `torrents` uses a
+cache revalidation after revocation and Locked content. `media-library` and `media-stream` do the same
+for Videos and Audio, with clips that ffmpeg generates; `media-online` uses
+stand-ins for the online services. `torrents` uses a
 loopback swarm and compares selected bytes, IDs, revisions and digests with
 the Files change feed.
 

@@ -19,6 +19,7 @@ An **item** is one file:
 ```
 
 - Sections: `movies`, `series`, `home` (Videos); `music`, `audiobooks`, `recordings`, `podcasts` (Audio).
+- `library` is the account it is shared from, and empty for your own.
 - `season` and `number` are season and episode, or disc and track. 0 means unknown; season 0 with an
   episode number is Specials.
 - `matched`: `manual`, `online`, `nfo`, `tags`, `name`, or empty when Dar could not tell what it is.
