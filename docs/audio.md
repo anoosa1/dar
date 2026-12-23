@@ -62,4 +62,3 @@ people who can see the album.
 ## Limits
 
 - No phone music app has been tried yet, only the protocol itself.
-- In the native client (`ui/`), playing opens Audio in the browser.

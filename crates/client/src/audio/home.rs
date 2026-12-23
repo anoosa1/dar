@@ -90,7 +90,7 @@ pub fn AudioHome(
                     }.into_any();
                 };
 
-                if ov.files == 0 && !ov.indexing && ov.libraries.is_empty() {
+                if ov.files == 0 && !ov.indexing {
                     let music_dir = section_folder_path(&ov, "music", DEFAULT_MUSIC_FOLDER).to_owned();
                     let books_dir = section_folder_path(&ov, "audiobooks", DEFAULT_BOOKS_FOLDER).to_owned();
                     let rec_dir = section_folder_path(&ov, "recordings", DEFAULT_RECORDINGS_FOLDER).to_owned();

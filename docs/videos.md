@@ -68,4 +68,3 @@ Outside NixOS: `DAR_MEDIA_CACHE_GB`, `DAR_MEDIA_CONVERSIONS`, `DAR_MEDIA_GPU`, `
 
 - No DRM, live TV, watch-together or TV apps, and no Jellyfin-compatible API.
 - GPU conversion has not been tried on real AMD or Intel hardware, nor playback on a real iPhone.
-- In the native client (`ui/`), playing a video opens it in the browser.
