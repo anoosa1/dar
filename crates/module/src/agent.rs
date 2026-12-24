@@ -11,8 +11,8 @@ use crate::{Res, fail, now, row};
 
 type Doc = Map<String, Value>;
 
-const PROJECTS: usize = 32;
-const THREADS: usize = 128;
+const PROJECTS: usize = 256;
+const THREADS: usize = 4000;
 const MESSAGES: usize = 1000;
 const MESSAGE_BYTES: usize = 16384;
 const PAGE: usize = 50;
@@ -423,6 +423,14 @@ fn new_uuid(ctx: &ReducerContext, taken: &dyn Fn(&str) -> bool) -> String {
     }
 }
 
+fn is_pc(ctx: &ReducerContext, thread: &AgentThread) -> bool {
+    ctx.db
+        .agent_projects()
+        .id()
+        .find(thread.project_id.clone())
+        .is_some_and(|p| p.source_type == dar_agent_protocol::PC_SOURCE)
+}
+
 fn message_json(m: &AgentMessage) -> Value {
     row(m)
 }
@@ -723,6 +731,9 @@ pub fn agent_operation(
                         return fail("invalidInput");
                     }
                 }
+                dar_agent_protocol::PC_SOURCE => {
+                    crate::agent_pc::check_source(ctx, user_id, &source_ref)?;
+                }
                 _ => return fail("invalidInput"),
             }
             let created = AgentProject {
@@ -781,6 +792,10 @@ pub fn agent_operation(
                     let mut v = row(t);
                     if let Some(r) = runs.first() {
                         v["runStatus"] = json!(r.status);
+                    }
+                    if let Some((status, waiting)) = crate::agent_pc::list_status(ctx, &t.id) {
+                        v["runStatus"] = json!(status);
+                        v["waiting"] = json!(waiting);
                     }
                     v
                 })
@@ -984,11 +999,14 @@ pub fn agent_operation(
             // Copies messages up to a sequence into a new thread. Its first run starts a new provider thread.
             keys(p, &["threadId", "id", "sequence"])?;
             let fork_id = id(p.get("id"))?;
-            let Some(sequence) = p
-                .get("sequence")
-                .and_then(Value::as_f64)
-                .filter(|s| s.fract() == 0.0 && *s >= 2.0 && *s <= current.revision as f64)
-            else {
+            let Some(sequence) = p.get("sequence").and_then(Value::as_f64).filter(|s| {
+                s.fract() == 0.0
+                    && if is_pc(ctx, &current) {
+                        (1.0..=4_294_967_295.0).contains(s)
+                    } else {
+                        *s >= 2.0 && *s <= current.revision as f64
+                    }
+            }) else {
                 return fail("invalidInput");
             };
             if let Some(old) = ctx.db.agent_threads().id().find(fork_id.clone()) {
@@ -1025,6 +1043,9 @@ pub fn agent_operation(
                 modified_at: at,
             };
             ctx.db.agent_threads().insert(created.clone());
+            if is_pc(ctx, &current) {
+                crate::agent_pc::fork(ctx, &current.id, &created, sequence as u32)?;
+            }
             for (index, message) in copied.into_iter().enumerate() {
                 let new_id = new_uuid(ctx, &|x| {
                     ctx.db.agent_messages().id().find(x.to_owned()).is_some()
@@ -1124,6 +1145,7 @@ pub fn agent_operation(
             if runs.iter().any(|r| active_run(&r.status)) {
                 return fail("conflict");
             }
+            crate::agent_pc::delete_thread(ctx, &current.id)?;
             for r in runs {
                 ctx.db.agent_runs().id().delete(r.id);
             }
@@ -1474,6 +1496,11 @@ pub fn restore_agent(ctx: &ReducerContext, value: Option<&Value>) -> Res<()> {
                 }
             }
             "files" => crate::opaque_id(&r.source_ref)?,
+            dar_agent_protocol::PC_SOURCE => {
+                if crate::agent_pc::split_source(&r.source_ref).is_none() {
+                    return fail("invalidInput");
+                }
+            }
             "scratch" => {
                 if r.source_ref != "scratch" {
                     return fail("invalidInput");
@@ -1491,7 +1518,7 @@ pub fn restore_agent(ctx: &ReducerContext, value: Option<&Value>) -> Res<()> {
             || crate::opaque_id(&r.id).is_err()
             || text(Some(&json!(r.title)), 200)?.trim() != r.title
             || r.revision < 1
-            || r.revision as usize > MESSAGES + 1
+            || r.revision as usize > MESSAGES + 1 && !is_pc(ctx, r)
             || !r.created_at.is_finite()
             || !r.modified_at.is_finite()
             || ctx
@@ -1535,13 +1562,14 @@ pub fn restore_agent(ctx: &ReducerContext, value: Option<&Value>) -> Res<()> {
         ctx.db.agent_messages().insert(r);
     }
     for t in &threads {
-        if ctx
-            .db
-            .agent_messages()
-            .thread_id()
-            .filter(t.id.as_str())
-            .count()
-            != t.revision as usize - 1
+        if !is_pc(ctx, t)
+            && ctx
+                .db
+                .agent_messages()
+                .thread_id()
+                .filter(t.id.as_str())
+                .count()
+                != t.revision as usize - 1
         {
             return fail("invalidInput");
         }

@@ -9,7 +9,7 @@ use crate::global_search::service_global_search;
 use crate::pim::service_pim;
 use crate::tables::*;
 
-const ACCOUNT: &str = "11111111-1111-4111-8111-111111111111";
+pub(crate) const ACCOUNT: &str = "11111111-1111-4111-8111-111111111111";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BLOB: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
@@ -58,7 +58,7 @@ pub(crate) fn call(
 }
 
 /// An account with a v2 Files read/write app password; returns its protocol session.
-fn account_with_password(test: &TestContext, scope: &str) -> String {
+pub(crate) fn account_with_password(test: &TestContext, scope: &str) -> String {
     tx(test, |ctx| {
         service_create_account(
             ctx,

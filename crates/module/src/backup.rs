@@ -708,6 +708,7 @@ pub fn service_backup(ctx: &mut ProcedureContext, id: String) -> String {
             "media": crate::media::media_snapshot(tx),
             "news": crate::news::news_snapshot(tx),
             "agent": crate::agent::agent_snapshot(tx),
+            "agentPc": crate::agent_pc::snapshot(tx),
             "apps": crate::app_settings::app_snapshot(tx),
             "workspace": crate::workspace::workspace_snapshot(tx),
             "identity": crate::identity::identity_snapshot(tx),
@@ -1009,6 +1010,7 @@ pub fn service_restore(ctx: &ReducerContext, snapshot: String) -> Res<()> {
     crate::workspace::restore_workspace(ctx, value.get("workspace"))?;
     crate::app_settings::restore_apps(ctx, value.get("apps"))?;
     crate::agent::restore_agent(ctx, value.get("agent"))?;
+    crate::agent_pc::restore(ctx, value.get("agentPc"))?;
     crate::news::restore_news(ctx, value.get("news"))?;
     crate::photos::restore_photos(ctx, value.get("photos"))?;
     crate::media::restore_media(ctx, value.get("media"))?;

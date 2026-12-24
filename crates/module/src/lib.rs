@@ -5,6 +5,7 @@
 //! return JSON strings; a failure aborts the transaction and reports Dar's error code.
 
 pub mod agent;
+pub mod agent_pc;
 pub mod app_settings;
 pub mod auth;
 pub mod backup;
@@ -215,7 +216,9 @@ pub fn init(ctx: &ReducerContext) {
 }
 
 #[cfg(test)]
-mod tests;
+mod agent_pc_tests;
+#[cfg(test)]
+pub(crate) mod tests;
 
 /// A failed procedure answers as a TypeScript one that throws: with an HTTP error whose text
 /// names the code, which the runtime (`crates/runtime/src/db.rs`) looks for. A Rust

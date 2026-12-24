@@ -1483,7 +1483,16 @@ dependencies = [
  "spacetimedb-sdk",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
  "url",
+]
+
+[[package]]
+name = "dar-agent-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1498,6 +1507,7 @@ name = "dar-client"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
+ "dar-agent-protocol",
  "dar-bindings",
  "dar-notes",
  "futures",
@@ -1555,6 +1565,7 @@ dependencies = [
 name = "dar-module"
 version = "0.1.0"
 dependencies = [
+ "dar-agent-protocol",
  "log",
  "serde",
  "serde_json",
@@ -1610,6 +1621,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "dar-runner"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "dar-agent-protocol",
+ "futures-util",
+ "getrandom 0.4.3",
+ "libc",
+ "nix",
+ "reqwest 0.13.5",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
+ "url",
+]
+
+[[package]]
 name = "dar-runtime"
 version = "0.1.0"
 dependencies = [
@@ -1619,6 +1654,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
+ "dar-agent-protocol",
  "dar-bindings",
  "dar-dav",
  "dar-notes",

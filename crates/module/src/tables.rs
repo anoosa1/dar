@@ -964,6 +964,56 @@ pub struct AgentRun {
     pub modified_at: f64,
 }
 
+/// A PC that runs agents for its owner. `document` is its last `RunnerInfo`.
+#[table(accessor = agent_runners)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunner {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub owner_id: String,
+    pub name: String,
+    /// SHA-256 of the runner's token.
+    #[unique]
+    pub digest: String,
+    pub document: String,
+    pub created_at: f64,
+    pub seen_at: f64,
+}
+
+/// A thread whose project is on a PC. `document` is its `ThreadState`.
+#[table(accessor = agent_pc_threads)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPcThread {
+    #[primary_key]
+    pub thread_id: String,
+    #[index(btree)]
+    pub owner_id: String,
+    #[index(btree)]
+    pub runner_id: String,
+    /// The last entry's; entries are numbered from 1 without gaps.
+    pub sequence: u32,
+    pub document: String,
+}
+
+/// One item of such a thread. `document` is its `Entry`.
+#[table(accessor = agent_entries, index(accessor = by_thread_sequence, btree(columns = [thread_id, sequence])))]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentEntry {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub owner_id: String,
+    pub thread_id: String,
+    pub sequence: u32,
+    /// Still running or waiting for an answer.
+    pub open: bool,
+    pub document: String,
+}
+
 // News (news-tables.ts).
 #[table(accessor = news_folders)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

@@ -3,7 +3,7 @@ resolver = "3"
 # The module and the client build for wasm32 (`cargo xtask build`); their unit tests run natively.
 members = ["crates/*", "tests"]
 # `cargo test` covers the native crates; the acceptance suite runs through `cargo xtask verify`.
-default-members = ["crates/runtime", "crates/notes", "crates/pdf", "crates/oidc", "crates/dav", "crates/bindings"]
+default-members = ["crates/runtime", "crates/notes", "crates/pdf", "crates/oidc", "crates/dav", "crates/bindings", "crates/agent-protocol", "crates/runner"]
 
 [workspace.package]
 edition = "2024"
@@ -23,6 +23,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 # Pinned to the server Dar ships (nix/runtime.nix).
 spacetimedb = { version = "=2.14.1", features = ["unstable"] }
 spacetimedb-sdk = "=2.14.1"
+dar-agent-protocol = { path = "crates/agent-protocol" }
 dar-bindings = { path = "crates/bindings" }
 dar-dav = { path = "crates/dav" }
 dar-oidc = { path = "crates/oidc" }
