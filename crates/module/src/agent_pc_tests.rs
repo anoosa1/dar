@@ -443,3 +443,150 @@ fn backups_bring_back_history_but_not_access() {
     });
     assert_eq!(connect.unwrap_err(), "unauthenticated");
 }
+
+const CHILD: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+impl Pc {
+    fn ask(&self, thread: &str, method: &str, params: Value) -> Result<Value, String> {
+        let ask = json!({ "method": method, "params": params });
+        self.runner("ask", json!({ "threadId": thread, "ask": ask }))
+    }
+
+    /// A turn of a thread from its message to its last words.
+    fn turn(&self, thread: &str, message: &str, n: u32, text: &str) -> Value {
+        self.runner(
+            "accepted",
+            json!({ "threadId": thread, "messageId": message }),
+        )
+        .unwrap();
+        let entry = |id: u32, body: Value| {
+            json!({ "id": uuid(id), "turnId": message, "status": "completed", "body": body,
+                "createdAt": 1.0, "modifiedAt": 1.0 })
+        };
+        let entries = [
+            entry(n, json!({ "kind": "text", "text": text })),
+            entry(
+                n + 1,
+                json!({ "kind": "turn", "model": "claude/haiku", "durationMs": 1 }),
+            ),
+        ];
+        let state = json!({ "status": "idle", "outcome": "completed" });
+        self.runner(
+            "report",
+            json!({ "threadId": thread, "entries": entries, "state": state }),
+        )
+        .unwrap()
+    }
+
+    fn send_with(&self, n: u32, permission: &str) {
+        let settings = json!({ "model": "claude/haiku", "permission": permission });
+        let message =
+            json!({ "threadId": THREAD, "id": uuid(n), "content": "go", "settings": settings });
+        self.page("send", message).unwrap();
+    }
+
+    fn start(&self, from: &str, id: &str, n: u32) -> Result<Value, String> {
+        self.ask(
+            from,
+            "start",
+            json!({ "threadId": id, "messageId": uuid(n), "content": "look around", "model": "gpt-x" }),
+        )
+    }
+}
+
+#[test]
+fn an_agent_starts_another_and_hears_how_it_ends() {
+    let pc = Pc::new();
+    pc.send_with(1, "edits");
+    let answer = pc.start(THREAD, CHILD, 2).unwrap();
+    let child = &answer["changes"][0];
+    assert_eq!(child["title"], "look around");
+    assert_eq!(child["state"]["childOf"], THREAD);
+    assert_eq!(child["state"]["settings"]["permission"], "edits");
+    let told = child["deliver"][0]["content"].as_str().unwrap();
+    assert!(told.starts_with("[From the agent of the thread") && told.ends_with("look around"));
+    // The one that asked still works, so the answer joins its turn.
+    let ended = pc.turn(CHILD, &uuid(2), 10, "All is well");
+    let parent = &ended["also"][0];
+    assert_eq!(parent["threadId"], THREAD);
+    let heard = &parent["entries"][0]["body"];
+    assert_eq!(heard["text"], "All is well");
+    assert_eq!(heard["origin"]["kind"], "result");
+    assert_eq!(heard["steered"], true);
+    // It is answered once, and an answer is not answered itself.
+    pc.runner(
+        "accepted",
+        json!({ "threadId": THREAD, "messageId": uuid(1) }),
+    )
+    .unwrap();
+    let id = parent["entries"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(pc.turn(THREAD, &id, 20, "Thanks")["also"], json!([]));
+}
+
+#[test]
+fn agents_stay_within_their_own_access() {
+    let pc = Pc::new();
+    pc.send_with(1, "full");
+    pc.start(THREAD, CHILD, 2).unwrap();
+    pc.turn(CHILD, &uuid(2), 10, "ok");
+    pc.turn(THREAD, &uuid(1), 20, "ok");
+    pc.send_with(3, "supervised");
+    let params = json!({ "threadId": CHILD, "messageId": uuid(4), "content": "delete it" });
+    assert_eq!(pc.ask(THREAD, "send", params).unwrap_err(), "forbidden");
+    let stop = json!({ "threadId": THREAD });
+    assert_eq!(pc.ask(CHILD, "stop", stop).unwrap_err(), "forbidden");
+    let schedule = json!({ "title": "t", "prompt": "p", "enabled": true, "when": { "kind": "every", "minutes": 60 },
+        "settings": { "model": "", "permission": "full" } });
+    let params = json!({ "id": uuid(5), "schedule": schedule });
+    let added = pc.ask(THREAD, "addSchedule", params).unwrap();
+    let settings = &added["result"]["settings"];
+    assert_eq!(settings["permission"], "supervised");
+    assert_eq!(settings["model"], "claude/haiku");
+}
+
+#[test]
+fn threads_start_each_other_only_so_deep() {
+    let pc = Pc::new();
+    pc.send_with(1, "edits");
+    let id = |n: u32| uuid(0x100 + n);
+    pc.start(THREAD, &id(1), 2).unwrap();
+    pc.start(&id(1), &id(2), 3).unwrap();
+    pc.start(&id(2), &id(3), 4).unwrap();
+    assert_eq!(pc.start(&id(3), &id(4), 5).unwrap_err(), "quotaExceeded");
+    let stop = pc
+        .ask(THREAD, "stop", json!({ "threadId": id(3) }))
+        .unwrap();
+    assert_eq!(stop["stop"], json!([id(3)]));
+}
+
+#[test]
+fn a_schedule_runs_once_for_each_time() {
+    let pc = Pc::new();
+    let schedule = json!({ "title": "Morning", "prompt": "look", "enabled": true, "worktree": true,
+        "when": { "kind": "every", "minutes": 60 }, "settings": { "model": "gpt-x" } });
+    let put = json!({ "id": uuid(1), "projectId": PROJECT, "schedule": schedule, "nextAt": 1.0 });
+    pc.page("putSchedule", put).unwrap();
+    let due = pc.runner("due", json!({})).unwrap();
+    assert_eq!(due["items"][0]["nextAt"], 1.0);
+    let start = |due: f64, next: f64| {
+        pc.runner(
+            "startSchedule",
+            json!({ "id": uuid(1), "due": due, "nextAt": next }),
+        )
+        .unwrap()
+    };
+    let started = start(1.0, 2.0);
+    assert_eq!(started["title"], "Morning");
+    assert_eq!(started["state"]["workspace"]["worktree"], true);
+    assert_eq!(started["entries"][0]["body"]["origin"]["kind"], "schedule");
+    assert_eq!(start(1.0, 2.0), Value::Null);
+    // The PC has not taken the first one: a second would pile up.
+    assert_eq!(start(2.0, 3.0), Value::Null);
+    let listed = pc.page("schedules", json!({})).unwrap();
+    assert_eq!(listed["items"][0]["nextAt"], 3.0);
+    // The user can start it at any time.
+    let now = pc.page("startSchedule", json!({ "id": uuid(1) })).unwrap();
+    assert_ne!(now["threadId"], started["threadId"]);
+    pc.page("removeSchedule", json!({ "id": uuid(1) })).unwrap();
+    assert_eq!(pc.runner("due", json!({})).unwrap()["items"], json!([]));
+}

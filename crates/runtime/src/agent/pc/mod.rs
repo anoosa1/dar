@@ -6,6 +6,7 @@ mod http;
 mod link;
 mod live;
 mod push;
+mod schedule;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,7 +31,7 @@ pub(crate) use http::{bearer, handle, handle_runner, push_worker};
 pub use link::{MAX_FRAME, runner_socket};
 pub use live::live_socket;
 
-const READS: [&str; 4] = ["runners", "open", "entries", "waiting"];
+const READS: [&str; 5] = ["runners", "open", "entries", "waiting", "schedules"];
 /// How long a browser session may use PCs after its password was confirmed, from its last use.
 const CONFIRMED: Duration = Duration::from_secs(24 * 3600);
 const PAIRING: Duration = Duration::from_secs(600);
@@ -63,6 +64,9 @@ struct Change {
     /// Another thread works in the same worktree.
     #[serde(default)]
     shared: bool,
+    /// Threads that changed with it, because their agents wait for this one.
+    #[serde(default)]
+    also: Vec<Change>,
 }
 
 impl Change {
@@ -191,7 +195,7 @@ impl Hub {
             .operation(
                 "service_agent_runner",
                 operation,
-                &["connect", "thread"],
+                &["connect", "thread", "due"],
                 json!([operation, document.to_string()]),
             )
             .await
@@ -219,7 +223,7 @@ impl Hub {
         document["threadId"] = json!(thread_id);
         let _turn = self.lock(thread_id).await;
         let change: Change = typed(self.page(session_id, operation, document).await?)?;
-        self.announce(&change, |_| true);
+        self.announce(&change, &|_| true);
         Ok(change)
     }
 
@@ -246,7 +250,7 @@ impl Hub {
     }
 
     /// Tells pages about a change and gives the runner its messages.
-    fn announce(&self, change: &Change, publish: impl Fn(&Entry) -> bool) {
+    fn announce(&self, change: &Change, publish: &dyn Fn(&Entry) -> bool) {
         if let Some(from) = change.removed {
             self.tell(
                 &change.owner_id,
@@ -285,6 +289,9 @@ impl Hub {
                     message: Box::new(message.clone()),
                 });
             }
+        }
+        for other in &change.also {
+            self.announce(other, &|_| true);
         }
     }
 

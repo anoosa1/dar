@@ -12,7 +12,7 @@ use crate::{Res, fail, now, row};
 type Doc = Map<String, Value>;
 
 const PROJECTS: usize = 256;
-const THREADS: usize = 4000;
+pub const THREADS: usize = 4000;
 const MESSAGES: usize = 1000;
 const MESSAGE_BYTES: usize = 16384;
 const PAGE: usize = 50;
@@ -797,6 +797,7 @@ pub fn agent_operation(
                         v["runStatus"] = json!(status.run_status);
                         v["waiting"] = json!(status.waiting);
                         v["sideOf"] = json!(status.side_of);
+                        v["childOf"] = json!(status.child_of);
                     }
                     v
                 })

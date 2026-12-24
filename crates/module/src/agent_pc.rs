@@ -5,11 +5,13 @@
 //! those already in the conversation that the runner has not confirmed: they are sent again when
 //! it reconnects, and the runner ignores the ones it knows.
 
+mod ask;
+
 use dar_agent_protocol::{
-    Body, Entry, EntryStatus, MAX_ATTACHMENTS, MAX_ENTRY_BYTES, MAX_MESSAGE_BYTES, MAX_QUEUE,
-    Message, Outcome, PC_SOURCE, Permission, Provider, QueueChange, Queued, RunnerInfo,
-    RunnerState, SendRequest, Session, Settings, SideOf, ThreadState, ThreadStatus, Workspace,
-    is_id,
+    Asked, Body, Entry, EntryStatus, MAX_ATTACHMENTS, MAX_ENTRY_BYTES, MAX_MESSAGE_BYTES,
+    MAX_QUEUE, Message, Origin, Outcome, PC_SOURCE, Permission, Provider, QueueChange, Queued,
+    RunnerInfo, RunnerState, SendRequest, Session, Settings, SideOf, ThreadState, ThreadStatus,
+    Workspace, is_id,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -191,6 +193,7 @@ impl Open {
                     text: message.content.clone(),
                     attachments: message.attachments.clone(),
                     steered,
+                    origin: message.origin.clone(),
                 },
                 created_at: at,
                 modified_at: at,
@@ -201,6 +204,12 @@ impl Open {
             self.state.outcome = None;
         }
         self.state.settings = message.settings.clone();
+        if let Some(Origin::Agent { thread_id, .. }) = &message.origin {
+            self.state.asked.push(Asked {
+                message_id: message.id.clone(),
+                thread_id: thread_id.clone(),
+            });
+        }
         self.state.sending.push(message);
         self.touch(ctx);
         entry
@@ -283,10 +292,11 @@ impl Open {
     /// What was said that the provider's session does not know, oldest first.
     fn missed(&self, ctx: &ReducerContext, session: Option<&Session>, before: u32) -> String {
         let after = session.map_or(0, |s| s.sequence);
-        let own = said(ctx, &self.row.thread_id, after, before);
+        let own = said(ctx, &self.row.thread_id, after, before, MISSED_BYTES);
         match &self.state.side_of {
             Some(side) if session.is_none() => {
-                let main = said(ctx, &side.thread_id, 0, side.sequence.saturating_add(1));
+                let end = side.sequence.saturating_add(1);
+                let main = said(ctx, &side.thread_id, 0, end, MISSED_BYTES);
                 let mut text = format!("{main}\n\n{SIDE_NOTE}");
                 if !own.is_empty() {
                     text.push_str("\n\n");
@@ -318,7 +328,10 @@ impl Open {
                     thread_id: self.row.thread_id.clone(),
                     id: m.id.clone(),
                     folder: self.folder.clone(),
-                    content: m.content.clone(),
+                    content: match &m.origin {
+                        Some(origin) => format!("{}\n\n{}", origin.heading(), m.content),
+                        None => m.content.clone(),
+                    },
                     settings: m.settings.clone(),
                     attachments: m.attachments.clone(),
                     workspace: self.state.workspace.clone(),
@@ -363,7 +376,7 @@ impl Open {
 }
 
 /// The messages of a thread between two entries, oldest first.
-fn said(ctx: &ReducerContext, thread_id: &str, after: u32, before: u32) -> String {
+fn said(ctx: &ReducerContext, thread_id: &str, after: u32, before: u32, max: usize) -> String {
     let mut rows: Vec<AgentEntry> = ctx
         .db
         .agent_entries()
@@ -384,7 +397,7 @@ fn said(ctx: &ReducerContext, thread_id: &str, after: u32, before: u32) -> Strin
             _ => continue,
         };
         bytes += line.len();
-        if bytes > MISSED_BYTES {
+        if bytes > max {
             parts.push("[Earlier messages were left out.]".to_owned());
             break;
         }
@@ -470,6 +483,15 @@ struct Configure {
 struct Waiting {
     thread_id: String,
     entry_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutSchedule {
+    id: String,
+    project_id: String,
+    schedule: dar_agent_protocol::Schedule,
+    next_at: Option<f64>,
 }
 
 fn runner_name(name: &str) -> Res<String> {
@@ -577,7 +599,9 @@ pub fn page_operation(
             check_message(&p.request.message)?;
             let mut thread = own_thread(ctx, user_id, &p.thread_id)?;
             own_runner(ctx, user_id, &thread.row.runner_id)?;
-            let message = p.request.message;
+            let mut message = p.request.message;
+            // Only Dar itself says who else wrote one.
+            message.origin = None;
             // The same message again: the first answer was lost.
             if let Some(old) = ctx.db.agent_entries().id().find(message.id.clone()) {
                 if old.thread_id != thread.row.thread_id {
@@ -685,9 +709,22 @@ pub fn page_operation(
             thread.state.outcome = Some(Outcome::Cancelled);
             thread.state.held = !thread.state.queue.is_empty();
             thread.touch(ctx);
-            thread.save(ctx);
-            Ok(thread.result(ctx, entries))
+            let also = thread.answer(ctx);
+            let mut result = thread.result(ctx, entries);
+            result["also"] = json!(also);
+            Ok(result)
         }
+        "schedules" => Ok(json!({ "items": ask::schedules(ctx, user_id) })),
+        "putSchedule" => {
+            let p: PutSchedule = parse(document)?;
+            let item = ask::put(ctx, user_id, p.id, &p.project_id, p.schedule, p.next_at)?;
+            Ok(json!(item))
+        }
+        "removeSchedule" => {
+            let p: Id = parse(document)?;
+            ask::remove(ctx, user_id, &p.id)
+        }
+        "startSchedule" => ask::start(ctx, Some(user_id), parse(document)?),
         _ => fail("invalidInput"),
     }
 }
@@ -745,9 +782,10 @@ fn interrupt(
         thread.state.held = !thread.state.queue.is_empty();
         thread.seen(thread.row.sequence);
         thread.touch(ctx);
-        thread.save(ctx);
+        let also = thread.answer(ctx);
         let mut result = thread.result(ctx, entries);
         result["before"] = json!(ThreadStatus::Running);
+        result["also"] = json!(also);
         changed.push(result);
     }
     Ok(changed)
@@ -943,6 +981,7 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
                 }
             }
             let mut deliver = false;
+            let mut also = Vec::new();
             let status = p.state.is_some().then_some(thread.state.status);
             if let Some(report) = p.state {
                 let before = thread.state.status;
@@ -972,6 +1011,9 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
                 if report.status == ThreadStatus::Idle {
                     thread.state.outcome = report.outcome.or(thread.state.outcome);
                     thread.seen(thread.row.sequence);
+                    if before.active() {
+                        also = thread.answer(ctx);
+                    }
                     if thread.state.sending.is_empty() {
                         thread.state.status = ThreadStatus::Idle;
                         thread.state.held = !thread.state.queue.is_empty()
@@ -995,11 +1037,15 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
             thread.save(ctx);
             let mut result = thread.result(ctx, stored);
             result["before"] = json!(status);
+            result["also"] = json!(also);
             if !deliver {
                 result["deliver"] = json!([]);
             }
             Ok(result)
         }
+        "ask" => ask::ask(ctx, parse(document)?),
+        "due" => Ok(ask::due(ctx)),
+        "startSchedule" => ask::start(ctx, None, parse(document)?),
         _ => fail("invalidInput"),
     }
 }
@@ -1010,6 +1056,7 @@ pub struct ListStatus {
     /// It waits for the user.
     pub waiting: bool,
     pub side_of: Option<String>,
+    pub child_of: Option<String>,
 }
 
 pub fn list_status(ctx: &ReducerContext, thread_id: &str) -> Option<ListStatus> {
@@ -1028,6 +1075,7 @@ pub fn list_status(ctx: &ReducerContext, thread_id: &str) -> Option<ListStatus> 
         run_status: status.to_owned(),
         waiting: state.status == ThreadStatus::Waiting,
         side_of: state.side_of.map(|s| s.thread_id),
+        child_of: state.child_of,
     })
 }
 
@@ -1123,6 +1171,15 @@ pub fn delete_thread(ctx: &ReducerContext, thread_id: &str) -> Res<()> {
 pub fn delete_account(ctx: &ReducerContext, user_id: &str) {
     for r in ctx
         .db
+        .agent_schedules()
+        .owner_id()
+        .filter(user_id)
+        .collect::<Vec<_>>()
+    {
+        ctx.db.agent_schedules().id().delete(r.id);
+    }
+    for r in ctx
+        .db
         .agent_entries()
         .owner_id()
         .filter(user_id)
@@ -1160,6 +1217,7 @@ pub fn snapshot(ctx: &ReducerContext) -> Value {
         }).collect::<Vec<_>>(),
         "threads": ctx.db.agent_pc_threads().iter().map(|r| row(&r)).collect::<Vec<_>>(),
         "entries": ctx.db.agent_entries().iter().map(|r| row(&r)).collect::<Vec<_>>(),
+        "schedules": ctx.db.agent_schedules().iter().map(|r| row(&r)).collect::<Vec<_>>(),
     })
 }
 
@@ -1193,6 +1251,7 @@ pub fn restore(ctx: &ReducerContext, value: Option<&Value>) -> Res<()> {
             state.outcome = Some(Outcome::Interrupted);
         }
         state.sending.clear();
+        state.asked.clear();
         state.held = !state.queue.is_empty();
         r.document = encode(&state);
         ctx.db.agent_pc_threads().insert(r);
@@ -1219,6 +1278,9 @@ pub fn restore(ctx: &ReducerContext, value: Option<&Value>) -> Res<()> {
             r.open = false;
         }
         ctx.db.agent_entries().insert(r);
+    }
+    for v in rows("schedules") {
+        ask::restore_schedule(ctx, v)?;
     }
     Ok(())
 }

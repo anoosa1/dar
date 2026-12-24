@@ -2,7 +2,7 @@
 //! arrives changes one view and nothing around it.
 
 use dar_agent_protocol::{
-    Body, Change, Decision, Entry, EntryStatus, FileEdit, Outcome, Queued, TodoState,
+    Body, Change, Decision, Entry, EntryStatus, FileEdit, Origin, Outcome, Queued, TodoState, is_id,
 };
 use leptos::html;
 use leptos::prelude::*;
@@ -32,6 +32,8 @@ pub struct Conversation {
     pub forked: Callback<AgentThread>,
     /// Leaves plan mode and carries out the last plan.
     pub carry_out: Callback<()>,
+    /// Shows another thread.
+    pub open: Callback<String>,
 }
 
 /// Entries shown together: a message, or the steps between two messages.
@@ -205,7 +207,10 @@ fn Step(row: Row) -> impl IntoView {
 fn Message(row: Row) -> impl IntoView {
     let entry = RwSignal::from(row.entry);
     match row.kind {
-        Kind::User => view! { <User entry=entry/> }.into_any(),
+        Kind::User => match origin(&entry.read_untracked()) {
+            Some(from) => view! { <Told entry=entry from=from/> }.into_any(),
+            None => view! { <User entry=entry/> }.into_any(),
+        },
         Kind::Text => view! { <Text entry=entry/> }.into_any(),
         Kind::Plan => view! { <Plan entry=entry/> }.into_any(),
         Kind::Question => view! { <Question entry=entry/> }.into_any(),
@@ -319,6 +324,7 @@ fn EditMessage(entry: RwSignal<Entry>, on_close: Callback<()>) -> impl IntoView 
             content,
             settings: thread.pcs.state.with_untracked(|s| s.settings.clone()),
             attachments: attachments.clone(),
+            origin: None,
         };
         busy.set(true);
         error.set(String::new());
@@ -376,6 +382,70 @@ fn EditMessage(entry: RwSignal<Entry>, on_close: Callback<()>) -> impl IntoView 
                 </button>
             </footer>
         </form>
+    }
+}
+
+/// Who wrote a message, when it was not the user.
+pub fn origin(entry: &Entry) -> Option<Origin> {
+    match &entry.body {
+        Body::User { origin, .. } => origin.clone(),
+        _ => None,
+    }
+}
+
+/// "github.com/a/b/pull/7" as "a/b#7".
+fn pull_request(url: &str) -> String {
+    let parts: Vec<&str> = url.trim_end_matches('/').rsplit('/').take(4).collect();
+    match parts.as_slice() {
+        [number, _, name, owner] => format!("{owner}/{name}#{number}"),
+        _ => url.to_owned(),
+    }
+}
+
+pub fn from_words(origin: &Origin) -> String {
+    match origin {
+        Origin::Agent { title, .. } => format!("From the agent of \u{201c}{title}\u{201d}"),
+        Origin::Result { title, .. } => format!("\u{201c}{title}\u{201d} has ended its turn"),
+        Origin::Schedule { title, .. } => format!("Started by \u{201c}{title}\u{201d}"),
+        Origin::PullRequest { url } => format!("News about {}", pull_request(url)),
+    }
+}
+
+/// A message that the user did not write: of another agent, a schedule or a pull request.
+#[component]
+fn Told(entry: RwSignal<Entry>, from: Origin) -> impl IntoView {
+    let thread = expect_context::<Conversation>();
+    let text = text(entry);
+    let found = is_found(entry);
+    let long = Memo::new(move |_| text.with(|t| t.len() > 700 || t.lines().count() > 9));
+    let all = RwSignal::new(false);
+    let words = from_words(&from);
+    let icon = match &from {
+        Origin::Agent { .. } | Origin::Result { .. } => "agent",
+        Origin::Schedule { .. } => "clock",
+        Origin::PullRequest { .. } => "git",
+    };
+    let link = match from {
+        Origin::Agent { thread_id, .. } | Origin::Result { thread_id, .. } => view! {
+            <button type="button" class="text-button" on:click=move |_| thread.open.run(thread_id.clone())>"Open thread"</button>
+        }
+        .into_any(),
+        Origin::PullRequest { url } => view! {
+            <a class="text-button" href=url target="_blank" rel="noreferrer">"Open"</a>
+        }
+        .into_any(),
+        Origin::Schedule { .. } => ().into_any(),
+    };
+    view! {
+        <article class="agent-message pc-told" data-match=found data-entry=entry.with_untracked(|e| e.id.clone())>
+            <header><Icon name=icon/><span>{words}</span>{link}</header>
+            <div class="agent-message-body" class:is-short=move || long.get() && !all.get()>{move || view! { <Markdown source=text.get()/> }}</div>
+            {move || long.get().then(|| view! {
+                <button type="button" class="text-button" aria-expanded=move || all.get().to_string() on:click=move |_| all.update(|a| *a = !*a)>
+                    {move || if all.get() { "Show less" } else { "Show all" }}
+                </button>
+            })}
+        </article>
     }
 }
 
@@ -645,8 +715,53 @@ fn Edit(entry: RwSignal<Entry>) -> impl IntoView {
     }
 }
 
+/// A tool of Dar's own in words, with its icon.
+fn dar_tool(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "start_agent" => ("Agent started", "agent"),
+        "send_message" => ("Message sent", "chat"),
+        "read_thread" => ("Thread read", "chat"),
+        "stop_thread" => ("Thread stopped", "pause"),
+        "list_threads" => ("Threads", "list"),
+        "list_models" => ("Models", "list"),
+        "rename_thread" => ("Thread renamed", "pencil"),
+        "ask_secret" => ("Secret asked for", "key"),
+        "schedule_prompt" => ("Automation added", "clock"),
+        "list_schedules" => ("Automations", "clock"),
+        "remove_schedule" => ("Automation removed", "clock"),
+        "watch_pull_request" => ("Pull request watched", "git"),
+        "unwatch_pull_request" => ("Pull request not watched any more", "git"),
+        _ => return None,
+    })
+}
+
+/// What a use of one of Dar's tools was about.
+fn about(input: &str) -> String {
+    let input: Value = serde_json::from_str(input).unwrap_or_default();
+    ["title", "label", "prompt", "message", "url"]
+        .iter()
+        .find_map(|name| input[name].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The first thread that a tool's input or output names.
+fn named_thread(name: &str, input: &str, output: &str) -> Option<String> {
+    if !matches!(
+        name,
+        "start_agent" | "send_message" | "read_thread" | "stop_thread"
+    ) {
+        return None;
+    }
+    let mut words = [input, output]
+        .into_iter()
+        .flat_map(|t| t.split(|c: char| !c.is_ascii_alphanumeric() && c != '-'));
+    words.find(|w| is_id(w)).map(str::to_owned)
+}
+
 #[component]
 fn Tool(entry: RwSignal<Entry>) -> impl IntoView {
+    let thread = expect_context::<Conversation>();
     let open = RwSignal::new(false);
     view! {
         <li class="agent-step" class:is-failed=move || entry.with(|e| e.status == EntryStatus::Failed)>
@@ -654,16 +769,21 @@ fn Tool(entry: RwSignal<Entry>) -> impl IntoView {
                 let Body::Tool { name, server, summary, input, output } = &e.body else {
                     return ().into_any();
                 };
+                let own = (server.as_deref() == Some("dar")).then(|| dar_tool(name)).flatten();
+                let other = own.and_then(|_| named_thread(name, input, output));
                 let icon = match name.as_str() {
+                    _ if own.is_some() => own.map_or("plug", |o| o.1),
                     "WebSearch" | "Grep" | "Glob" | "webSearch" => "search",
                     "WebFetch" => "globe",
                     "Read" => "file",
                     _ => "plug",
                 };
                 let name = match server {
+                    _ if own.is_some() => own.map(|o| o.0.to_owned()).unwrap_or_default(),
                     Some(server) => format!("{server} \u{b7} {name}"),
                     None => name.clone(),
                 };
+                let summary = if own.is_some() { about(input) } else { summary.clone() };
                 let details = !input.is_empty() || !output.is_empty();
                 let (input, output) = (input.clone(), plain(output));
                 view! {
@@ -671,9 +791,12 @@ fn Tool(entry: RwSignal<Entry>) -> impl IntoView {
                     <span>
                         <button type="button" class="agent-step-command" aria-expanded=move || open.get().to_string()
                             disabled=!details on:click=move |_| open.update(|o| *o = !*o)>
-                            {name}" "<code>{first_line(summary).to_owned()}</code>
+                            {name}" "<code>{first_line(&summary).to_owned()}</code>
                             {e.status.open().then(|| view! { <span class="agent-pulse" aria-hidden="true"/> })}
                         </button>
+                        {other.map(|id| view! {
+                            <button type="button" class="text-button pc-open-thread" on:click=move |_| thread.open.run(id.clone())>"Open thread"</button>
+                        })}
                         {move || open.get().then(|| view! {
                             {(!input.is_empty()).then(|| view! { <pre class="agent-step-output" tabindex="0">{input.clone()}</pre> })}
                             {(!output.is_empty()).then(|| view! { <pre class="agent-step-output" tabindex="0">{output.clone()}</pre> })}
@@ -977,6 +1100,18 @@ pub fn outcome(outcome: Option<Outcome>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_of_dar_say_what_they_are_about() {
+        assert_eq!(about(r#"{"prompt":"Look","title":"A look"}"#), "A look");
+        assert_eq!(about(""), "");
+        let id = "7a4f3c1e-0000-4000-8000-00000000000a";
+        let output = format!("Started \u{201c}A look\u{201d} in thread {id}. Its last message");
+        let named = |name| named_thread(name, "{}", &output);
+        assert_eq!(named("start_agent").as_deref(), Some(id));
+        assert_eq!(named("list_threads"), None);
+        assert_eq!(pull_request("https://github.com/a/b/pull/7/"), "a/b#7");
+    }
 
     fn row(id: &str, parent: Option<&str>, kind: Kind) -> Row {
         let entry = Entry {

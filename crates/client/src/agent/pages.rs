@@ -1,7 +1,6 @@
 //! Top-level T3-parity Agent pages and Searchable Settings modal (with native mobile drill-down):
 //! - Usage & Limits page (styled Twilight progress bars, daily activity chart, provider cards)
 //! - PRs & Issues hub (connected to Dar Git `/api/v1/git/repositories`)
-//! - Automations / Scheduled tasks page (backed by `agentSchedules` preference)
 //! - Searchable Agent Settings modal (left nav on desktop; full-width Hub -> Section on phones)
 
 use leptos::html;
@@ -17,11 +16,8 @@ use crate::api::{self, Req};
 use crate::dates::local_date_time;
 use crate::git::parts::{API as GIT_API, GitIssueList, GitIssueSummary, GitRepository, repo_api};
 use crate::icons::Icon;
-use crate::random_uuid;
 use crate::settings::Notice;
 use crate::ui::listen;
-
-use super::surfaces::AgentScheduleEntry;
 
 /// Top-level workspace pages selectable from the Agent sidebar utility dock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,13 +60,6 @@ pub struct PageLimits {
     pub plan: Option<String>,
     pub windows: Vec<PageLimitWindow>,
     pub message: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PageProjectInfo {
-    pub id: String,
-    pub name: String,
-    pub source_type: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -420,165 +409,6 @@ pub fn PullRequestsPage(
                                         <div class="agent-pr-actions">
                                             <a href=href class="secondary-button">"Open in Git"</a>
                                             <button type="button" class="primary-button" on:click=move |_| { on_start_thread_prompt.try_run(prompt.clone()); }>"Work on this"</button>
-                                        </div>
-                                    </article>
-                                }
-                            }).collect_view()}
-                        </div>
-                    }.into_any()
-                }}
-            </div>
-        </section>
-    }
-}
-
-/// Automations & Scheduled Tasks page (backed by `agentSchedules` preference).
-#[component]
-pub fn AutomationsPage(
-    #[prop(into)] schedules: Signal<Vec<AgentScheduleEntry>>,
-    #[prop(into)] projects: Signal<Vec<PageProjectInfo>>,
-    on_save: Callback<Vec<AgentScheduleEntry>>,
-    on_run_now: Callback<(String, String)>, // (project_id, prompt)
-    on_back: Callback<()>,
-) -> impl IntoView {
-    let creating = RwSignal::new(false);
-    let title = RwSignal::new(String::new());
-    let project_id = RwSignal::new(String::new());
-    let cadence = RwSignal::new("Daily at 09:00".to_owned());
-    let prompt = RwSignal::new(String::new());
-
-    let submit = move |e: web_sys::SubmitEvent| {
-        e.prevent_default();
-        let t = title.get_untracked().trim().to_owned();
-        let p = prompt.get_untracked().trim().to_owned();
-        let c = cadence.get_untracked().trim().to_owned();
-        if t.is_empty() || p.is_empty() || c.is_empty() {
-            return;
-        }
-        let pid = project_id.get_untracked();
-        let mut next = schedules.get_untracked();
-        if next.len() >= 16 {
-            return;
-        }
-        next.push(AgentScheduleEntry {
-            id: random_uuid(),
-            title: t,
-            project_id: pid,
-            prompt: p,
-            cadence: c,
-            enabled: true,
-        });
-        on_save.try_run(next);
-        title.set(String::new());
-        prompt.set(String::new());
-        creating.set(false);
-    };
-
-    view! {
-        <section class="agent-page" aria-label="Automations">
-            <header class="agent-page-head">
-                <button type="button" class="icon-button" aria-label="Back to threads" on:click=move |_| { on_back.try_run(()); }><Icon name="back"/></button>
-                <div>
-                    <h1>"Automations"</h1>
-                    <p>"Reusable prompt workflows and scheduled check-ins you can run in any project with one click."</p>
-                </div>
-                <button type="button" class="primary-button" disabled=move || schedules.with(|s| s.len() >= 16) on:click=move |_| creating.update(|v| *v = !*v)>
-                    <Icon name="plus"/>
-                    {move || if creating.get() { "Cancel" } else { "New automation" }}
-                </button>
-            </header>
-            <div class="agent-page-scroll">
-                {move || creating.get().then(|| {
-                    let proj_list = projects.get();
-                    view! {
-                        <form class="agent-page-card agent-auto-form" on:submit=submit>
-                            <h2>"Create automation"</h2>
-                            <div class="agent-auto-row">
-                                <label>
-                                    "Title"
-                                    <input type="text" required maxlength="100" placeholder="Morning repo triage"
-                                        prop:value=move || title.get()
-                                        on:input=move |e| title.set(event_target_value(&e))/>
-                                </label>
-                                <label>
-                                    "Project"
-                                    <select prop:value=move || project_id.get() on:change=move |e| project_id.set(event_target_value(&e))>
-                                        <option value="">"Active / Scratch project"</option>
-                                        {proj_list.into_iter().map(|p| view! { <option value=p.id>{p.name}</option> }).collect_view()}
-                                    </select>
-                                </label>
-                                <label>
-                                    "Cadence"
-                                    <select prop:value=move || cadence.get() on:change=move |e| cadence.set(event_target_value(&e))>
-                                        <option value="Daily at 09:00">"Daily at 09:00"</option>
-                                        <option value="Weekdays at 09:00">"Weekdays at 09:00"</option>
-                                        <option value="Every 6 hours">"Every 6 hours"</option>
-                                        <option value="Weekly on Monday">"Weekly on Monday"</option>
-                                        <option value="Manual run">"Manual run"</option>
-                                    </select>
-                                </label>
-                            </div>
-                            <label>
-                                "Prompt"
-                                <textarea rows="3" required maxlength="500" placeholder="Check recent changes, run tests, and summarize any failures or open TODOs."
-                                    prop:value=move || prompt.get()
-                                    on:input=move |e| prompt.set(event_target_value(&e))/>
-                            </label>
-                            <div class="dialog-actions">
-                                <button type="button" class="secondary-button" on:click=move |_| creating.set(false)>"Cancel"</button>
-                                <button type="submit" class="primary-button">"Save automation"</button>
-                            </div>
-                        </form>
-                    }
-                })}
-                {move || {
-                    let list = schedules.get();
-                    let proj_list = projects.get();
-                    if list.is_empty() && !creating.get() {
-                        return view! {
-                            <div class="agent-review-empty">
-                                <Icon name="clock"/>
-                                <h3>"No automations yet"</h3>
-                                <p>"Create reusable audit, triage, or test-run prompts to launch in one click."</p>
-                            </div>
-                        }.into_any();
-                    }
-                    view! {
-                        <div class="agent-pr-grid">
-                            {list.into_iter().map(|item| {
-                                let pname = proj_list
-                                    .iter()
-                                    .find(|p| p.id == item.project_id)
-                                    .map(|p| p.name.clone())
-                                    .unwrap_or_else(|| "Active project".into());
-                                let id_toggle = item.id.clone();
-                                let id_del = item.id.clone();
-                                let pid_run = item.project_id.clone();
-                                let prompt_run = item.prompt.clone();
-                                view! {
-                                    <article class=if item.enabled { "agent-page-card agent-auto-card" } else { "agent-page-card agent-auto-card is-paused" }>
-                                        <div class="agent-pr-head">
-                                            <span class="agent-plan-pill">{item.cadence}</span>
-                                            <span class="agent-pr-repo">{pname}</span>
-                                        </div>
-                                        <h3>{item.title}</h3>
-                                        <p class="muted small">{item.prompt}</p>
-                                        <div class="agent-pr-actions">
-                                            <button type="button" class="primary-button" on:click=move |_| { on_run_now.try_run((pid_run.clone(), prompt_run.clone())); }>
-                                                <Icon name="play"/>"Run now"
-                                            </button>
-                                            <button type="button" class="secondary-button" on:click=move |_| {
-                                                let mut next = schedules.get_untracked();
-                                                if let Some(row) = next.iter_mut().find(|r| r.id == id_toggle) {
-                                                    row.enabled = !row.enabled;
-                                                }
-                                                on_save.try_run(next);
-                                            }>{if item.enabled { "Pause" } else { "Enable" }}</button>
-                                            <button type="button" class="icon-button" aria-label="Delete automation" on:click=move |_| {
-                                                let mut next = schedules.get_untracked();
-                                                next.retain(|r| r.id != id_del);
-                                                on_save.try_run(next);
-                                            }><Icon name="trash"/></button>
                                         </div>
                                     </article>
                                 }

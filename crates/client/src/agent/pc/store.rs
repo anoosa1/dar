@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use dar_agent_protocol::{
     Attachment, Body, Entry, LiveEvent, LiveRequest, PC_SOURCE, QueueChange, Queued, Reply,
-    Request, Runner, SendRequest, ThreadState, Workspace,
+    Request, Runner, Schedule, ScheduleItem, SendRequest, ThreadState, Workspace,
 };
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
@@ -731,6 +731,45 @@ impl Pcs {
         let body = json!({ "id": id, "side": true });
         self.request("POST", &format!("{BASE}/threads/{from}/fork"), Some(body))
             .await
+    }
+
+    /// Prompts that start by themselves.
+    pub async fn schedules(self) -> Result<Vec<ScheduleItem>> {
+        #[derive(Deserialize)]
+        struct List {
+            items: Vec<ScheduleItem>,
+        }
+        let list: List = self
+            .request("GET", &format!("{BASE}/schedules"), None)
+            .await?;
+        Ok(list.items)
+    }
+
+    /// Adds or changes one.
+    pub async fn put_schedule(self, id: &str, project_id: &str, schedule: &Schedule) -> Result<()> {
+        let mut body = json!(schedule);
+        body["projectId"] = json!(project_id);
+        let route = format!("{BASE}/schedules/{id}");
+        let _: Value = self.request("PUT", &route, Some(body)).await?;
+        Ok(())
+    }
+
+    pub async fn remove_schedule(self, id: &str) -> Result<()> {
+        let route = format!("{BASE}/schedules/{id}");
+        let _: Value = self.request("DELETE", &route, None).await?;
+        Ok(())
+    }
+
+    /// Starts one now; answers its thread.
+    pub async fn start_schedule(self, id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Started {
+            thread_id: String,
+        }
+        let route = format!("{BASE}/schedules/{id}/start");
+        let started: Started = self.request("POST", &route, Some(json!({}))).await?;
+        Ok(started.thread_id)
     }
 
     /// Which browsers hear about agents while no page is open.

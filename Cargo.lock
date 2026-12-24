@@ -1629,6 +1629,7 @@ dependencies = [
  "dar-agent-protocol",
  "futures-util",
  "getrandom 0.4.3",
+ "iana-time-zone",
  "libc",
  "nix",
  "reqwest 0.13.5",

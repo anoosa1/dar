@@ -411,6 +411,10 @@ fn only_the_workspace_mode_runs_in_the_sandbox() {
             session: Some("s"),
             git: &[],
             hidden: &hidden,
+            tools: &Tools {
+                program: "/bin/dar-runner".into(),
+                socket: "/run/tools".into(),
+            },
         };
         launch.args()
     };

@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 const MAX_LINE: u64 = 64 * 1024 * 1024;
 
 pub struct Program {
-    pid: u32,
+    pub pid: u32,
     input: mpsc::UnboundedSender<Value>,
     pub lines: mpsc::Receiver<Value>,
     errors: Arc<Mutex<String>>,

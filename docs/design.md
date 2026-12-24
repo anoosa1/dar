@@ -478,7 +478,9 @@ Selected from [settings mock B](spacetimedb/settings-revamp-mock-b.html) over
   review panel and merges them into the folder; diffs use the shared `Diff` (`diff.tsx`).
   Threads on a [PC](agent-runner.md) use the same frame: approvals and questions sit above the
   composer, each turn ends with its changed files (Review, Undo), and the review panel commits,
-  pushes and opens pull requests.
+  pushes and opens pull requests. What another agent, an automation or a pull request says is a
+  quiet card with its source, not a message of the user; agents that an agent started are listed
+  above the composer, and the thread list only shows those that need the user.
   See [Agent workspace](spacetimedb/agent-workspace.md), [Codex](codex.md) and
   [Claude Code](claude-code.md). With both connected, the model menu groups models
   by provider and labels follow the selected model's provider.

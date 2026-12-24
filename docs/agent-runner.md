@@ -29,6 +29,19 @@ A new version replaces the runner when the service restarts, which ends running 
   Antigravity's sandbox does not start on NixOS, so there this mode edits freely and asks before each new command.
 - The PC opens the connection, so it needs no open port. Dar stores only a digest of its token.
 
+## Agents that start agents, and prompts that start by themselves
+
+Every agent on a PC gets a small MCP server, `dar`. With it an agent can start another one in a thread of its own (the
+result comes back as a message), write to a thread, stop those it started, ask you for a password in a private field,
+add an automation, and watch a pull request (through `gh`, every minute). It never gets more access than its own
+thread has. Threads start each other at most three deep, and eight at a time.
+
+A password goes into a file under `~/.local/state/dar-runner/secrets` until the turn ends. Dar's server passes it on
+without storing it, and the runner replaces it with dots wherever the agent prints it.
+
+**Automations** (Agent → Automations) start a prompt at a time of the day, every so often, once, or when you say so:
+in a new thread each time or in one that goes on. If the PC is off then, the prompt starts once when it is back.
+
 ## How it works
 
 - `crates/agent-protocol`: the types that the module, runtime, runner and client share.
@@ -36,7 +49,7 @@ A new version replaces the runner when the service restarts, which ends running 
   `acp.rs` for the Agent Client Protocol), Git, files and
   terminals. Agents run while a thread works and some minutes after.
 - `crates/runtime/src/agent/pc/`: connections of runners (`WS /api/v1/agent/runner`) and pages (`WS /api/v1/agent/live`).
-- `crates/module/src/agent_pc.rs`: tables `agent_runners`, `agent_pc_threads`, `agent_entries`.
+- `crates/module/src/agent_pc.rs`: tables `agent_runners`, `agent_pc_threads`, `agent_entries`, `agent_schedules`.
 
 A runner sends whole entries and states with a version and repeats them until Dar has stored that version. A message
 stays in `sending` until the runner confirms its ID, and a runner acts on an ID once. So a lost connection, a restart of
@@ -50,6 +63,11 @@ Before and after each turn the folder's state (without ignored files, with submo
 Sending with `replaces` removes an earlier message and everything after it. An agent that knew any of that starts a new
 conversation and is told what was said before, as after a change of agent. A side chat is a thread with `sideOf`: it
 works in the same place, asks before every change, and its first message carries what was said in the main thread.
+
+An agent starts `dar-runner tools <socket>`, which passes lines to the runner (`tools.rs`). The runner knows the thread
+from the process that calls: it must descend from that thread's agent, so nothing else can speak for a thread. What
+needs Dar goes there as an `Ask` (`module/src/agent_pc/ask.rs`). A message that the user did not write carries its
+`origin`; a thread that an agent started has `childOf` and is found from that thread instead of the list.
 
 With notifications on, each browser also gives Dar its Web Push address (`push.rs`, one private file beside Dar's other
 keys). Dar sends an encrypted message there when a thread needs the user or ends, until that browser signs out.

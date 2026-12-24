@@ -1014,6 +1014,23 @@ pub struct AgentEntry {
     pub document: String,
 }
 
+/// A prompt that starts by itself. `document` is its `Schedule`.
+#[table(accessor = agent_schedules)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSchedule {
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub owner_id: String,
+    pub project_id: String,
+    pub document: String,
+    /// When it starts next; 0 when it does not.
+    pub next_at: f64,
+    pub created_at: f64,
+    pub modified_at: f64,
+}
+
 // News (news-tables.ts).
 #[table(accessor = news_folders)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]

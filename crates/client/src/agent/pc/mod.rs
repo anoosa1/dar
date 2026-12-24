@@ -2,6 +2,7 @@
 //! other files only show it.
 
 mod ask;
+mod automations;
 mod composer;
 mod entries;
 mod export;
@@ -14,6 +15,7 @@ mod side;
 mod store;
 mod thread;
 
+pub use automations::AutomationsPage;
 pub use composer::{AgentCommand, Habits};
 pub use export::markdown;
 pub use project::{PcFolder, PcFolderPicker, source};

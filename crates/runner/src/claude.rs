@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::dialect::*;
 use crate::state::uuid;
+use crate::tools::{self, Tools};
 
 /// The command line for a conversation.
 pub struct Launch<'a> {
@@ -20,6 +21,7 @@ pub struct Launch<'a> {
     pub git: &'a [PathBuf],
     /// Sockets a command could use to leave the sandbox.
     pub hidden: &'a [PathBuf],
+    pub tools: &'a Tools,
 }
 
 impl Launch<'_> {
@@ -51,6 +53,11 @@ impl Launch<'_> {
         ]
         .map(str::to_owned)
         .into();
+        let server =
+            json!({ "type": "stdio", "command": self.tools.program, "args": self.tools.args() });
+        let servers = json!({ "mcpServers": { tools::SERVER: server } });
+        args.extend(["--mcp-config".into(), servers.to_string()]);
+        args.extend(["--allowedTools".into(), format!("mcp__{}", tools::SERVER)]);
         if let Some(model) = model(self.settings) {
             args.extend(["--model".into(), model.into()]);
         }

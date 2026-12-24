@@ -234,6 +234,109 @@ async fn a_program_that_ends_fails_the_turn_with_its_words() {
     assert_eq!(setup.finish().await.1.outcome, Some(Outcome::Completed));
 }
 
+/// Calls a tool the way an agent does: from a process that descends from its program.
+struct Caller {
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+    to: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl Caller {
+    async fn new(host: &Arc<Host>) -> Self {
+        use tokio::io::AsyncBufReadExt;
+        let socket = &host.tools.socket;
+        let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let (from, to) = stream.into_split();
+        let lines = tokio::io::BufReader::new(from).lines();
+        Self { lines, to }
+    }
+
+    async fn call(&mut self, method: &str, params: serde_json::Value) -> Option<serde_json::Value> {
+        use tokio::io::AsyncWriteExt;
+        let call =
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let _ = self.to.write_all(format!("{call}\n").as_bytes()).await;
+        let line = self.lines.next_line().await.ok()??;
+        serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .map(|mut v| v["result"].take())
+    }
+}
+
+#[tokio::test]
+async fn only_agents_of_a_thread_get_tools() {
+    use serde_json::json;
+    let setup = setup();
+    crate::tools::listen(&setup.host).unwrap();
+    let mut stranger = Caller::new(&setup.host).await;
+    assert_eq!(stranger.call("tools/list", json!({})).await, None);
+    let own = std::process::id();
+    let programs = || setup.host.programs.lock().unwrap();
+    programs().insert(own, THREAD.into());
+    let mut agent = Caller::new(&setup.host).await;
+    let tools = agent.call("tools/list", json!({})).await.unwrap();
+    assert!(tools["tools"].as_array().unwrap().len() > 10);
+    // Dar is not connected here.
+    let threads = json!({ "name": "list_threads", "arguments": {} });
+    let answer = agent.call("tools/call", threads).await.unwrap();
+    assert_eq!(answer["isError"], true);
+}
+
+#[tokio::test]
+async fn a_secret_reaches_the_agent_and_no_entry() {
+    use serde_json::json;
+    let setup = setup();
+    crate::tools::listen(&setup.host).unwrap();
+    setup.send(&message_id(1), "wait");
+    let waiting = async {
+        loop {
+            for update in setup.next().await {
+                if let ThreadChange::Entry(entry) = update.change
+                    && entry.status == EntryStatus::Waiting
+                {
+                    return entry;
+                }
+            }
+        }
+    };
+    let asking = async {
+        while setup.host.threads.active().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let own = std::process::id();
+        let mut programs = setup.host.programs.lock().unwrap().clone();
+        programs.insert(own, THREAD.into());
+        *setup.host.programs.lock().unwrap() = programs;
+        let mut agent = Caller::new(&setup.host).await;
+        let arguments = json!({ "label": "Token", "reason": "To sign in" });
+        let ask = json!({ "name": "ask_secret", "arguments": arguments });
+        agent.call("tools/call", ask).await.unwrap()
+    };
+    let replying = async {
+        let entry = waiting.await;
+        let answers = [("secret".to_owned(), vec!["hunter2!".to_owned()])].into();
+        setup.order(Order::Reply(entry.id, Reply::Answer { answers }));
+    };
+    let (answer, ()) = tokio::join!(asking, replying);
+    let folder = setup.host.paths.secrets(THREAD);
+    let file = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "hunter2!");
+    let said = answer["content"][0]["text"].as_str().unwrap();
+    assert!(said.contains(file.path().to_str().unwrap()), "{said}");
+    setup.order(Order::Stop);
+    let (entries, _) = setup.finish().await;
+    assert!(!serde_json::to_string(&entries).unwrap().contains("hunter2"));
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_printed_secret_is_hidden() {
+    let body = |text: &str| Body::Text { text: text.into() };
+    let secrets = ["a\"b\\c".to_owned(), "key".to_owned()];
+    let shown = hidden(body("it is a\"b\\c, key"), &secrets);
+    assert_eq!(shown, body("it is \u{2022}\u{2022}\u{2022}\u{2022}, key"));
+}
+
 #[tokio::test]
 async fn nothing_runs_outside_the_allowed_folders() {
     let setup = setup();
@@ -304,7 +407,12 @@ async fn live() {
         account: String::new(),
     };
     let providers = Providers::new(environment.clone(), work.clone());
-    setup.host = Arc::new(Host::new(paths, account, Git { environment }, providers));
+    let mut host = Host::new(paths, account, Git { environment }, providers);
+    // `cargo build -p dar-runner` first: the test is not the runner.
+    let built = std::env::current_exe().unwrap();
+    host.tools.program = built.ancestors().nth(2).unwrap().join("dar-runner");
+    setup.host = Arc::new(host);
+    crate::tools::listen(&setup.host).unwrap();
     setup.work = work;
     for provider in setup.host.providers.detect().await {
         println!("{provider:#?}");

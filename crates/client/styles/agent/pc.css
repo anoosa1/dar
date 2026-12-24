@@ -152,3 +152,47 @@
   .pc-git-form textarea,.pc-git-form input:not([type=checkbox]),.pc-code-row input{font-size:16px}
 }
 @media(prefers-reduced-motion:reduce){.pc-reconnecting{animation-duration:0s}}
+
+/* Messages from elsewhere, and agents that agents started */
+.pc-told{margin:0 0 18px;padding:10px 14px;border:1px solid var(--border);border-radius:14px;background:var(--surface-soft);font-size:13px}
+.pc-told>header{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12.5px}
+.pc-told>header .icon{width:14px;height:14px;flex:none}
+.pc-told>header span{flex:1;min-width:0;overflow-wrap:anywhere}
+.pc-told .text-button,.pc-open-thread{min-height:26px;padding:2px 8px;font-size:12.5px;white-space:nowrap}
+.pc-told .agent-message-body{margin-top:6px;overflow-wrap:anywhere}
+.pc-told .agent-message-body>:last-child,.pc-told .agent-message-body>div>:last-child{margin-bottom:0}
+.pc-told .is-short{max-height:180px;overflow:hidden;mask-image:linear-gradient(#000 60%,transparent)}
+.pc-started{display:flex;flex-direction:column;flex:none;padding:0 max(48px,calc((100% - 768px)/2)) 6px}
+@media(max-width:800px){.pc-started{padding:0 12px 6px}}
+.pc-started>button{align-self:flex-start}
+.pc-started ul{display:flex;flex-direction:column;max-height:168px;margin:4px 0 0;padding:0;overflow:auto;list-style:none;border:1px solid var(--border);border-radius:12px}
+.pc-started li button{display:flex;align-items:center;gap:10px;width:100%;min-height:34px;padding:6px 12px;border:0;background:none;color:var(--text);font:inherit;font-size:13px;text-align:left;cursor:pointer}
+.pc-started li button:hover{background:var(--hover)}
+.pc-started li span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pc-started li small{flex:none;color:var(--muted)}
+.pc-started small.is-working{color:var(--accent)}
+.pc-started small.is-waiting{color:var(--warning)}
+.pc-started small.is-failed{color:var(--danger)}
+.pc-above{flex:0 1 auto;gap:5px;min-width:0;max-width:34%;padding:2px 6px;font-size:12px}
+.pc-above .icon{width:13px;height:13px;flex:none}
+.pc-above span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* Automations */
+.agent-page-card.pc-auto-form label{display:flex;flex-direction:column;gap:5px;margin:0;font-size:12.5px}
+.agent-page-card.pc-auto-form :is(input,textarea,.ui-select-trigger){margin:0;font-weight:450}
+.pc-auto-when{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px}
+.pc-auto-when label{flex:0 1 190px;min-width:120px}
+.pc-auto-days{display:flex;flex-wrap:wrap;gap:4px}
+.pc-auto-days button{min-width:42px;min-height:44px;padding:4px 8px;border:1px solid var(--border);border-radius:9px;background:none;color:var(--muted);font:inherit;font-size:12.5px;cursor:pointer}
+.pc-auto-days button[aria-pressed=true]{border-color:transparent;background:var(--tonal);color:var(--on-tonal)}
+.pc-auto-agent{justify-content:flex-start;padding:0;border:0}
+.pc-auto-agent>*{flex:0 0 auto;margin:0}
+.pc-auto-form p{margin:0}
+.pc-auto-form .dialog-actions{margin-top:0}
+@media(max-width:800px){.pc-auto-when label{flex:1 1 140px}.pc-auto-days button{flex:1}}
+.pc-auto-prompt{display:-webkit-box;margin:0;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:3;white-space:pre-line;overflow-wrap:anywhere}
+.pc-auto-times{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin:auto 0 0;font-variant-numeric:tabular-nums}
+.pc-auto-times .text-button{min-height:26px;padding:2px 6px;font-size:inherit}
+.pc-auto-saved{margin:0;padding:0;list-style:none}
+.pc-auto-saved li{display:flex;align-items:center;gap:8px;min-height:36px;font-size:13px}
+.pc-auto-saved li>span{flex:1;min-width:0;overflow-wrap:anywhere}

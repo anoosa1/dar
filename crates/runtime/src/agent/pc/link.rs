@@ -125,7 +125,7 @@ impl Hub {
         let welcome: Welcome = typed(self.runner_call("hello", document).await?)?;
         self.tell_runner(&connection.owner_id, welcome.runner);
         for change in &welcome.threads {
-            self.announce(change, |_| true);
+            self.announce(change, &|_| true);
         }
         for thread_id in welcome.stop {
             connection.send(ToRunner::Stop { thread_id });
@@ -139,7 +139,7 @@ impl Hub {
     }
 
     /// Handles one message; false ends the connection.
-    async fn hear(&self, connection: &Connection, text: &str) -> bool {
+    async fn hear(&self, connection: &Arc<Connection>, text: &str) -> bool {
         let Ok(message) = serde_json::from_str::<FromRunner>(text) else {
             return false;
         };
@@ -159,6 +159,7 @@ impl Hub {
                     feed(&thread_id, Work::Update(update));
                 }
             }
+            FromRunner::Ask { id, thread_id, ask } => self.asked(connection, id, thread_id, ask),
             FromRunner::Response { id, result, error } => {
                 let waiting = connection.waiting.lock().expect("waiting").remove(&id);
                 if let Some(answer) = waiting {
@@ -221,7 +222,7 @@ pub async fn runner_socket(hub: Hub, access: RunnerAccess, token: String, mut so
 
 async fn serve(
     hub: &Hub,
-    connection: &Connection,
+    connection: &Arc<Connection>,
     token: &str,
     outgoing: &mut mpsc::UnboundedReceiver<ToRunner>,
     socket: &mut WebSocket,

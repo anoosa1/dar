@@ -9,15 +9,15 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use dar_agent_protocol::{
     Body, Changed, Context, Entry, EntryStatus, MAX_ENTRY_BYTES, MAX_TEXT_BYTES, Message, Outcome,
-    Place, Provider, Reply, RunnerState, Settings, ThreadChange, ThreadStatus, Workspace, head,
-    is_id, tail,
+    Place, Provider, Question, Reply, RunnerState, Settings, ThreadChange, ThreadStatus, Workspace,
+    head, is_id, tail,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::acp::Acp;
 use crate::claude::{self, Claude, Launch};
-use crate::codex::Codex;
+use crate::codex::{self, Codex};
 use crate::dialect::{Dialect, Event, Image, Out, Say, one_line};
 use crate::host::Host;
 use crate::program::Program;
@@ -39,6 +39,14 @@ pub enum Order {
     Stop,
     /// Say again how the thread is.
     Report,
+    AskSecret(Box<SecretWanted>),
+}
+
+/// A value only the user has. The answer is the file that holds it; none when it was not given.
+pub struct SecretWanted {
+    pub label: String,
+    pub reason: String,
+    pub answer: oneshot::Sender<PathBuf>,
 }
 
 /// The threads of this PC.
@@ -120,6 +128,10 @@ struct Actor {
     stopping: bool,
     /// When waiting for the agent ends.
     limit: Option<Instant>,
+    /// Entries that ask for a secret.
+    wanted: HashMap<String, oneshot::Sender<PathBuf>>,
+    /// Values the user gave, which no entry may show.
+    secrets: Vec<String>,
 }
 
 impl Actor {
@@ -142,6 +154,8 @@ impl Actor {
             told: ThreadStatus::Idle,
             stopping: false,
             limit: None,
+            wanted: HashMap::new(),
+            secrets: Vec::new(),
         }
     }
 
@@ -155,6 +169,10 @@ impl Actor {
             tokio::select! {
                 order = orders.recv() => match order {
                     Some(Order::Send(message)) => self.message(*message).await,
+                    Some(Order::AskSecret(wanted)) => self.ask_secret(*wanted),
+                    Some(Order::Reply(entry, reply)) if self.wanted.contains_key(&entry) => {
+                        self.secret(&entry, reply);
+                    }
                     Some(Order::Reply(entry, reply)) => {
                         self.tell(|dialect, out| dialect.reply(&entry, reply, out)).await;
                     }
@@ -293,7 +311,7 @@ impl Actor {
         });
         entry.status = status;
         entry.modified_at = now;
-        entry.body = body;
+        entry.body = hidden(body, &self.secrets);
         limit(entry);
         let entry = entry.clone();
         if !status.open() {
@@ -309,6 +327,63 @@ impl Actor {
         }
     }
 
+    fn ask_secret(&mut self, wanted: SecretWanted) {
+        if self.turn.is_none() {
+            return;
+        }
+        let id = uuid();
+        let question = Question {
+            id: "secret".into(),
+            header: wanted.label,
+            question: wanted.reason,
+            options: Vec::new(),
+            multiple: false,
+            secret: true,
+        };
+        let body = Body::Question {
+            questions: vec![question],
+            answers: BTreeMap::new(),
+        };
+        self.wanted.insert(id.clone(), wanted.answer);
+        self.entry(id, None, EntryStatus::Waiting, body);
+    }
+
+    /// Gives the agent a file with the value, which never becomes part of the conversation.
+    fn secret(&mut self, entry_id: &str, reply: Reply) {
+        let (Some(answer), Some(entry)) = (self.wanted.remove(entry_id), self.open.get(entry_id))
+        else {
+            return;
+        };
+        let body = entry.body.clone();
+        let value = match reply {
+            Reply::Answer { answers } => answers.into_values().flatten().next(),
+            Reply::Decide { .. } => None,
+        };
+        let given = value.filter(|v| !v.is_empty()).and_then(|value| {
+            let path = self.host.paths.secrets(&self.id).join(uuid());
+            write_private(&path, value.as_bytes()).ok()?;
+            self.secrets.push(value);
+            answer.send(path).ok()
+        });
+        let status = match given {
+            Some(()) => EntryStatus::Completed,
+            None => EntryStatus::Cancelled,
+        };
+        self.entry(entry_id.to_owned(), None, status, body);
+    }
+
+    /// Nobody waits for the values any more.
+    fn end_secrets(&mut self) {
+        let wanted: Vec<String> = self.wanted.drain().map(|(id, _)| id).collect();
+        for id in wanted {
+            if let Some(entry) = self.open.get(&id) {
+                let body = entry.body.clone();
+                self.entry(id, None, EntryStatus::Cancelled, body);
+            }
+        }
+        let _ = std::fs::remove_dir_all(self.host.paths.secrets(&self.id));
+    }
+
     async fn ended(
         &mut self,
         outcome: Outcome,
@@ -318,6 +393,7 @@ impl Actor {
         let Some(turn) = self.turn.take() else {
             return;
         };
+        self.end_secrets();
         let changed = match &turn.saved {
             Some(work) => self.host.git.after(work, &self.id, &turn.id).await,
             None => Changed::default(),
@@ -384,6 +460,7 @@ impl Actor {
 
     async fn stop(&mut self) {
         if self.turn.is_some() {
+            self.end_secrets();
             self.stopping = true;
             self.limit = Some(Instant::now() + STOPPING);
             self.tell(|dialect, out| dialect.stop(out)).await;
@@ -587,20 +664,30 @@ impl Actor {
                     session: session.as_deref(),
                     git: &git,
                     hidden: &hidden,
+                    tools: &self.host.tools,
                 };
                 (launch.args(), Box::new(Claude::new(work, settings)))
             }
             Provider::Codex => (
-                vec!["app-server".into()],
+                codex::args(&self.host.tools),
                 Box::new(Codex::new(work, settings, session.as_deref(), &git)),
             ),
             Provider::Antigravity => (
                 vec!["acp".into()],
-                Box::new(Acp::new(work, settings, session.as_deref())),
+                Box::new(Acp::new(
+                    work,
+                    settings,
+                    session.as_deref(),
+                    &self.host.tools,
+                )),
             ),
         };
         let program = Program::start(&path, &args, work, &self.host.git.environment)
             .map_err(|e| failure("notStarted", format!("{}: {e}", path.display())))?;
+        let mut programs = self.host.programs.lock().expect("programs");
+        programs.retain(|_, thread_id| *thread_id != self.id);
+        programs.insert(program.pid, self.id.clone());
+        drop(programs);
         let mut out = Out::default();
         dialect.start(&mut out);
         for line in out.lines {
@@ -658,6 +745,27 @@ async fn next_line(agent: &mut Option<Agent>) -> Option<serde_json::Value> {
         Some(agent) => agent.program.lines.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// An entry without the values the user gave in private: an agent may print one by mistake.
+fn hidden(body: Body, secrets: &[String]) -> Body {
+    if secrets.is_empty() {
+        return body;
+    }
+    let plain = serde_json::to_string(&body).expect("body");
+    let mut text = plain.clone();
+    for secret in secrets.iter().filter(|s| s.trim().len() >= 4) {
+        let quoted = serde_json::to_string(secret.trim()).expect("text");
+        text = text.replace(
+            &quoted[1..quoted.len() - 1],
+            "\u{2022}\u{2022}\u{2022}\u{2022}",
+        );
+    }
+    if text == plain {
+        return body;
+    }
+    // A value that is part of the form itself, such as "text", stays.
+    serde_json::from_str(&text).unwrap_or(body)
 }
 
 /// Keeps an entry within what Dar stores.

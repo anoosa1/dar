@@ -29,6 +29,8 @@ pub fn SideChats(
     on_created: Callback<AgentThread>,
     /// Shows a side chat as the main thread.
     on_open: Callback<AgentThread>,
+    /// Shows any other thread.
+    on_other: Callback<String>,
     on_delete: Callback<AgentThread>,
 ) -> impl IntoView {
     let own = Pcs::beside(pcs, &session);
@@ -108,6 +110,7 @@ pub fn SideChats(
                         incoming=incoming
                         chips=chips
                         on_forked=on_open
+                        on_open=on_other
                         side=true
                     />
                 }.into_any(),

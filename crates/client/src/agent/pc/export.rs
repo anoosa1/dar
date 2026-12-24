@@ -2,6 +2,7 @@
 
 use dar_agent_protocol::{Body, Entry};
 
+use super::entries::from_words;
 use crate::agent::workspace::locale_string;
 
 /// Longer than any fence inside the text.
@@ -30,9 +31,10 @@ pub fn markdown(title: &str, project: &str, entries: &[Entry]) -> String {
     let mut parts = vec![format!("# {title}"), format!("Project: {project}")];
     let mut agent = false;
     for entry in entries.iter().filter(|e| e.parent.is_none()) {
-        if let Body::User { text, .. } = &entry.body {
+        if let Body::User { text, origin, .. } = &entry.body {
+            let who = origin.as_ref().map_or("You".into(), from_words);
             parts.push(format!(
-                "## You \u{b7} {}\n\n{text}",
+                "## {who} \u{b7} {}\n\n{text}",
                 locale_string(entry.created_at)
             ));
             agent = false;

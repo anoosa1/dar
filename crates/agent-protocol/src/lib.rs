@@ -4,12 +4,14 @@
 //! acknowledges that version. So nothing depends on a message arriving once or in order, and a
 //! lost connection needs no special case.
 
+mod ask;
 mod link;
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use ask::*;
 pub use link::*;
 
 /// Raised when an older runner or server could misread a message.
@@ -299,6 +301,8 @@ pub enum Body {
         /// Sent into a turn that was already running.
         #[serde(default)]
         steered: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
     },
     Text {
         text: String,
@@ -596,6 +600,8 @@ pub struct Queued {
     pub settings: Settings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 /// What Dar keeps about a thread on a PC, and what pages show around the conversation.
@@ -618,6 +624,20 @@ pub struct ThreadState {
     /// The thread this one is a side chat of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side_of: Option<SideOf>,
+    /// The thread whose agent started this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_of: Option<String>,
+    /// Messages of other agents, which hear how the turn with them ends.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<Asked>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asked {
+    pub message_id: String,
+    /// The thread that wrote it.
+    pub thread_id: String,
 }
 
 /// A side chat knows what was said in another thread up to an entry.

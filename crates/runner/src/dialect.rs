@@ -96,6 +96,11 @@ pub fn text(value: &Value, name: &str) -> String {
     value[name].as_str().unwrap_or_default().to_owned()
 }
 
+/// The items of an array; none when it is something else.
+pub fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
 pub fn some_text(value: &Value, name: &str) -> Option<String> {
     value[name]
         .as_str()

@@ -633,12 +633,14 @@ impl AgentRuntime {
         db.call("service_agent_worker", json!(["", "", "startup", ""]))
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let pc = super::pc::Hub::new(
+            db.clone(),
+            crate::auth::secrets_dir(root).join("agent-push.json"),
+            development,
+        )?;
+        pc.run_schedules();
         Ok(Self {
-            pc: super::pc::Hub::new(
-                db.clone(),
-                crate::auth::secrets_dir(root).join("agent-push.json"),
-                development,
-            )?,
+            pc,
             db,
             root: root.to_path_buf(),
             codex_file,

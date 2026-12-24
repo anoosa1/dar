@@ -1,11 +1,17 @@
 //! What all threads of this PC share.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
-use dar_agent_protocol::{Attachment, FromRunner, MAX_ATTACHMENT_BYTES, Permission, is_id};
+use dar_agent_protocol::{
+    Ask, Attachment, Failure, FromRunner, MAX_ATTACHMENT_BYTES, Permission, is_id,
+};
+use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::git::Git;
 use crate::outbox::Outbox;
@@ -13,6 +19,10 @@ use crate::providers::Providers;
 use crate::state::{Account, Paths, Policy, Result, failure, private_folder};
 use crate::terminal::Terminals;
 use crate::thread::Threads;
+use crate::tools::Tools;
+
+/// How long Dar may take to answer an agent.
+const ANSWER: Duration = Duration::from_secs(30);
 
 pub struct Host {
     pub paths: Paths,
@@ -26,11 +36,26 @@ pub struct Host {
     http: OnceLock<reqwest::Client>,
     /// The present connection, for what is not worth keeping for the next one.
     pub link: Mutex<Option<mpsc::UnboundedSender<FromRunner>>>,
+    pub tools: Tools,
+    /// Threads by the process of their agent.
+    pub programs: Mutex<HashMap<u32, String>>,
+    /// Held while the list of watched pull requests changes.
+    pub watching: Mutex<()>,
+    asks: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
+    asked: AtomicU64,
 }
 
 impl Host {
     pub fn new(paths: Paths, account: Account, git: Git, providers: Providers) -> Self {
         Self {
+            tools: Tools {
+                program: std::env::current_exe().unwrap_or_else(|_| "dar-runner".into()),
+                socket: paths.state.join("tools").join("socket"),
+            },
+            programs: Mutex::default(),
+            watching: Mutex::default(),
+            asks: Mutex::default(),
+            asked: AtomicU64::new(1),
             paths,
             account,
             git,
@@ -62,6 +87,40 @@ impl Host {
         if let Some(link) = &*self.link.lock().expect("link") {
             let _ = link.send(message);
         }
+    }
+
+    /// Asks Dar something for the agent of a thread.
+    pub async fn ask(&self, thread_id: &str, ask: Ask) -> Result<Value> {
+        let away = || failure("offline", "This PC is not connected to Dar at the moment.");
+        let id = self.asked.fetch_add(1, Ordering::Relaxed);
+        let (send, answer) = oneshot::channel();
+        if self.link.lock().expect("link").is_none() {
+            return Err(away());
+        }
+        self.asks.lock().expect("asks").insert(id, send);
+        self.send(FromRunner::Ask {
+            id,
+            thread_id: thread_id.to_owned(),
+            ask,
+        });
+        let answer = tokio::time::timeout(ANSWER, answer).await;
+        self.asks.lock().expect("asks").remove(&id);
+        match answer {
+            Ok(Ok(answer)) => answer,
+            _ => Err(away()),
+        }
+    }
+
+    pub fn answered(&self, id: u64, result: Value, error: Option<Failure>) {
+        if let Some(ask) = self.asks.lock().expect("asks").remove(&id) {
+            let _ = ask.send(error.map_or(Ok(result), Err));
+        }
+    }
+
+    /// The connection ended; its answers will not come.
+    pub fn disconnected(&self) {
+        *self.link.lock().expect("link") = None;
+        self.asks.lock().expect("asks").clear();
     }
 
     pub fn accepted(&self, thread_id: &str, message_id: &str) {

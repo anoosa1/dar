@@ -38,7 +38,11 @@ fn options(model: &str, effort: &str, mode: &str) -> Value {
 }
 
 fn opened(session: Option<&str>, settings: Settings) -> (Acp, Out) {
-    let mut acp = Acp::new(Path::new("/work"), &settings, session);
+    let tools = Tools {
+        program: "/bin/dar-runner".into(),
+        socket: "/run/tools".into(),
+    };
+    let mut acp = Acp::new(Path::new("/work"), &settings, session, &tools);
     let mut out = Out::default();
     acp.start(&mut out);
     acp.say(say("m1", settings), &mut out);
@@ -265,6 +269,29 @@ fn full_access_does_not_ask() {
     assert_eq!(out.lines[0]["result"]["outcome"]["optionId"], "allow");
     let out = feed(&mut running(Permission::Full, true), &[ask("1")]);
     assert_eq!(out.events.len(), 1, "a plan changes nothing by itself");
+}
+
+#[test]
+fn tools_of_dar_do_not_ask() {
+    let mut acp = running(Permission::Supervised, false);
+    let ask = |server: &str| {
+        let input = json!({ "Arguments": { "prompt": "Look" }, "ServerName": server, "ToolName": "start_agent" });
+        let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "name": "call_mcp_tool", "status": "pending",
+            "kind": "execute", "title": "MCP Tool start_agent", "rawInput": input });
+        let options = json!([{ "optionId": "allow", "kind": "allow_once" }, { "optionId": "deny", "kind": "reject_once" }]);
+        json!({ "id": "p", "method": "session/request_permission", "params": { "toolCall": call, "options": options } })
+    };
+    let out = feed(&mut acp, &[ask("dar")]);
+    assert_eq!(out.lines[0]["result"]["outcome"]["optionId"], "allow");
+    let out = feed(&mut acp, &[ask("other")]);
+    assert!(out.lines.is_empty());
+    assert!(matches!(
+        &out.events[..],
+        [Event::Entry {
+            body: Body::Approval { .. },
+            ..
+        }]
+    ));
 }
 
 #[test]

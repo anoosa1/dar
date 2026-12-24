@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 use wasm_bindgen::JsCast;
 
+use super::entries::from_words;
 use super::store::{Failure, Pcs};
 use crate::agent::surfaces::ContextChip;
 use crate::agent::workspace::{
@@ -83,8 +84,33 @@ fn models(info: &RunnerInfo) -> impl Iterator<Item = (&str, &ModelInfo)> {
         .flat_map(|p| p.models.iter().map(|m| (p.id.as_str(), m)))
 }
 
+/// The settings last used in any thread.
+pub(super) fn last_used() -> Settings {
+    storage_get(local_storage(), LAST_USED)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn picker_models(runner: Signal<Option<Runner>>) -> Signal<Vec<AgentModel>> {
+    Signal::derive(move || {
+        runner.with(|r| {
+            let Some(runner) = r else { return Vec::new() };
+            models(&runner.info)
+                .map(|(provider, m)| AgentModel {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    is_default: m.is_default,
+                    efforts: Some(m.efforts.clone()),
+                    default_effort: m.default_effort.clone(),
+                    provider: Some(provider.to_owned()),
+                })
+                .collect::<Vec<_>>()
+        })
+    })
+}
+
 /// The nearest settings this PC can work with. `None` when no agent is ready there.
-fn usable(info: &RunnerInfo, wanted: &Settings) -> Option<Settings> {
+pub(super) fn usable(info: &RunnerInfo, wanted: &Settings) -> Option<Settings> {
     let (_, model) = models(info)
         .find(|(_, m)| m.id == wanted.model)
         .or_else(|| models(info).find(|(_, m)| m.is_default))
@@ -135,11 +161,7 @@ pub fn Composer(
     let state = pcs.state;
     let active = Memo::new(move |_| !is_new && state.with(|s| s.status.active()));
 
-    let last_used = StoredValue::new(
-        storage_get(local_storage(), LAST_USED)
-            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-            .unwrap_or_default(),
-    );
+    let last_used = StoredValue::new(last_used());
     let settings = Memo::new(move |_| {
         let wanted = chosen
             .get()
@@ -300,6 +322,7 @@ pub fn Composer(
             content,
             settings,
             attachments,
+            origin: None,
         };
         pcs.send(queued, queue).await?;
         message.try_set_value(None);
@@ -409,22 +432,7 @@ pub fn Composer(
         provider
     });
 
-    let picker_models = Signal::derive(move || {
-        runner.with(|r| {
-            let Some(runner) = r else { return Vec::new() };
-            models(&runner.info)
-                .map(|(provider, m)| AgentModel {
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    is_default: m.is_default,
-                    efforts: Some(m.efforts.clone()),
-                    default_effort: m.default_effort.clone(),
-                    provider: Some(provider.to_owned()),
-                })
-                .collect::<Vec<_>>()
-        })
-    });
-    let highest = move || runner.with(|r| r.as_ref().map_or(Permission::Full, |r| r.info.highest));
+    let picker_models = picker_models(runner);
     let permission =
         Memo::new(move |_| settings.with(|s| s.as_ref().map(|s| s.permission).unwrap_or_default()));
     let planning = Memo::new(move |_| settings.with(|s| s.as_ref().is_some_and(|s| s.plan)));
@@ -439,7 +447,9 @@ pub fn Composer(
                 .filter(|r| r.kind == super::store::Kind::User && !is_new)
                 .map(|r| {
                     r.entry.with_untracked(|e| match &e.body {
-                        dar_agent_protocol::Body::User { text, .. } => text.clone(),
+                        dar_agent_protocol::Body::User {
+                            text, origin: None, ..
+                        } => text.clone(),
                         _ => String::new(),
                     })
                 })
@@ -572,20 +582,7 @@ pub fn Composer(
                             />
                         }.into_any()
                     }}
-                    <ActionMenu class="pc-permission" label=Signal::derive(move || format!("Permissions: {}", permission.get().label()))
-                        actions=Callback::new(move |()| {
-                            Permission::ALL.into_iter().map(|p| {
-                                let limited = p > highest();
-                                MenuAction::new(p.label(), permission_icon(p))
-                                    .hint(if limited { "Not allowed by this PC" } else { p.hint() })
-                                    .current(permission.get() == p)
-                                    .disabled(limited)
-                                    .run(move || choose(&|s| s.permission = p))
-                            }).collect()
-                        })>
-                        {move || view! { <Icon name=permission_icon(permission.get())/> }}
-                        <span>{move || permission.get().label()}</span>
-                    </ActionMenu>
+                    <PermissionMenu runner=runner value=permission on_change=Callback::new(move |p| choose(&|s| s.permission = p))/>
                     <button type="button" class="agent-plan-toggle" aria-pressed=move || planning.get().to_string()
                         title="Plan first: the agent proposes a plan and changes nothing"
                         on:click=move |_| choose(&|s| s.plan = !s.plan)>
@@ -617,6 +614,32 @@ pub fn Composer(
             {new.get_value().map(|new| view! { <Where pcs=pcs runner=runner folder=new.folder place=place/> })}
             <div class="agent-composer-hint" role="status">{hint}</div>
         </form>
+    }
+}
+
+/// What the agent may do without asking, as far as the PC allows it.
+#[component]
+pub(super) fn PermissionMenu(
+    #[prop(into)] runner: Signal<Option<Runner>>,
+    #[prop(into)] value: Signal<Permission>,
+    on_change: Callback<Permission>,
+) -> impl IntoView {
+    let highest = move || runner.with(|r| r.as_ref().map_or(Permission::Full, |r| r.info.highest));
+    view! {
+        <ActionMenu class="pc-permission" label=Signal::derive(move || format!("Permissions: {}", value.get().label()))
+            actions=Callback::new(move |()| {
+                Permission::ALL.into_iter().map(|p| {
+                    let limited = p > highest();
+                    MenuAction::new(p.label(), permission_icon(p))
+                        .hint(if limited { "Not allowed by this PC" } else { p.hint() })
+                        .current(value.get() == p)
+                        .disabled(limited)
+                        .run(move || on_change.run(p))
+                }).collect()
+            })>
+            {move || view! { <Icon name=permission_icon(value.get())/> }}
+            <span>{move || value.get().label()}</span>
+        </ActionMenu>
     }
 }
 
@@ -667,10 +690,13 @@ fn Waiting(
                         let text = StoredValue::new(item.content.clone());
                         let before = i.checked_sub(1).map(|i| list[i].id.clone());
                         let files = item.attachments.len();
+                        let from = item.origin.as_ref().map(from_words);
+                        let typed = from.is_none();
                         view! {
                             <div class="agent-queued">
                                 <Icon name="clock"/>
                                 <span>
+                                    {from.map(|from| view! { <strong>{from}</strong> })}
                                     <span>{item.content.clone()}</span>
                                     {(files > 0).then(|| view! { <small>{format!("+ {files} {}", if files == 1 { "file" } else { "files" })}</small> })}
                                 </span>
@@ -681,7 +707,7 @@ fn Waiting(
                                 <button type="button" class="text-button" on:click=move |_| act.run(QueueChange::SendNow { id: id.get_value() })>
                                     {move || if active.get() { "Join turn" } else { "Send now" }}
                                 </button>
-                                {(files == 0).then(|| view! {
+                                {(files == 0 && typed).then(|| view! {
                                     <button type="button" class="icon-button" aria-label="Edit" title="Edit" disabled=move || !draft.with(String::is_empty)
                                         on:click=move |_| {
                                             draft.set(text.get_value());

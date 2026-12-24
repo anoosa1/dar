@@ -12,6 +12,7 @@ use similar::TextDiff;
 
 use crate::dialect::*;
 use crate::state::uuid;
+use crate::tools::{self, Tools};
 
 /// What an answer of the agent belongs to.
 enum Call {
@@ -47,6 +48,8 @@ struct Tool {
 
 pub struct Acp {
     work: PathBuf,
+    /// Given to the agent.
+    dar: Tools,
     session: Option<String>,
     open: bool,
     /// What a turn waits for before it starts: the conversation and its options.
@@ -76,8 +79,9 @@ pub struct Acp {
 }
 
 impl Acp {
-    pub fn new(work: &Path, settings: &Settings, session: Option<&str>) -> Self {
+    pub fn new(work: &Path, settings: &Settings, session: Option<&str>, tools: &Tools) -> Self {
         Self {
+            dar: tools.clone(),
             work: work.to_owned(),
             session: session.map(str::to_owned),
             open: false,
@@ -190,7 +194,11 @@ impl Acp {
         let error = line.get("error").map(|e| text(e, "message"));
         match (call, error) {
             (Call::Initialize, None) => {
-                let mut params = json!({ "cwd": self.work, "mcpServers": [] });
+                let server = json!({
+                    "name": tools::SERVER, "command": self.dar.program,
+                    "args": self.dar.args(), "env": [],
+                });
+                let mut params = json!({ "cwd": self.work, "mcpServers": [server] });
                 let can = &result["agentCapabilities"];
                 let method = match &self.session {
                     Some(session) => {
@@ -536,7 +544,10 @@ impl Acp {
             _ => return,
         };
         let key = format!("{what:?} {title} {detail}");
-        if self.settings.permission == Permission::Full && !self.settings.plan
+        // Dar's own tools do no more than the thread may.
+        let own = matches!(&shown, Body::Tool { server: Some(s), .. } if s == crate::tools::SERVER);
+        if own
+            || self.settings.permission == Permission::Full && !self.settings.plan
             || self.always.contains(&key)
         {
             respond(request, selected(yes), out);
@@ -682,10 +693,6 @@ impl Dialect for Acp {
     }
 }
 
-fn list(value: &Value) -> impl Iterator<Item = &Value> {
-    value.as_array().into_iter().flatten()
-}
-
 fn pick(options: &Value, kinds: &[&str]) -> Option<Value> {
     kinds.iter().find_map(|kind| {
         let option = list(options).find(|o| o["kind"] == *kind)?;
@@ -760,6 +767,15 @@ fn body(work: &Path, call: &Value) -> Body {
     let place = list(&call["locations"])
         .map(|l| relative(work, l["path"].as_str().unwrap_or_default()))
         .collect::<Vec<_>>();
+    if call["name"] == "call_mcp_tool" {
+        return Body::Tool {
+            name: text(input, "ToolName"),
+            server: some_text(input, "ServerName"),
+            summary: String::new(),
+            input: pretty(&input["Arguments"]),
+            output: said.join("\n"),
+        };
+    }
     match call["kind"].as_str() {
         Some("execute") => {
             let command = ["CommandLine", "command"]

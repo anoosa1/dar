@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::dialect::*;
 use crate::state::uuid;
+use crate::tools::{self, Tools};
 
 /// What an answer of the server belongs to.
 enum Call {
@@ -63,6 +64,20 @@ pub struct Codex {
     todos: Option<(String, Body)>,
     usage: Usage,
     error: String,
+}
+
+/// The command line. Tools of Dar need no approval: Dar itself keeps them within the thread's
+/// access. The user may take long to answer one.
+pub fn args(tools: &Tools) -> Vec<String> {
+    let name = format!("mcp_servers.{}", tools::SERVER);
+    let options = [
+        format!("{name}.command={}", json!(tools.program)),
+        format!("{name}.args={}", json!(tools.args())),
+        format!("{name}.tool_timeout_sec=86400"),
+        format!("{name}.default_tools_approval_mode=\"approve\""),
+    ];
+    let options = options.into_iter().flat_map(|o| ["-c".to_owned(), o]);
+    options.chain(["app-server".to_owned()]).collect()
 }
 
 impl Codex {

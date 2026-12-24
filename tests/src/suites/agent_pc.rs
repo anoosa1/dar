@@ -15,6 +15,7 @@ pub const SUITE: Suite = Suite {
         case!(lost_connections_lose_nothing),
         case!(files_terminals_and_worktrees),
         case!(threads_are_edited_forked_and_talked_about),
+        case!(agents_start_others_and_prompts_start_by_themselves),
         case!(devices_are_told_while_no_page_is_open),
     ],
 };
@@ -348,6 +349,82 @@ async fn changes_are_reviewed_committed_and_undone(t: &Ctx) -> Result<()> {
     assert_eq!(status["branch"], "try/it", "{status}");
     let pushed = desk.pc.git(&["ls-remote", "origin", "try/it"])?;
     assert!(pushed.starts_with(&desk.pc.git(&["rev-parse", "HEAD"])?));
+    Ok(())
+}
+
+async fn agents_start_others_and_prompts_start_by_themselves(t: &Ctx) -> Result<()> {
+    let desk = Desk::new(t).await?;
+    let session = &desk.session;
+    let thread = desk.thread().await?;
+    let mut page = Page::open(session, &thread.id).await?;
+    let origin = |entry: &Value| entry["body"]["origin"].clone();
+
+    // An agent starts another one and hears its last words.
+    let start = r#"use start_agent {"prompt":"where","title":"Look around"}"#;
+    thread.send(start, json!({})).await?;
+    page.turns(2).await?;
+    let result = page.of("user").pop().context("the result")?.clone();
+    assert_eq!(origin(&result)["kind"], "result", "{result:#}");
+    assert_eq!(result["body"]["text"], json!(desk.pc.work));
+    let child = origin(&result)["threadId"]
+        .as_str()
+        .context("ID")?
+        .to_owned();
+    let threads = session.get_json("/api/v1/agent/threads").await?;
+    let listed = threads["items"].as_array().context("threads")?.iter();
+    let listed = listed.clone().find(|t| t["id"] == child.as_str());
+    let listed = listed.context("the started thread")?;
+    assert_eq!(listed["title"], "Look around");
+    assert_eq!(listed["childOf"], thread.id.as_str(), "{listed:#}");
+    let told = Page::open(session, &child).await?;
+    assert_eq!(origin(told.of("user")[0])["threadId"], thread.id.as_str());
+
+    // A secret is typed on the page and no one reads it there again.
+    let ask = r#"use ask_secret {"label":"Token","reason":"To sign in"}"#;
+    thread.send(ask, json!({})).await?;
+    let card = page.waiting().await?;
+    assert_eq!(card["body"]["questions"][0]["secret"], true, "{card:#}");
+    let answers = json!({ "kind": "answer", "answers": { "secret": ["hunter2!"] } });
+    thread.reply(&card, answers).await?;
+    page.turns(3).await?;
+    let text = page.texts().pop().context("text")?;
+    assert!(text.contains("The user typed it."), "{text}");
+    let stored = session.get(&thread.route("/entries")).await?;
+    assert!(!stored.text().contains("hunter2"));
+
+    // A schedule of the agent, and one of the page that is due at once.
+    let every = r#"use schedule_prompt {"title":"Triage","prompt":"where","every_minutes":60}"#;
+    thread.send(every, json!({})).await?;
+    page.turns(4).await?;
+    let list = session.get_json("/api/v1/agent/schedules").await?;
+    let made = &list["items"][0];
+    assert_eq!(made["title"], "Triage", "{list:#}");
+    assert_eq!(made["settings"]["model"], "claude/fixture");
+    assert!(made["nextAt"].as_f64() > Some(0.0));
+    let route = format!("/api/v1/agent/schedules/{}", uuid());
+    let soon = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let schedule = json!({
+        "projectId": desk.project, "title": "Soon", "prompt": "where", "enabled": true,
+        "threadId": thread.id, "settings": { "model": "claude/fixture" },
+        "when": { "kind": "once", "at": soon.as_millis() as f64 + 500.0 },
+    });
+    session.put(&route, &schedule).await?.expect(200)?;
+    page.turns(5).await?;
+    let started = page.of("user").pop().context("the prompt")?.clone();
+    assert_eq!(origin(&started)["title"], "Soon");
+    let list = session.get_json("/api/v1/agent/schedules").await?;
+    let once = list["items"].as_array().context("schedules")?.iter();
+    let once = once
+        .clone()
+        .find(|s| s["title"] == "Soon")
+        .context("Soon")?;
+    assert_eq!(once["enabled"], false);
+    assert_eq!(once["lastThread"], thread.id.as_str());
+    let run = format!("{route}/start");
+    session.post(&run, &json!({})).await?.expect(200)?;
+    page.turns(6).await?;
+    session.delete(&route).await?.expect(200)?;
+    session.post(&run, &json!({})).await?.expect(404)?;
     Ok(())
 }
 

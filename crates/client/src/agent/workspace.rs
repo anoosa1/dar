@@ -15,13 +15,13 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 use crate::agent::pages::{
-    AgentPage, AgentSettingsModal, AutomationsPage, PageLimitWindow, PageLimits, PageModelInfo,
-    PageProjectInfo, PageProviderInfo, PageThreadInfo, PullRequestsPage, UsagePage,
+    AgentPage, AgentSettingsModal, PageLimitWindow, PageLimits, PageModelInfo, PageProviderInfo,
+    PageThreadInfo, PullRequestsPage, UsagePage,
 };
 use crate::agent::pc::{
-    AddPc, AgentCommand, Habits, Heard, PairSheet, PasswordSheet, PcDetails, PcDraft, PcFolder,
-    PcFolderPicker, PcReview, PcThread, Pcs, SideChats, WorkTree, markdown as pc_markdown, push,
-    source,
+    AddPc, AgentCommand, AutomationsPage, Habits, Heard, PairSheet, PasswordSheet, PcDetails,
+    PcDraft, PcFolder, PcFolderPicker, PcReview, PcThread, Pcs, SideChats, WorkTree,
+    markdown as pc_markdown, push, source,
 };
 use crate::agent::surfaces::{
     AgentScheduleEntry, ContextChip, FilesSurface, PreviewSurface, ProjectScript,
@@ -548,6 +548,9 @@ pub struct AgentThread {
     /// The thread this one is a side chat of.
     #[serde(default)]
     pub(super) side_of: Option<String>,
+    /// The thread whose agent started this one.
+    #[serde(default)]
+    pub(super) child_of: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -6447,14 +6450,13 @@ fn sanitize_filename(title: &str) -> String {
     if cut.is_empty() { "thread".into() } else { cut }
 }
 
-fn local_datetime_min_now() -> String {
-    let now_ms = js_sys::Date::now();
-    let offset_ms = js_sys::Date::new_0().get_timezone_offset() * 60000.0;
-    let iso = iso_string(now_ms - offset_ms);
-    iso.chars().take(16).collect()
+/// The value of a `datetime-local` field.
+pub(super) fn local_datetime(at: f64) -> String {
+    let offset = js_sys::Date::new(&JsValue::from_f64(at)).get_timezone_offset() * 60000.0;
+    iso_string(at - offset).chars().take(16).collect()
 }
 
-fn parse_datetime_local(value: &str) -> f64 {
+pub(super) fn parse_datetime_local(value: &str) -> f64 {
     if value.is_empty() {
         return f64::NAN;
     }
@@ -7627,6 +7629,8 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                 && prev != after
                 && busy(&prev)
                 && (row.waiting || !busy(&after))
+                // Its end is told to the agent that started it.
+                && (row.waiting || row.child_of.is_none())
                 && notify
                 && (document().hidden() || row.id != cur_selected)
             {
@@ -7903,6 +7907,36 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         thread_id.set(rid);
         project_id.set(pid);
         view.set(View::Conversation);
+    });
+    let open_thread = Callback::new(move |id: String| {
+        let project = threads.with_untracked(|list| {
+            let known = list.iter().flatten().find(|t| t.id == id);
+            known.map(|t| t.project_id.clone())
+        });
+        match project {
+            Some(project) => project_id.set(project),
+            None => reload.update(|n| *n += 1),
+        }
+        thread_id.set(id);
+        active_page.set(AgentPage::Workspace);
+        view.set(View::Conversation);
+    });
+    let started_here = Memo::new(move |_| {
+        let open = pc_thread.get();
+        threads.with(|list| {
+            let all = list.iter().flatten();
+            all.filter(|t| open.is_some() && t.child_of == open)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    // The thread that the open one belongs to.
+    let above = Memo::new(move |_| {
+        let id = thread.with(|t| {
+            let t = t.as_ref()?;
+            t.child_of.clone().or(t.side_of.clone())
+        })?;
+        threads.with(|list| list.iter().flatten().find(|t| t.id == id).cloned())
     });
     let side_chats = Memo::new(move |_| {
         let open = pc_thread.get();
@@ -8508,6 +8542,11 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                 .iter()
                                 // A side chat is found beside its thread, as long as that exists.
                                 .filter(|row| !row.side_of.as_ref().is_some_and(|main| all_threads.iter().any(|t| t.id == *main)))
+                                // So is one that an agent started, unless it needs the user or is looked for.
+                                .filter(|row| {
+                                    q_nonempty || sf != "all" || row.waiting
+                                        || !row.child_of.as_ref().is_some_and(|main| all_threads.iter().any(|t| t.id == *main))
+                                })
                                 .filter(|row| {
                                     let pname = proj_list.iter().find(|p| p.id == row.project_id).map(|p| p.name.as_str()).unwrap_or("");
                                     let text_ok = format!("{} {pname}", row.title).to_lowercase().contains(&needle);
@@ -8620,6 +8659,11 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         </button>
                         {move || project.get().map(|p| view! {
                             <span class="agent-heading-project"><ProjectMark name=p.name.clone()/>{p.name}<span>"/"</span></span>
+                        })}
+                        {move || above.get().map(|t| view! {
+                            <button type="button" class="text-button pc-above" title=format!("Back to {}", t.title) on:click=move |_| open_thread.run(t.id.clone())>
+                                <Icon name="back"/><span>{t.title.clone()}</span>
+                            </button>
                         })}
                         <h2>{move || {
                             if let Some(t) = thread.get() {
@@ -8805,35 +8849,20 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                     />
                                 }.into_any(),
                                 AgentPage::Automations => {
-                                    let projs_sig = Signal::derive(move || {
-                                        projects.with(|p| {
-                                            p.as_ref()
-                                                .map(|list| list.iter().map(|i| PageProjectInfo {
-                                                    id: i.id.clone(),
-                                                    name: i.name.clone(),
-                                                    source_type: i.source_type.clone(),
-                                                }).collect::<Vec<_>>())
-                                                .unwrap_or_default()
-                                        })
-                                    });
+                                    let on_pcs = Signal::derive(move || projects.with(|p| {
+                                        let list = p.iter().flatten().filter(|p| p.source_type == PC_SOURCE);
+                                        list.cloned().collect::<Vec<_>>()
+                                    }));
                                     view! {
                                         <AutomationsPage
-                                            schedules=schedules
-                                            projects=projs_sig
-                                            on_save=update_schedules
-                                            on_run_now=Callback::new(move |(pid, prompt): (String, String)| {
-                                                prefill_draft.set(Some(prompt));
-                                                active_page.set(AgentPage::Workspace);
-                                                if !pid.is_empty() {
-                                                    project_id.set(pid);
-                                                    thread_id.set(String::new());
-                                                    view.set(View::Conversation);
-                                                } else if projects.with_untracked(|p| p.as_ref().is_none_or(Vec::is_empty)) {
-                                                    start_scratch.run(());
-                                                } else {
-                                                    choose_new_thread.run(());
-                                                }
-                                            })
+                                            pcs=pcs
+                                            projects=on_pcs
+                                            threads=Signal::derive(move || threads.get().unwrap_or_default())
+                                            current=project_id
+                                            saved=schedules
+                                            on_saved=update_schedules
+                                            on_open=open_thread
+                                            on_pcs=show_pcs
                                             on_back=Callback::new(move |_| active_page.set(AgentPage::Workspace))
                                         />
                                     }.into_any()
@@ -8902,6 +8931,8 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                         review=review_turn
                                         on_forked=open_new
                                         find_open=find_open
+                                        on_open=open_thread
+                                        started=started_here
                                     />
                                 }.into_any(),
                                 ChatSlot::PcDraft(pid) => {
@@ -9248,6 +9279,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                     own_commands=pc_commands
                                     on_created=Callback::new(add_thread)
                                     on_open=open_new
+                                    on_other=open_thread
                                     on_delete=Callback::new(move |row| { delete_error.set(String::new()); deleting.set(Some(row)); })
                                 />
                             }.into_any(),
@@ -9543,7 +9575,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
 
             {move || snoozing.get().map(|t| {
                 let tid = StoredValue::new(t.id);
-                let min_dt = StoredValue::new(local_datetime_min_now());
+                let min_dt = StoredValue::new(local_datetime(js_sys::Date::now()));
                 view! {
                     <Dialog title="Snooze thread" on_close=Callback::new(move |_| snoozing.set(None))>
                         <form class="agent-git-form" on:submit=move |e| {

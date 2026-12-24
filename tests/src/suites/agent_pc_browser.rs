@@ -11,6 +11,7 @@ pub const SUITE: Suite = Suite {
     cases: &[
         case!(a_pc_from_its_code_to_a_commit),
         case!(a_thread_is_searched_edited_and_forked),
+        case!(agents_and_automations_are_seen),
         case!(a_phone_can_do_it_too),
     ],
 };
@@ -377,6 +378,88 @@ async fn a_thread_is_searched_edited_and_forked(t: &Ctx) -> Result<()> {
     Ok(())
 }
 
+async fn agents_and_automations_are_seen(t: &Ctx) -> Result<()> {
+    let instance = t.fixture().await?;
+    let browser = Browser::shared().await?;
+    let context = browser.new_context_sized(1440, 900).await?;
+    let page = context.new_page().await?;
+    let mut pc = Pc::new(t)?;
+    connect(t, &page, &instance.base, &mut pc, "agents").await?;
+
+    // An agent starts another one: seen where it was started, and heard when it ends.
+    send(
+        &page,
+        r#"use start_agent {"prompt":"where are you","title":"Find the folder"}"#,
+    )
+    .await?;
+    turns(&page, 2).await?;
+    let told = page.locator(".pc-told");
+    told.get_by_text(contains("has ended its turn"))
+        .wait_for()
+        .await?;
+    look(t, &page, "agents-started").await?;
+    let sidebar = page.get_by_role("complementary", "Threads");
+    let hidden = sidebar.get_by_text("Find the folder").count().await?;
+    ensure!(hidden == 0, "a started thread fills the list");
+    told.get_by_role("button", "Open thread").click().await?;
+    page.get_by_text(contains("From the agent of"))
+        .wait_for()
+        .await?;
+    look(t, &page, "agents-child").await?;
+    page.locator(".pc-above").click().await?;
+    told.get_by_text(contains("has ended its turn"))
+        .wait_for()
+        .await?;
+
+    // A secret: typed into a hidden field.
+    send(
+        &page,
+        r#"use ask_secret {"label":"GitHub token","reason":"To open a pull request"}"#,
+    )
+    .await?;
+    let field = page.get_by_label("GitHub token");
+    field.fill("hunter2!").await?;
+    look(t, &page, "agents-secret").await?;
+    field.press("Enter").await?;
+    page.get_by_text(contains("The user typed it."))
+        .wait_for()
+        .await?;
+
+    let pages = page.get_by_role("navigation", "Workspace pages");
+    pages.get_by_role("button", "Automations").click().await?;
+    page.get_by_text("No automations yet").wait_for().await?;
+    look(t, &page, "automations-none").await?;
+    page.get_by_role("button", "New automation").click().await?;
+    page.get_by_label("Title").fill("Morning check").await?;
+    let prompt = "where\nRun the tests. If some fail, find out why.";
+    page.get_by_label("Prompt").fill(prompt).await?;
+    let days = page.get_by_role("group", "Days");
+    days.get_by_role("button", "Sat").click().await?;
+    days.get_by_role("button", "Sun").click().await?;
+    look(t, &page, "automations-new").await?;
+    page.get_by_role("button", "Save").click().await?;
+    let card = page.get_by_role("article", "Morning check");
+    card.get_by_text("Weekdays at 09:00").wait_for().await?;
+    card.get_by_role("button", "Pause").click().await?;
+    card.get_by_role("button", "Resume").click().await?;
+    card.get_by_role("button", "Pause").wait_for().await?;
+    look(t, &page, "automations").await?;
+    card.get_by_role("button", "Run now").click().await?;
+    page.get_by_text(contains("Started by")).wait_for().await?;
+    turns(&page, 1).await?;
+    look(t, &page, "automations-run").await?;
+    pages.get_by_role("button", "Automations").click().await?;
+    card.get_by_role("button", "Delete").click().await?;
+    let dialog = page.get_by_role("dialog", "Delete automation");
+    dialog
+        .get_by_role("button", "Delete automation")
+        .click()
+        .await?;
+    page.get_by_text("No automations yet").wait_for().await?;
+    context.close().await?;
+    Ok(())
+}
+
 async fn a_phone_can_do_it_too(t: &Ctx) -> Result<()> {
     let instance = t.fixture().await?;
     let browser = Browser::shared().await?;
@@ -414,6 +497,10 @@ async fn a_phone_can_do_it_too(t: &Ctx) -> Result<()> {
     let there = "() => document.querySelector('.agent-sidebar').getBoundingClientRect().left >= 0";
     page.wait_for_function(there).await?;
     look(t, &page, "phone-threads").await?;
+    let pages = page.get_by_role("navigation", "Workspace pages");
+    pages.get_by_role("button", "Automations").click().await?;
+    page.get_by_role("button", "New automation").click().await?;
+    look(t, &page, "phone-automation").await?;
     context.close().await?;
     Ok(())
 }

@@ -9,7 +9,7 @@ use wasm_bindgen::closure::Closure;
 
 use super::ask::Waiting;
 use super::composer::{Composer, Habits, NewThread};
-use super::entries::{Conversation, Entries, outcome};
+use super::entries::{Conversation, Entries, origin, outcome};
 use super::find::Find;
 use super::review::WorkTree;
 use super::store::{Kind, Pcs};
@@ -39,6 +39,11 @@ pub fn PcThread(
     review: Option<Callback<String>>,
     on_forked: Callback<AgentThread>,
     #[prop(optional)] find_open: Option<RwSignal<bool>>,
+    /// Shows another thread.
+    on_open: Callback<String>,
+    /// Threads that this one's agent started, newest first.
+    #[prop(optional, into)]
+    started: Signal<Vec<AgentThread>>,
     /// Shown beside the main thread.
     #[prop(optional)]
     side: bool,
@@ -58,6 +63,7 @@ pub fn PcThread(
         found,
         forked: on_forked,
         carry_out: Callback::new(move |()| carry_out.set(true)),
+        open: on_open,
     });
 
     let viewport = NodeRef::<html::Div>::new();
@@ -70,7 +76,11 @@ pub fn PcThread(
     // A message that was sent is shown, wherever the user was reading.
     let sent = Memo::new(move |_| {
         pcs.rows.with(|rows| {
-            let last = rows.iter().rev().find(|r| r.kind == Kind::User);
+            // Not one that came from elsewhere.
+            let last = rows
+                .iter()
+                .rev()
+                .find(|r| r.kind == Kind::User && r.entry.with_untracked(|e| origin(e).is_none()));
             last.map(|r| r.id.clone())
         })
     });
@@ -188,9 +198,58 @@ pub fn PcThread(
                 }>"Jump to latest "<Icon name="download"/></button>
             })}
         </div>
+        <Started threads=started on_open=on_open/>
         <Waiting/>
         <Composer pcs=pcs runner=runner draft_key=draft_key habits=habits own_commands=own_commands
             incoming=incoming chips=chips carry_out=carry_out side=side/>
+    }
+}
+
+/// The agents this thread's agent has at work, and those that are done.
+#[component]
+fn Started(threads: Signal<Vec<AgentThread>>, on_open: Callback<String>) -> impl IntoView {
+    let how = |t: &AgentThread| match t.run_status.as_deref() {
+        _ if t.waiting => ("Needs you", "is-waiting"),
+        Some("queued" | "running") => ("Working", "is-working"),
+        Some("failed") => ("Failed", "is-failed"),
+        Some("cancelled" | "interrupted") => ("Stopped", ""),
+        _ => ("Done", ""),
+    };
+    let count = Memo::new(move |_| {
+        threads.with(|list| {
+            let working = list.iter().filter(|t| how(t).1.starts_with("is-w")).count();
+            (working, list.len())
+        })
+    });
+    let chosen: RwSignal<Option<bool>> = RwSignal::new(None);
+    let open = Memo::new(move |_| chosen.get().unwrap_or_else(|| count.get().0 > 0));
+    view! {
+        {move || (count.get().1 > 0).then(|| view! {
+            <section class="pc-started" aria-label="Agents started here">
+                <button type="button" class="agent-work-toggle" aria-expanded=move || open.get().to_string()
+                    on:click=move |_| chosen.set(Some(!open.get_untracked()))>
+                    <Icon name="agent"/>
+                    <span>{move || {
+                        let (working, all) = count.get();
+                        let agents = if all == 1 { "1 agent".to_owned() } else { format!("{all} agents") };
+                        if working > 0 { format!("{agents} \u{b7} {working} working") } else { format!("{agents} \u{b7} done") }
+                    }}</span>
+                    <Icon name="chevron"/>
+                </button>
+                {move || open.get().then(|| view! {
+                    <ul>
+                        {threads.get().into_iter().map(|t| {
+                            let (words, class) = how(&t);
+                            view! {
+                                <li><button type="button" on:click=move |_| on_open.run(t.id.clone())>
+                                    <span>{t.title.clone()}</span><small class=class>{words}</small>
+                                </button></li>
+                            }
+                        }).collect_view()}
+                    </ul>
+                })}
+            </section>
+        })}
     }
 }
 

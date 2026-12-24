@@ -238,6 +238,10 @@ impl Hub {
         if change.before.is_none_or(|b| b == now || !b.active()) {
             return;
         }
+        // Its end is told to the agent that started it.
+        if now == ThreadStatus::Idle && change.state.child_of.is_some() {
+            return;
+        }
         let title = match (now, change.state.outcome) {
             (ThreadStatus::Waiting, _) => "Agent needs you",
             (ThreadStatus::Idle, Some(Outcome::Completed)) => "Agent finished",

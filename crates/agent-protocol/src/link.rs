@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Attachment, Context, Entry, Outcome, Permission, Queued, Reply, Settings, ThreadState,
+    Ask, Attachment, Context, Entry, Outcome, Permission, Queued, Reply, Settings, ThreadState,
     ThreadStatus, Workspace,
 };
 
@@ -143,6 +143,12 @@ pub enum FromRunner {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<Failure>,
     },
+    /// What the agent of a thread wants; answered with `ToRunner::Answer`.
+    Ask {
+        id: u64,
+        thread_id: String,
+        ask: Ask,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -171,6 +177,13 @@ pub enum ToRunner {
         id: u64,
         #[serde(flatten)]
         request: Request,
+    },
+    Answer {
+        id: u64,
+        #[serde(default)]
+        result: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Failure>,
     },
 }
 

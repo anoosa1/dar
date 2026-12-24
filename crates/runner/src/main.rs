@@ -14,6 +14,8 @@ mod providers;
 mod state;
 mod terminal;
 mod thread;
+mod tools;
+mod watch;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -56,6 +58,8 @@ async fn main() -> ExitCode {
         ["connect", server] => connect(&paths, server).await,
         ["serve"] => serve(paths).await,
         ["status"] => status(&paths).await,
+        // Started by an agent, not by people.
+        ["tools", socket] => tools::pass_on(socket).await,
         ["disconnect"] => disconnect(&paths),
         ["help" | "--help" | "-h"] => {
             print!("{HELP}");
@@ -232,6 +236,10 @@ async fn serve(paths: Paths) -> Result<(), String> {
         token.clone_from(&account.token);
         println!("Connecting to {}.", account.server);
         let host = Arc::new(host(paths.clone(), account).await?);
+        if let Err(e) = tools::listen(&host) {
+            eprintln!("Agents get no tools of Dar: {e}");
+        }
+        let watching = tokio::spawn(watch::run(host.clone()));
         let stopped = tokio::select! {
             result = keep_connected(&host) => {
                 if let Err(e) = result {
@@ -243,6 +251,7 @@ async fn serve(paths: Paths) -> Result<(), String> {
             _ = stop.recv() => true,
             _ = interrupt.recv() => true,
         };
+        watching.abort();
         // Agents end with their threads.
         for thread_id in host.threads.active() {
             host.threads.forget(&thread_id);

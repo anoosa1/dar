@@ -224,7 +224,11 @@ fn Field(
             }
         });
     };
-    let title = question.question.clone();
+    let title = if question.secret {
+        question.header.clone()
+    } else {
+        question.question.clone()
+    };
     view! {
         <fieldset>
             <legend>
@@ -260,6 +264,9 @@ fn Field(
                         own.update(|o| { o.insert(id.get_value(), text); });
                     }/>
             </label>
+            {question.secret.then(|| view! {
+                <p class="muted small">"The agent gets it in a file that is removed when its turn ends. It is not kept in the conversation."</p>
+            })}
         </fieldset>
     }
 }

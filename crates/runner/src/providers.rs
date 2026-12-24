@@ -27,6 +27,7 @@ pub struct Providers {
     home: PathBuf,
     commands: Kept<(Provider, PathBuf)>,
     limits: Kept<Provider>,
+    known: Mutex<Vec<ProviderInfo>>,
 }
 
 impl Providers {
@@ -36,7 +37,13 @@ impl Providers {
             home,
             commands: Mutex::default(),
             limits: Mutex::default(),
+            known: Mutex::default(),
         }
+    }
+
+    /// The agents as they were found last.
+    pub fn known(&self) -> Vec<ProviderInfo> {
+        self.known.lock().expect("known").clone()
     }
 
     pub fn program(&self, provider: Provider) -> Option<PathBuf> {
@@ -44,7 +51,9 @@ impl Providers {
     }
 
     pub async fn detect(&self) -> Vec<ProviderInfo> {
-        futures_util::future::join_all(Provider::ALL.map(|p| self.describe(p))).await
+        let found = futures_util::future::join_all(Provider::ALL.map(|p| self.describe(p))).await;
+        self.known.lock().expect("known").clone_from(&found);
+        found
     }
 
     async fn describe(&self, provider: Provider) -> ProviderInfo {

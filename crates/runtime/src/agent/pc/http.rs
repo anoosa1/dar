@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use dar_agent_protocol::{
-    Attachment, PairingRequest, Reply, Request, SendRequest, ToRunner, is_id,
+    Attachment, PairingRequest, Reply, Request, Schedule, SendRequest, ToRunner, is_id,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -110,8 +110,41 @@ pub(crate) async fn handle(r: &Api<'_>, body: Body) -> Result<std::result::Resul
     match segments.as_slice() {
         ["runners", ..] | ["confirm"] | ["pair", _] => runners(r, &segments, body).await.map(Ok),
         ["push"] => devices(r, body).await.map(Ok),
+        ["schedules", rest @ ..] => schedules(r, rest, body).await.map(Ok),
         ["threads", id, rest @ ..] if is_id(id) => thread(r, id, rest, body).await,
         _ => Ok(Err(body)),
+    }
+}
+
+/// Prompts that start by themselves on PCs.
+async fn schedules(r: &Api<'_>, rest: &[&str], body: Body) -> Result<Response> {
+    let hub = &r.runtime.agent.pc;
+    let session = r.session_id();
+    match (r.method, rest) {
+        (&Method::GET, []) => ok(hub.page(session, "schedules", json!({})).await?),
+        (&Method::PUT, [id]) if is_id(id) => {
+            hub.check(session)?;
+            let body = r.body(body, MAX_BODY).await?;
+            let project_id = body.get("projectId").cloned();
+            let schedule: Schedule = input(body)?;
+            let document = json!({
+                "id": id, "projectId": project_id, "nextAt": super::schedule::first(&schedule)?,
+                "schedule": schedule,
+            });
+            ok(hub.page(session, "putSchedule", document).await?)
+        }
+        (&Method::DELETE, [id]) => {
+            let document = json!({ "id": id });
+            ok(hub.page(session, "removeSchedule", document).await?)
+        }
+        (&Method::POST, [id, "start"]) => {
+            hub.check(session)?;
+            let document = json!({ "id": id });
+            let change: Change = super::typed(hub.page(session, "startSchedule", document).await?)?;
+            hub.announce(&change, &|_| true);
+            ok(answer(&change))
+        }
+        _ => Err(AppError::not_found()),
     }
 }
 
@@ -229,7 +262,7 @@ async fn runners(r: &Api<'_>, segments: &[&str], body: Body) -> Result<Response>
             }
             for change in value["threads"].as_array().into_iter().flatten() {
                 if let Ok(change) = super::typed::<Change>(change.clone()) {
-                    hub.announce(&change, |_| true);
+                    hub.announce(&change, &|_| true);
                 }
             }
             hub.tell(

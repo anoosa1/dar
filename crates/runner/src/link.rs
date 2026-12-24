@@ -194,7 +194,7 @@ pub async fn connect(
             }
         }
     };
-    *host.link.lock().expect("link") = None;
+    host.disconnected();
     end
 }
 
@@ -218,6 +218,7 @@ fn receive(host: &Arc<Host>, message: ToRunner, answers: &mpsc::UnboundedSender<
             .threads
             .order(host, &thread_id, Order::Reply(entry_id, reply)),
         ToRunner::Stop { thread_id } => host.threads.order(host, &thread_id, Order::Stop),
+        ToRunner::Answer { id, result, error } => host.answered(id, result, error),
         ToRunner::Stored { versions } => host.outbox.stored(&versions),
         ToRunner::Request { id, request } => {
             let host = host.clone();
@@ -289,6 +290,7 @@ async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<Value
             let folder = work(&place)?;
             host.threads.forget(&place.thread_id);
             host.outbox.forget(&place.thread_id);
+            crate::watch::forget(host, &place.thread_id);
             host.terminals.close(&place.thread_id, None);
             let project = files::allowed(&host.paths, &policy, &place.folder)?;
             if folder != project {

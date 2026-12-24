@@ -119,6 +119,11 @@ impl Paths {
         self.state.join("attachments").join(thread_id)
     }
 
+    /// Values the user typed for an agent, while its turn runs.
+    pub fn secrets(&self, thread_id: &str) -> PathBuf {
+        self.state.join("secrets").join(thread_id)
+    }
+
     /// The owner's limits. A file that cannot be read allows nothing rather than everything.
     pub fn policy(&self) -> std::result::Result<Policy, String> {
         let path = self.config.join("policy.json");

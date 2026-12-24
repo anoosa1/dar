@@ -379,7 +379,12 @@ pub fn claude_fixture(args: &[String]) -> ExitCode {
         .iter()
         .position(|a| a == "--resume")
         .map(|at| args[at + 1].clone());
+    let servers = args
+        .iter()
+        .position(|a| a == "--mcp-config")
+        .map(|at| args[at + 1].as_str());
     let mut claude = Stand {
+        server: serde_json::from_str(servers.unwrap_or("null")).expect("servers"),
         known: home.join("claude-session"),
         session: resumed.clone().unwrap_or_else(uuid),
         resumed: resumed.is_some(),
@@ -401,6 +406,8 @@ pub fn claude_fixture(args: &[String]) -> ExitCode {
 }
 
 struct Stand {
+    /// How to start Dar's tools.
+    server: Value,
     known: PathBuf,
     session: String,
     resumed: bool,
@@ -512,6 +519,35 @@ fn ask(name: &str, input: Value) {
 }
 
 impl Stand {
+    /// Calls one of Dar's tools like Claude Code: through the server it was told to start.
+    fn call(&self, name: &str, input: Value) -> String {
+        let server = &self.server["mcpServers"]["dar"];
+        let args = server["args"].as_array().expect("arguments");
+        let mut child = Command::new(server["command"].as_str().expect("a command"))
+            .args(args.iter().filter_map(Value::as_str))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("Dar's tools");
+        let mut to = child.stdin.take().expect("input");
+        let mut lines = BufReader::new(child.stdout.take().expect("output")).lines();
+        let mut call = |id: u32, method: &str, params: Value| {
+            let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            writeln!(to, "{line}").expect("a call");
+            let answer = lines.next().expect("an answer").expect("a line");
+            serde_json::from_str::<Value>(&answer).expect("JSON")["result"].take()
+        };
+        let version = json!({ "protocolVersion": "2025-06-18", "capabilities": {} });
+        assert_eq!(call(1, "initialize", version)["serverInfo"]["name"], "dar");
+        let answer = call(2, "tools/call", json!({ "name": name, "arguments": input }));
+        drop(to);
+        child.wait().expect("the end");
+        answer["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .into()
+    }
+
     fn line(&mut self, line: &Value) {
         match line["type"].as_str() {
             Some("control_request") => {
@@ -610,6 +646,21 @@ impl Stand {
                     "options": [{ "label": "A", "description": "" }, { "label": "B", "description": "" }] }] }),
                 );
                 self.waiting = Some("AskUserQuestion");
+            }
+            // `use rename_thread {"title":"x"}`
+            "use" => {
+                let last = said.lines().last().unwrap_or_default();
+                let mut words = last.splitn(3, ' ').skip(1);
+                let name = words.next().expect("a tool");
+                let input = serde_json::from_str(words.next().expect("input")).expect("JSON");
+                let called = format!("mcp__dar__{name}");
+                assistant(
+                    json!({ "type": "tool_use", "id": "dar", "name": called, "input": input }),
+                );
+                let answer = self.call(name, input);
+                tool("dar", &answer, false);
+                text(&answer);
+                end("success");
             }
             "wait" => {
                 text("Waiting for you.");

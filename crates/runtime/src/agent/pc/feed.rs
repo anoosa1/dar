@@ -326,7 +326,7 @@ impl Worker {
 
     fn announce(&self, value: Value, known: &HashSet<String>) {
         if let Ok(change) = typed::<Change>(value) {
-            self.hub.announce(&change, |e| !known.contains(&e.id));
+            self.hub.announce(&change, &|e| !known.contains(&e.id));
         }
     }
 
