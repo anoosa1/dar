@@ -733,6 +733,11 @@ impl Pcs {
             .await
     }
 
+    /// Which browsers hear about agents while no page is open.
+    pub async fn push<T: DeserializeOwned>(self, method: &str, body: Option<Value>) -> Result<T> {
+        self.request(method, &format!("{BASE}/push"), body).await
+    }
+
     /// Every entry of any thread, oldest first.
     pub async fn history(self, thread_id: &str) -> Result<Vec<Entry>> {
         let route = format!("{BASE}/threads/{thread_id}/entries");

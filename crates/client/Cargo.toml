@@ -31,6 +31,7 @@ web-sys = { version = "0.3", features = [
   "Event", "EventTarget", "KeyboardEvent", "MouseEvent", "PointerEvent", "DragEvent", "DataTransfer", "DomStringList",
   "FocusEvent", "CustomEvent", "CustomEventInit", "WheelEvent", "TouchEvent", "TouchList", "Touch", "InputEvent",
   "ClipboardEvent", "MessageEvent", "CloseEvent", "ErrorEvent", "HashChangeEvent", "PopStateEvent",
+  "ServiceWorkerContainer", "ServiceWorkerRegistration", "PushManager", "PushSubscription", "PushSubscriptionOptionsInit",
   "Location", "History", "Url", "UrlSearchParams", "Storage", "MediaQueryList", "Navigator", "Clipboard",
   "Crypto", "SubtleCrypto", "Performance",
   "MediaSource", "MediaSourceReadyState", "SourceBuffer", "TimeRanges", "MediaError", "HtmlMediaElement",

@@ -49,6 +49,9 @@ Sending with `replaces` removes an earlier message and everything after it. An a
 conversation and is told what was said before, as after a change of agent. A side chat is a thread with `sideOf`: it
 works in the same place, asks before every change, and its first message carries what was said in the main thread.
 
+With notifications on, each browser also gives Dar its Web Push address (`push.rs`, one private file beside Dar's other
+keys). Dar sends an encrypted message there when a thread needs the user or ends, until that browser signs out.
+
 Tests: `cargo test -p dar-runner -p dar-agent-protocol`, `cargo test --lib -p dar-module` and
 `cargo xtask verify --only agent-pc`, which connects the real runner with a stand-in for Claude Code, through the API
 and in a browser. The pages are in `crates/client/src/agent/pc/`.

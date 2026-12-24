@@ -746,7 +746,9 @@ fn interrupt(
         thread.seen(thread.row.sequence);
         thread.touch(ctx);
         thread.save(ctx);
-        changed.push(thread.result(ctx, entries));
+        let mut result = thread.result(ctx, entries);
+        result["before"] = json!(ThreadStatus::Running);
+        changed.push(result);
     }
     Ok(changed)
 }
@@ -941,6 +943,7 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
                 }
             }
             let mut deliver = false;
+            let status = p.state.is_some().then_some(thread.state.status);
             if let Some(report) = p.state {
                 let before = thread.state.status;
                 if let Some(context) = report.context {
@@ -991,6 +994,7 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
             }
             thread.save(ctx);
             let mut result = thread.result(ctx, stored);
+            result["before"] = json!(status);
             if !deliver {
                 result["deliver"] = json!([]);
             }

@@ -2,7 +2,7 @@
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use dar_agent_protocol::{
     Attachment, PairingRequest, Reply, Request, SendRequest, ToRunner, is_id,
 };
@@ -109,9 +109,39 @@ pub(crate) async fn handle(r: &Api<'_>, body: Body) -> Result<std::result::Resul
     let segments: Vec<&str> = sub.split('/').skip(1).collect();
     match segments.as_slice() {
         ["runners", ..] | ["confirm"] | ["pair", _] => runners(r, &segments, body).await.map(Ok),
+        ["push"] => devices(r, body).await.map(Ok),
         ["threads", id, rest @ ..] if is_id(id) => thread(r, id, rest, body).await,
         _ => Ok(Err(body)),
     }
+}
+
+/// Browsers that want to hear about agents while no page is open.
+async fn devices(r: &Api<'_>, body: Body) -> Result<Response> {
+    let push = &r.runtime.agent.pc.0.push;
+    match *r.method {
+        Method::GET => ok(json!({ "key": push.key()? })),
+        Method::POST => {
+            let device = input(r.body(body, 8192).await?)?;
+            push.add(r.user_id(), r.session_id(), device)?;
+            ok(json!({ "ok": true }))
+        }
+        Method::DELETE => {
+            let body = r.body(body, 8192).await?;
+            let endpoint = body.get("endpoint").and_then(Value::as_str);
+            push.remove(r.user_id(), endpoint.ok_or_else(AppError::invalid)?)?;
+            ok(json!({ "ok": true }))
+        }
+        _ => Err(AppError::new("methodNotAllowed", 405)),
+    }
+}
+
+/// The script that shows them. A browser wants it at the top of the site.
+pub(crate) fn push_worker() -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-cache"),
+    ];
+    (headers, include_str!("push-worker.js")).into_response()
 }
 
 async fn runners(r: &Api<'_>, segments: &[&str], body: Body) -> Result<Response> {

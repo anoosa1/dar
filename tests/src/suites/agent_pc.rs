@@ -15,6 +15,7 @@ pub const SUITE: Suite = Suite {
         case!(lost_connections_lose_nothing),
         case!(files_terminals_and_worktrees),
         case!(threads_are_edited_forked_and_talked_about),
+        case!(devices_are_told_while_no_page_is_open),
     ],
 };
 
@@ -410,6 +411,105 @@ async fn threads_are_edited_forked_and_talked_about(t: &Ctx) -> Result<()> {
     copied.turns(2).await?;
     assert!(copied.texts()[1].contains("User:\nFirst"));
     assert_eq!(page.of("turn").len(), 3);
+    Ok(())
+}
+
+/// A browser maker's notification service: what it was sent, head and body.
+async fn service() -> Result<(
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<(String, usize)>,
+)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}/device", listener.local_addr()?);
+    let (send, sent) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut bytes = Vec::new();
+            while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                if !matches!(socket.read_buf(&mut bytes).await, Ok(n) if n > 0) {
+                    break;
+                }
+            }
+            let at = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0);
+            let head = String::from_utf8_lossy(&bytes[..at]).to_lowercase();
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            while bytes.len() < at + 4 + length {
+                if !matches!(socket.read_buf(&mut bytes).await, Ok(n) if n > 0) {
+                    break;
+                }
+            }
+            let gone = "HTTP/1.1 201 Created\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let _ = socket.write_all(gone.as_bytes()).await;
+            let _ = send.send((head, bytes.len() - at - 4));
+        }
+    });
+    Ok((address, sent))
+}
+
+async fn devices_are_told_while_no_page_is_open(t: &Ctx) -> Result<()> {
+    let desk = Desk::new(t).await?;
+    let thread = desk.thread().await?;
+    let (endpoint, mut sent) = service().await?;
+    let key = desk.session.get_json("/api/v1/agent/push").await?;
+    assert_eq!(key["key"].as_str().map(str::len), Some(87));
+    // The keys of the standard's example; any browser's would do.
+    let keys = json!({ "auth": "BTBZMqHH6r4Tts7J_aSIgg",
+        "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4" });
+    let device = json!({ "endpoint": endpoint, "keys": keys });
+    let push = "/api/v1/agent/push";
+    desk.session.post(push, &device).await?.expect(200)?;
+    let bad = json!({ "endpoint": "ftp://example.test/", "keys": keys });
+    assert_eq!(desk.session.post(push, &bad).await?.status, 400);
+
+    let next = async |sent: &mut tokio::sync::mpsc::UnboundedReceiver<_>| {
+        let wait = std::time::Duration::from_secs(20);
+        tokio::time::timeout(wait, sent.recv())
+            .await
+            .context("a notification")?
+            .context("the service")
+    };
+    let mut page = Page::open(&desk.session, &thread.id).await?;
+    thread.send("ask", json!({})).await?;
+    let card = page.waiting().await?;
+    let (head, length): (String, usize) = next(&mut sent).await?;
+    assert!(head.starts_with("post /device"), "{head}");
+    assert!(
+        head.contains("content-encoding: aes128gcm") && head.contains("authorization: vapid t=")
+    );
+    assert!(head.contains(&format!("topic: {}", thread.id.replace('-', ""))));
+    assert!(length > 150, "{length}");
+    thread
+        .reply(&card, json!({ "kind": "decide", "decision": "once" }))
+        .await?;
+    page.turns(1).await?;
+    next(&mut sent).await?;
+    // Stopped by the user: nobody has to be told.
+    thread.send("wait", json!({})).await?;
+    page.until(|p| p.texts().last() == Some(&"Waiting for you."))
+        .await?;
+    thread.post("/stop", json!({})).await?;
+    page.turns(2).await?;
+    // After signing out this browser hears nothing.
+    let other = login(&desk.session.base).await?;
+    desk.session
+        .post("/api/v1/auth/logout", &json!({}))
+        .await?
+        .expect(200)?;
+    confirm(&other).await?;
+    let thread = Thread {
+        session: &other,
+        id: thread.id,
+    };
+    let mut page = Page::open(&other, &thread.id).await?;
+    thread.send("Hello", json!({})).await?;
+    page.turns(3).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(sent.try_recv().is_err());
     Ok(())
 }
 

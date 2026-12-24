@@ -5,15 +5,17 @@ mod feed;
 mod http;
 mod link;
 mod live;
+mod push;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dar_agent_protocol::{
     Entry, LiveEvent, Message, Pairing, PairingRequest, PairingStatus, Place, Request, Runner,
-    ThreadState, ToRunner,
+    ThreadState, ThreadStatus, ToRunner,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -24,7 +26,7 @@ use super::CancelToken;
 use crate::db::Database;
 use crate::error::{AppError, Result};
 
-pub(crate) use http::{bearer, handle, handle_runner};
+pub(crate) use http::{bearer, handle, handle_runner, push_worker};
 pub use link::{MAX_FRAME, runner_socket};
 pub use live::live_socket;
 
@@ -44,6 +46,7 @@ struct Change {
     thread_id: String,
     owner_id: String,
     runner_id: String,
+    project_id: String,
     folder: String,
     revision: u32,
     title: String,
@@ -54,6 +57,9 @@ struct Change {
     /// Entries from this number on were removed.
     #[serde(default)]
     removed: Option<u32>,
+    /// How the thread was before its runner reported this.
+    #[serde(default)]
+    before: Option<ThreadStatus>,
     /// Another thread works in the same worktree.
     #[serde(default)]
     shared: bool,
@@ -107,6 +113,7 @@ struct Inner {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     confirmed: Mutex<HashMap<String, Instant>>,
     pairings: Mutex<HashMap<String, Pending>>,
+    push: push::Push,
     stop: CancelToken,
 }
 
@@ -114,8 +121,14 @@ struct Inner {
 pub struct Hub(Arc<Inner>);
 
 impl Hub {
-    pub fn new(db: Database) -> Self {
+    /// `devices` is the file of the browsers that asked for notifications.
+    pub fn new(db: Database, devices: PathBuf, development: bool) -> std::io::Result<Self> {
+        Ok(Self::with(db, push::Push::open(devices, development)?))
+    }
+
+    fn with(db: Database, push: push::Push) -> Self {
         Self(Arc::new(Inner {
+            push,
             db,
             serial: AtomicU64::new(1),
             runners: Mutex::default(),
@@ -142,6 +155,11 @@ impl Hub {
             self.flush(&thread_id).await;
         }
         self.0.stop.cancel();
+    }
+
+    /// A signed-out browser hears nothing more.
+    pub fn forget_session(&self, session_id: &str) {
+        self.0.push.forget_session(session_id);
     }
 
     /// Ends every runner's connection (Agent was switched off).
@@ -260,6 +278,7 @@ impl Hub {
                 state: Box::new(change.state.clone()),
             },
         );
+        self.notify(change);
         if let Some(runner) = self.runner(&change.runner_id) {
             for message in &change.deliver {
                 runner.send(ToRunner::Send {
@@ -476,7 +495,13 @@ mod tests {
 
     fn hub() -> Hub {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        Hub::new(Database::new("http://127.0.0.1:1", "test", ""))
+        let devices = std::env::temp_dir().join("dar-no-devices.json");
+        Hub::new(
+            Database::new("http://127.0.0.1:1", "test", ""),
+            devices,
+            false,
+        )
+        .unwrap()
     }
 
     fn request(digest: &str) -> PairingRequest {

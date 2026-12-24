@@ -20,7 +20,8 @@ use crate::agent::pages::{
 };
 use crate::agent::pc::{
     AddPc, AgentCommand, Habits, Heard, PairSheet, PasswordSheet, PcDetails, PcDraft, PcFolder,
-    PcFolderPicker, PcReview, PcThread, Pcs, SideChats, WorkTree, markdown as pc_markdown, source,
+    PcFolderPicker, PcReview, PcThread, Pcs, SideChats, WorkTree, markdown as pc_markdown, push,
+    source,
 };
 use crate::agent::surfaces::{
     AgentScheduleEntry, ContextChip, FilesSurface, PreviewSurface, ProjectScript,
@@ -7655,6 +7656,38 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                     })),
                 );
             }
+        }
+    });
+
+    // The same with no page open, once there is a PC whose agents go on by themselves.
+    let push_wanted = Memo::new(move |_| {
+        notify_enabled.get()
+            && permission.with(|p| p == "granted")
+            && pcs
+                .runners
+                .with(|r| r.as_ref().is_some_and(|r| !r.is_empty()))
+    });
+    Effect::new(move |before: Option<bool>| {
+        let wanted = push_wanted.get();
+        if wanted {
+            spawn_local(async move {
+                push::subscribe(pcs).await;
+            });
+        } else if before == Some(true) && !notify_enabled.get_untracked() {
+            spawn_local(async move {
+                push::unsubscribe(pcs).await;
+            });
+        }
+        wanted
+    });
+    push::on_open(move |url| {
+        let query = url.split_once('?').map(|(_, q)| q).unwrap_or_default();
+        if let Ok(params) = web_sys::UrlSearchParams::new_with_str(query)
+            && let Some(id) = params.get("thread")
+        {
+            thread_id.set(id);
+            project_id.set(params.get("project").unwrap_or_default());
+            view.set(View::Conversation);
         }
     });
 

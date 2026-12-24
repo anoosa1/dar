@@ -268,7 +268,7 @@ async fn async_main(args: Vec<String>) {
     let chat = chat::ChatRuntime::open(db.clone(), &root, chat_bridge, chat_enabled, blobs.clone())
         .await
         .unwrap_or_else(|e| fail(format!("The chat runtime could not start: {e}")));
-    let agent = agent::AgentRuntime::open(db.clone(), &root, codex_file, claude_file)
+    let agent = agent::AgentRuntime::open(db.clone(), &root, codex_file, claude_file, development)
         .await
         .unwrap_or_else(|e| fail(format!("The agent runtime could not start: {e}")));
     let torrents_config = torrents::TorrentsConfig::from_env().unwrap_or_else(|e| fail(e));

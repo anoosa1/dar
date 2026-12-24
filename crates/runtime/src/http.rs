@@ -1908,6 +1908,8 @@ async fn client(runtime: &Runtime, path: &str, headers: &HeaderMap) -> Result<Re
             "no-cache"
         };
         Some((rest, cache))
+    } else if path == "/push-worker.js" {
+        return Ok(crate::agent::pc::push_worker());
     } else if path.starts_with("/chunks/") {
         Some((path.trim_start_matches('/'), IMMUTABLE))
     } else if path.starts_with("/sdk-") && (path.ends_with(".js") || path.ends_with(".css")) {
