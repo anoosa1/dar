@@ -22,9 +22,10 @@ use self::editor::ContactEditor;
 use self::list::ContactsList;
 use self::merge::MergeView;
 use self::model::{
-    BASE, Books, ContactFilter, ContactScope, ContactToast, DuplicatePair, People, UndoAction,
-    book_counts, contact_groups, display_name, find_duplicates, group_counts, matches_filter,
-    merge_contact_data, s, search_params, sort_contacts, upcoming_birthdays, vcard_qr_payload,
+    BASE, Books, ContactFilter, ContactScope, ContactToast, DuplicatePair, PAGE, People,
+    UndoAction, book_counts, change_group, contact_groups, display_name, every_person,
+    find_duplicates, group_counts, matches_filter, merge_contact_data, s, search_params,
+    sort_contacts, upcoming_birthdays, vcard_qr_payload,
 };
 use self::sidebar::ContactsSidebar;
 use super::{Collection, CollectionEditor, Done, Item, PimShell, Sharing, etag, send, use_pim};
@@ -73,6 +74,9 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
     let bulk_target_book = RwSignal::new(String::new());
     let delete_count: RwSignal<Option<usize>> = RwSignal::new(None);
     let error = RwSignal::new(String::new());
+    let overview_error = RwSignal::new(String::new());
+    let overview_loaded = RwSignal::new(false);
+    let group_error = RwSignal::new(String::new());
     let toast: RwSignal<Option<ContactToast>> = RwSignal::new(None);
     let toast_seq = RwSignal::new(0u32);
     let loading = RwSignal::new(true);
@@ -173,7 +177,7 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
     let writable =
         Memo::new(move |_| detail_book.with(|b| b.as_ref().is_some_and(|b| b.role != "read")));
 
-    // Load books, full overview for counts/birthdays/duplicates, and scoped page.
+    // Load books and the scoped page.
     Effect::new(move |_| {
         pim.epoch.track();
         let sc = scope.get();
@@ -189,7 +193,12 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
             "firstName".to_owned()
         };
         let grp = active_group.get();
-        let cur = cursor.get();
+        // Ungrouped pages through the overview instead.
+        let cur = if sc == ContactScope::Ungrouped {
+            String::new()
+        } else {
+            cursor.get()
+        };
         let key = json!([book_param, server_sort, grp, fav_param, cur]).to_string();
         if loaded_list.get_value() != key {
             loading.set(true);
@@ -205,27 +214,10 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
             ("favorite", if fav_param { "1".into() } else { "0".into() }),
             ("cursor", cur.clone()),
         ]);
-        let overview_query = search_params(&[
-            ("book", String::new()),
-            ("q", String::new()),
-            ("sort", "firstName".into()),
-            ("group", String::new()),
-            ("favorite", "0".into()),
-            ("cursor", String::new()),
-        ]);
-        let is_unscoped_first =
-            book_param.is_empty() && grp.is_empty() && !fav_param && cur.is_empty();
 
         spawn_local(async move {
             let b = api::get::<Books>(BASE).await;
             let list = api::get::<People>(&format!("/api/v1/contacts/people?{query}")).await;
-            let overview = if is_unscoped_first {
-                None
-            } else {
-                api::get::<People>(&format!("/api/v1/contacts/people?{overview_query}"))
-                    .await
-                    .ok()
-            };
             if sequence.try_get_untracked() != Some(id) {
                 return;
             }
@@ -233,13 +225,6 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                 (Ok(b), Ok(list)) => {
                     loaded_list.set_value(key);
                     books.set(b.items);
-                    if let Some(ov) = overview {
-                        all_people.set(ov.items);
-                        groups.set(ov.groups);
-                    } else {
-                        all_people.set(list.items.clone());
-                        groups.set(list.groups.clone());
-                    }
                     people.set(list.items);
                     next.set(list.next_cursor);
                     error.set(String::new());
@@ -250,6 +235,43 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                 }
             }
             loading.set(false);
+        });
+    });
+
+    // Every contact, for counts, groups, birthdays, duplicates and Ungrouped. Changes that
+    // arrive during a load, or while a bulk change runs, cause one more load afterwards.
+    let overview_stale = StoredValue::new(false);
+    let overview_running = StoredValue::new(false);
+    Effect::new(move |_| {
+        pim.epoch.track();
+        if busy.get() {
+            return;
+        }
+        overview_stale.set_value(true);
+        if overview_running.get_value() {
+            return;
+        }
+        overview_running.set_value(true);
+        spawn_local(async move {
+            while overview_stale.try_get_value() == Some(true) {
+                overview_stale.set_value(false);
+                let result = every_person("").await;
+                if overview_error.try_get_untracked().is_none() {
+                    return;
+                }
+                match result {
+                    Ok(all) => {
+                        all_people.set(all.items);
+                        groups.set(all.groups);
+                        overview_error.set(String::new());
+                    }
+                    Err(e) => overview_error.set(format!(
+                        "Could not load every contact, so counts, groups and suggestions may be out of date. {e}"
+                    )),
+                }
+                overview_loaded.set(true);
+            }
+            overview_running.try_set_value(false);
         });
     });
 
@@ -375,23 +397,74 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
     });
     let birthdays = Memo::new(move |_| all_people.with(|l| upcoming_birthdays(l)));
 
-    let visible_rows = Memo::new(move |_| {
-        let sc = scope.get();
+    // Ungrouped contacts across every page; its cursor is an offset into this list.
+    let ungrouped_rows = Memo::new(move |_| {
+        if scope.get() != ContactScope::Ungrouped {
+            return Vec::new();
+        }
         let flt = filter.get();
-        let sort_now = sort.get();
-        let mut rows = if sc == ContactScope::Ungrouped {
-            all_people.with(|list| {
-                list.iter()
-                    .filter(|r| contact_groups(&r.data).is_empty())
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-        } else {
-            people.get()
-        };
-        rows.retain(|r| matches_filter(&r.data, flt));
-        sort_contacts(&mut rows, &sort_now);
+        let mut rows = all_people.with(|list| {
+            list.iter()
+                .filter(|r| contact_groups(&r.data).is_empty() && matches_filter(&r.data, flt))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        sort_contacts(&mut rows, &sort.get());
         rows
+    });
+    let ungrouped_offset = Memo::new(move |_| {
+        let last = ungrouped_rows.with(Vec::len).saturating_sub(1) / PAGE * PAGE;
+        cursor.with(|c| c.parse::<usize>().unwrap_or(0)).min(last)
+    });
+    let next_cursor = Memo::new(move |_| {
+        if scope.get() != ContactScope::Ungrouped {
+            return next.get();
+        }
+        let following = ungrouped_offset.get() + PAGE;
+        if following < ungrouped_rows.with(Vec::len) {
+            following.to_string()
+        } else {
+            String::new()
+        }
+    });
+    let visible_rows = Memo::new(move |_| {
+        if scope.get() == ContactScope::Ungrouped {
+            let offset = ungrouped_offset.get();
+            return ungrouped_rows
+                .with(|rows| rows.iter().skip(offset).take(PAGE).cloned().collect());
+        }
+        let flt = filter.get();
+        let mut rows = people.get();
+        rows.retain(|r| matches_filter(&r.data, flt));
+        sort_contacts(&mut rows, &sort.get());
+        rows
+    });
+    let match_count = Memo::new(move |_| {
+        let shown = visible_rows.with(Vec::len);
+        let sc = scope.get();
+        if sc == ContactScope::Ungrouped {
+            return ungrouped_rows.with(Vec::len);
+        }
+        if next.with(String::is_empty) && previous.with(Vec::is_empty) {
+            return shown;
+        }
+        let grp = active_group.get();
+        let flt = filter.get();
+        let total = all_people.with(|list| {
+            list.iter()
+                .filter(|r| match &sc {
+                    ContactScope::Book(id) => r.collection_id == *id,
+                    ContactScope::Favorites => r.data["favorite"] == json!(true),
+                    _ => true,
+                })
+                .filter(|r| grp.is_empty() || contact_groups(&r.data).contains(&grp))
+                .filter(|r| matches_filter(&r.data, flt))
+                .count()
+        });
+        total.max(shown)
+    });
+    let list_loading = Memo::new(move |_| {
+        loading.get() || scope.get() == ContactScope::Ungrouped && !overview_loaded.get()
     });
 
     let run =
@@ -409,6 +482,57 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                 busy.set(false);
             });
         };
+
+    // Renames a group, or removes it, everywhere the account can write.
+    let update_group = move |group: String, renamed: Option<String>| {
+        let token = csrf();
+        spawn_local(async move {
+            busy.set(true);
+            group_error.set(String::new());
+            let outcome = change_group(&group, renamed.as_deref(), &token).await;
+            if busy.try_get_untracked().is_none() {
+                return;
+            }
+            pim.refresh();
+            busy.set(false);
+            let problem = match &outcome {
+                Ok(change) => change.problem(),
+                Err(message) => Some(message.clone()),
+            };
+            let dialog_open = matches!(modal.get_untracked(), Some("renameGroup" | "deleteGroup"))
+                && action_group.with_untracked(|g| *g == group);
+            if let Some(message) = problem {
+                if dialog_open {
+                    group_error.set(message);
+                } else {
+                    show_toast(message, None);
+                }
+                return;
+            }
+            if dialog_open {
+                modal.set(None);
+            }
+            if active_group.with_untracked(|g| *g == group) {
+                active_group.set(renamed.clone().unwrap_or_default());
+                cursor.set(String::new());
+                previous.set(Vec::new());
+            }
+            let kept = outcome.map(|change| change.read_only).unwrap_or(0);
+            let done = if renamed.is_some() {
+                "Groups updated."
+            } else {
+                "Group removed."
+            };
+            show_toast(
+                match kept {
+                    0 => done.to_owned(),
+                    1 => format!("{done} 1 contact in a read-only book keeps it."),
+                    n => format!("{done} {n} contacts in read-only books keep it."),
+                },
+                None,
+            );
+        });
+    };
 
     // Single-key keyboard shortcuts (outside inputs/editors/dialogs).
     crate::ui::listen(&window(), "keydown", false, move |ev| {
@@ -806,6 +930,7 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
         action_group.set(gname.clone());
         dialog_input.set(gname);
         error.set(String::new());
+        group_error.set(String::new());
         modal.set(Some(kind));
     });
 
@@ -815,40 +940,19 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
         let token = csrf();
         spawn_local(async move {
             let result = match (editing, &current) {
-                (true, Some(d)) if target_book == d.collection_id || target_book.is_empty() => {
+                (true, Some(d)) => {
+                    let mut body = json!({ "data": data });
+                    if !target_book.is_empty() && target_book != d.collection_id {
+                        body["targetCollectionId"] = json!(target_book);
+                    }
                     send::<Item>(
                         &format!("{BASE}/{}/items/{}", d.collection_id, d.href),
                         "PUT",
-                        Some(json!({ "data": data })),
+                        Some(body),
                         &token,
                         Some(etag(&d.id, d.revision)),
                     )
                     .await
-                }
-                (true, Some(d)) => {
-                    // Move to another address book: create in target, then remove original.
-                    match send::<Item>(
-                        &format!("{BASE}/{target_book}/items"),
-                        "POST",
-                        Some(json!({ "data": data })),
-                        &token,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(created) => {
-                            let _ = send::<Value>(
-                                &format!("{BASE}/{}/items/{}", d.collection_id, d.href),
-                                "DELETE",
-                                None,
-                                &token,
-                                Some(etag(&d.id, d.revision)),
-                            )
-                            .await;
-                            Ok(created)
-                        }
-                        Err(e) => Err(e),
-                    }
                 }
                 _ => {
                     send::<Item>(
@@ -1000,6 +1104,12 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
             pim=pim
         >
             {move || (!error.get().is_empty()).then(|| view! { <p role="alert" class="error">{error.get()}</p> })}
+            {move || (!overview_error.get().is_empty()).then(|| view! {
+                <p role="alert" class="error">
+                    {overview_error.get()}
+                    <button type="button" class="text-button" on:click=move |_| pim.refresh()>"Refresh"</button>
+                </p>
+            })}
             {move || if scope.get() == ContactScope::Merge {
                 view! {
                     <MergeView
@@ -1019,8 +1129,9 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                     <ContactsList
                         title=title
                         rows=visible_rows
+                        match_count=match_count
                         books=books
-                        loading=loading
+                        loading=list_loading
                         sort=sort
                         name_order=name_order
                         view_mode=view_mode
@@ -1086,15 +1197,15 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                         })
                         on_refresh=Callback::new(move |()| pim.refresh())
                     />
-                    {move || (!previous.with(Vec::is_empty) || !next.with(String::is_empty)).then(|| view! {
+                    {move || (!previous.with(Vec::is_empty) || !next_cursor.with(String::is_empty)).then(|| view! {
                         <div class="pagination">
                             <button type="button" class="text-button" disabled=move || previous.with(Vec::is_empty) on:click=move |_| {
                                 cursor.set(previous.with_untracked(|p| p.last().cloned()).unwrap_or_default());
                                 previous.update(|p| { p.pop(); });
                             }>"Previous"</button>
-                            <button type="button" class="text-button" disabled=move || next.with(String::is_empty) on:click=move |_| {
+                            <button type="button" class="text-button" disabled=move || next_cursor.with(String::is_empty) on:click=move |_| {
                                 previous.update(|p| p.push(cursor.get_untracked()));
-                                cursor.set(next.get_untracked());
+                                cursor.set(next_cursor.get_untracked());
                             }>"Next"</button>
                         </div>
                     })}
@@ -1290,24 +1401,24 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                                 show_toast(format!("Group \"{name}\" ready. Assign contacts to keep it."), None);
                                 return;
                             }
+                            if kind == "renameGroup" {
+                                let old = action_group.get_untracked();
+                                if name == old {
+                                    modal.set(None);
+                                } else {
+                                    update_group(old, Some(name));
+                                }
+                                return;
+                            }
                             let writable_ids: HashSet<String> = books.with_untracked(|bs| {
                                 bs.iter().filter(|b| b.role != "read").map(|b| b.id.clone()).collect()
                             });
-                            let targets: Vec<Item> = if kind == "bulkGroup" {
-                                let ids = checked.get_untracked();
-                                visible_rows.get_untracked().into_iter().filter(|r| ids.contains(&r.id) && writable_ids.contains(&r.collection_id)).collect()
-                            } else {
-                                let old = action_group.get_untracked();
-                                all_people.get_untracked().into_iter().filter(|r| writable_ids.contains(&r.collection_id) && contact_groups(&r.data).contains(&old)).collect()
-                            };
-                            let old_group = action_group.get_untracked();
+                            let ids = checked.get_untracked();
+                            let targets: Vec<Item> = visible_rows.get_untracked().into_iter().filter(|r| ids.contains(&r.id) && writable_ids.contains(&r.collection_id)).collect();
                             let token = csrf();
                             run(Box::pin(async move {
                                 for item in targets {
                                     let mut grps = contact_groups(&item.data);
-                                    if kind == "renameGroup" {
-                                        grps.retain(|g| g != &old_group);
-                                    }
                                     if !grps.contains(&name) {
                                         grps.push(name.clone());
                                     }
@@ -1321,12 +1432,7 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                                         Some(etag(&item.id, item.revision)),
                                     ).await.map_err(|e| e.message)?;
                                 }
-                                if kind == "renameGroup" && active_group.get_untracked() == old_group {
-                                    active_group.set(name.clone());
-                                }
-                                if kind == "bulkGroup" {
-                                    checked.set(HashSet::new());
-                                }
+                                checked.set(HashSet::new());
                                 show_toast("Groups updated.".into(), None);
                                 Ok(())
                             }));
@@ -1341,6 +1447,9 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                                     on:input=move |e| dialog_input.set(event_target_value(&e))
                                 />
                             </label>
+                            {(kind == "renameGroup").then(|| view! {
+                                {move || (!group_error.get().is_empty()).then(|| view! { <p role="alert" class="error">{group_error.get()}</p> })}
+                            })}
                             {(kind == "bulkGroup").then(|| {
                                 let existing = groups.get_untracked();
                                 (!existing.is_empty()).then(|| view! {
@@ -1369,29 +1478,12 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                 view! {
                     <Dialog title=format!("Remove group {g}?") on_close=Callback::new(move |_| modal.set(None))>
                         <p>{format!("Remove \"{g_msg}\" from all contacts in your writable address books? The contacts themselves are kept.")}</p>
+                        {move || (!group_error.get().is_empty()).then(|| view! { <p role="alert" class="error">{group_error.get()}</p> })}
                         <div class="dialog-actions">
                             <button type="button" class="text-button" on:click=move |_| modal.set(None)>"Cancel"</button>
                             <button type="button" class="danger-button" disabled=move || busy.get() on:click=move |_| {
-                                let target_g = action_group.get_untracked();
-                                let writable_ids: HashSet<String> = books.with_untracked(|bs| {
-                                    bs.iter().filter(|b| b.role != "read").map(|b| b.id.clone()).collect()
-                                });
-                                let targets: Vec<Item> = all_people.get_untracked().into_iter().filter(|r| writable_ids.contains(&r.collection_id) && contact_groups(&r.data).contains(&target_g)).collect();
-                                let token = csrf();
-                                run(Box::pin(async move {
-                                    for item in targets {
-                                        let next_g: Vec<String> = contact_groups(&item.data).into_iter().filter(|x| x != &target_g).collect();
-                                        let mut data = item.data.clone();
-                                        data["groups"] = json!(next_g);
-                                        send::<Item>(&format!("{BASE}/{}/items/{}", item.collection_id, item.href), "PUT", Some(json!({ "data": data })), &token, Some(etag(&item.id, item.revision))).await.map_err(|e| e.message)?;
-                                    }
-                                    if active_group.get_untracked() == target_g {
-                                        active_group.set(String::new());
-                                    }
-                                    show_toast("Group removed.".into(), None);
-                                    Ok(())
-                                }));
-                            }>"Remove group"</button>
+                                update_group(action_group.get_untracked(), None);
+                            }>{move || if busy.get() { "Removing\u{2026}" } else { "Remove group" }}</button>
                         </div>
                     </Dialog>
                 }
@@ -1423,8 +1515,7 @@ pub fn Contacts(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                                 let token = csrf();
                                 run(Box::pin(async move {
                                     for item in targets {
-                                        send::<Item>(&format!("{BASE}/{target}/items"), "POST", Some(json!({ "data": item.data })), &token, None).await.map_err(|e| e.message)?;
-                                        send::<Value>(&format!("{BASE}/{}/items/{}", item.collection_id, item.href), "DELETE", None, &token, Some(etag(&item.id, item.revision))).await.map_err(|e| e.message)?;
+                                        send::<Item>(&format!("{BASE}/{}/items/{}", item.collection_id, item.href), "PUT", Some(json!({ "targetCollectionId": target })), &token, Some(etag(&item.id, item.revision))).await.map_err(|e| e.message)?;
                                     }
                                     checked.set(HashSet::new());
                                     selected.set(None);

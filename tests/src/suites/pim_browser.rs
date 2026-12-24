@@ -12,8 +12,180 @@ use std::time::Duration;
 
 pub const SUITE: Suite = Suite {
     name: "pim-browser",
-    cases: &[case!(contacts_and_calendar_journey, 180)],
+    cases: &[
+        case!(contacts_and_calendar_journey, 180),
+        case!(agenda_task_occurrence, 90),
+        case!(edit_before_event_detail, 90),
+    ],
 };
+
+/// Creates a calendar and opens the Agenda from 2026-11-09, signed in as the administrator.
+async fn agenda_page(t: &Ctx, name: &str) -> Result<(Session, String, BrowserContext, Page)> {
+    let base = t.fixture().await?.base.clone();
+    let session = login(&base).await?;
+    let calendar = session
+        .post("/api/v1/calendar/calendars", &json!({"name": name}))
+        .await?
+        .expect(201)?
+        .json()?;
+    let id = calendar["id"].as_str().context("calendar id")?.to_owned();
+    let context = Browser::shared()
+        .await?
+        .new_context(ContextOptions::sized(1440, 950))
+        .await?;
+    let page = context.new_page().await?;
+    page.goto(&format!("{base}/calendar?date=2026-11-09&view=agenda"))
+        .await?;
+    page.get_by_label("Username").fill("admin").await?;
+    page.get_by_label("Password").fill(PASSWORD).await?;
+    page.get_by_role("button", "Sign in").click().await?;
+    page.get_by_role("radiogroup", "Calendar view")
+        .wait_for()
+        .await?;
+    Ok((session, id, context, page))
+}
+
+/// An Agenda checkbox completes and reopens one occurrence of a repeating task.
+pub async fn agenda_task_occurrence(t: &Ctx) -> Result<()> {
+    let (session, calendar, context, page) = agenda_page(t, "Occurrence tasks").await?;
+    let title = format!("Water plants {}", &uuid()[..6]);
+    let task = session
+        .post(
+            "/api/v1/tasks/items",
+            &json!({"collectionId": calendar, "data": {
+                "title": title, "start": "2026-11-10T08:00", "due": "2026-11-10T09:00", "timezone": "UTC",
+                "allDay": false, "recurrence": "FREQ=DAILY;COUNT=3", "description": "Two cans",
+            }}),
+        )
+        .await?
+        .expect(201)?
+        .json()?;
+    let path = format!(
+        "/api/v1/tasks/items/{}",
+        task["id"].as_str().context("task id")?
+    );
+    let statuses = async || -> Result<Vec<Value>> {
+        let list = session
+            .get_json(&format!(
+                "{path}/occurrences?from=2026-11-09&to=2026-11-20&timezone=UTC"
+            ))
+            .await?;
+        Ok(list["items"]
+            .as_array()
+            .context("occurrences")?
+            .iter()
+            .map(|o| o["status"].clone())
+            .collect())
+    };
+    let complete = page.get_by_role("button", format!("Complete task {title}"));
+    let reopen = page.get_by_role("button", format!("Reopen task {title}"));
+
+    complete.first().wait_for().await?;
+    assert_eq!(complete.count().await?, 3);
+    complete.nth(1).click().await?;
+    reopen.wait_for().await?;
+    assert_eq!(complete.count().await?, 2);
+    assert_eq!(
+        statuses().await?,
+        ["NEEDS-ACTION", "COMPLETED", "NEEDS-ACTION"]
+    );
+    let saved = session.get_json(&path).await?;
+    assert_eq!(saved["data"]["status"], "NEEDS-ACTION");
+    assert_eq!(saved["data"]["recurrence"], "FREQ=DAILY;COUNT=3");
+    assert_eq!(saved["data"]["description"], "Two cans");
+
+    page.reload().await?;
+    reopen.wait_for().await?;
+    assert_eq!(complete.count().await?, 2);
+    // The changed occurrence no longer carries the rule; reopening must still target it alone.
+    complete.first().click().await?;
+    reopen.nth(1).wait_for().await?;
+    reopen.nth(1).click().await?;
+    complete.nth(1).wait_for().await?;
+    assert_eq!(
+        statuses().await?,
+        ["COMPLETED", "NEEDS-ACTION", "NEEDS-ACTION"]
+    );
+    context.close().await
+}
+
+/// Edit pressed before the event's detail arrives opens once it does; closing cancels it.
+pub async fn edit_before_event_detail(t: &Ctx) -> Result<()> {
+    let (session, calendar, context, page) = agenda_page(t, "Slow details").await?;
+    let title = format!("Slow review {}", &uuid()[..6]);
+    session
+        .post(
+            &format!("/api/v1/calendar/calendars/{calendar}/items"),
+            &json!({"data": {
+                "title": title, "start": "2026-11-10T09:00", "end": "2026-11-10T10:00",
+                "timezone": "UTC", "allDay": false, "recurrence": "FREQ=DAILY;COUNT=3",
+                "attendees": [], "reminderMinutes": null,
+            }}),
+        )
+        .await?
+        .expect(201)?;
+    let event = page
+        .get_by_role("button", regex(&regex::escape(&title)))
+        .first();
+    event.wait_for().await?;
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(AtomicUsize::new(0));
+    {
+        let (gate, held) = (gate.clone(), held.clone());
+        page.route(
+            format!("**/api/v1/calendar/calendars/{calendar}/items/*"),
+            None,
+            move |route| {
+                let (gate, held) = (gate.clone(), held.clone());
+                async move {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    gate.acquire().await.expect("open gate").forget();
+                    route.continue_().await
+                }
+            },
+        )
+        .await?;
+    }
+    let waiting = async |count: usize| {
+        eventually(Duration::from_secs(10), "held event detail", || async {
+            Ok((held.load(Ordering::SeqCst) >= count).then_some(()))
+        })
+        .await
+    };
+    let loading = page.get_by_text("Loading event…");
+    let choice = page.get_by_role("dialog", "Edit repeating event");
+
+    event.click().await?;
+    waiting(1).await?;
+    page.get_by_role("button", "Edit event").click().await?;
+    loading.wait_for().await?;
+    // Closing the event drops the request, so its late detail opens nothing.
+    page.get_by_role("button", "Close event details")
+        .click()
+        .await?;
+    gate.add_permits(1);
+
+    event.click().await?;
+    waiting(2).await?;
+    page.get_by_role("button", "Edit event").click().await?;
+    loading.wait_for().await?;
+    assert_eq!(choice.count().await?, 0);
+    // Enough for any later refresh of the same event too.
+    gate.add_permits(100);
+    choice.wait_for().await?;
+    choice
+        .get_by_role("button", "This event only")
+        .click()
+        .await?;
+    let editor = page.locator("[data-editor-pane]");
+    assert_eq!(editor.get_by_label("Title").input_value().await?, title);
+    assert_eq!(
+        editor.get_by_label("Starts").input_value().await?,
+        "2026-11-10"
+    );
+    context.close().await
+}
 
 /// Initiates native dragging on `source` before scrolling `target_child`'s parent into view.
 async fn drag_to_parent(source: &Locator, target_child: &Locator) -> Result<()> {

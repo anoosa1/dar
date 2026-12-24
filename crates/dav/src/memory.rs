@@ -466,12 +466,7 @@ impl PimBackend for MemoryPim {
             .unwrap_or_default())
     }
 
-    fn list(
-        &self,
-        session: &str,
-        collection_id: &str,
-        _metadata_only: bool,
-    ) -> DavResult<Vec<Resource>> {
+    fn list(&self, session: &str, collection_id: &str) -> DavResult<Vec<Resource>> {
         let user = self.user(session)?;
         let all = self.collections.lock().unwrap();
         let (_, items) = all
@@ -479,6 +474,22 @@ impl PimBackend for MemoryPim {
             .and_then(|c| c.iter().find(|(c, _)| c.id == collection_id))
             .ok_or(DavError::not_found())?;
         Ok(items.values().cloned().collect())
+    }
+
+    fn find(
+        &self,
+        session: &str,
+        collection_id: &str,
+        href: &str,
+        _write: bool,
+    ) -> DavResult<Option<Resource>> {
+        let user = self.user(session)?;
+        let all = self.collections.lock().unwrap();
+        let (_, items) = all
+            .get(&user)
+            .and_then(|c| c.iter().find(|(c, _)| c.id == collection_id))
+            .ok_or(DavError::not_found())?;
+        Ok(items.get(href).cloned())
     }
 
     fn put(

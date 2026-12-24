@@ -22,9 +22,17 @@ pub struct Hit {
     pub thumbnail: String,
 }
 
+/// Rows a search looks at in all, and the rows each section may still look at after others
+/// spent those, so a large Files library cannot leave Contacts unsearched.
+const SHARED_ROWS: u32 = 20_000;
+const SECTION_ROWS: u32 = 2_000;
+
 pub struct Search {
     q: String,
-    remaining: i64,
+    shared: u32,
+    section: &'static str,
+    /// What sections used of their own rows.
+    used: HashMap<&'static str, u32>,
     pub truncated: bool,
     order: Vec<&'static str>,
     groups: HashMap<&'static str, Vec<Value>>,
@@ -39,7 +47,9 @@ impl Search {
                 .to_lowercase()
                 .trim()
                 .to_owned(),
-            remaining: 20000,
+            shared: SHARED_ROWS,
+            section: "",
+            used: HashMap::new(),
             truncated: false,
             order: Vec::new(),
             groups: HashMap::new(),
@@ -48,18 +58,23 @@ impl Search {
     pub fn query(&self) -> &str {
         &self.q
     }
-    /// One more row looked at; false once the budget is spent.
-    pub fn visit(&mut self) -> bool {
-        let left = self.remaining;
-        self.remaining -= 1;
-        if left <= 0 {
-            self.truncated = true;
-            return false;
-        }
-        true
+    /// The rows that follow belong to `name`; a section can be returned to.
+    fn section(&mut self, name: &'static str) {
+        self.section = name;
     }
-    pub fn spent(&self) -> bool {
-        self.remaining <= 0
+    /// One more row looked at; false once the shared rows and the section's own are spent.
+    pub fn visit(&mut self) -> bool {
+        if self.shared > 0 {
+            self.shared -= 1;
+            return true;
+        }
+        let used = self.used.entry(self.section).or_default();
+        if *used < SECTION_ROWS {
+            *used += 1;
+            return true;
+        }
+        self.truncated = true;
+        false
     }
     pub fn matches(&self, value: &str) -> bool {
         value
@@ -237,12 +252,14 @@ pub fn global_search(
             );
         }
     };
+    s.section("files");
     for entry in ctx.db.file_entries().owner_id().filter(user_id) {
         if !s.visit() {
             break;
         }
         file(&mut s, &entry);
     }
+    s.section("shared files");
     let mut folders: Vec<String> = Vec::new();
     for grant in ctx.db.grants().user_id().filter(user_id) {
         if !s.visit() {
@@ -257,7 +274,7 @@ pub fn global_search(
     }
     let mut walked: HashSet<String> = HashSet::new();
     let mut i = 0;
-    while i < folders.len() {
+    'folders: while i < folders.len() {
         let id = folders[i].clone();
         i += 1;
         if !walked.insert(id.clone()) {
@@ -274,15 +291,12 @@ pub fn global_search(
             .filter(crate::bounds(&window))
         {
             if !s.visit() {
-                break;
+                break 'folders;
             }
             file(&mut s, &entry);
             if entry.kind == "folder" && !entry.trashed && can_read(&entry) {
                 folders.push(entry.id);
             }
-        }
-        if s.spent() {
-            break;
         }
     }
     let collections =
@@ -292,6 +306,11 @@ pub fn global_search(
         if kind == "notes" {
             continue;
         }
+        s.section(if kind == "contacts" {
+            "contacts"
+        } else {
+            "calendar"
+        });
         let cid = collection["id"].as_str().unwrap_or_default().to_owned();
         let cname = collection["name"].as_str().unwrap_or_default().to_owned();
         for r in ctx.db.pim_resources().collection_id().filter(&cid) {
@@ -349,10 +368,8 @@ pub fn global_search(
             };
             s.add(group, hit(&r.id, &title, &cname, &href));
         }
-        if s.spent() {
-            break;
-        }
     }
+    s.section("installed apps");
     for app in ctx.db.installed_apps().iter() {
         let data: Value = serde_json::from_str(&app.document).unwrap_or(json!({}));
         if !app_enabled(ctx, &app.id) {
@@ -394,6 +411,7 @@ pub fn global_search(
         }
     }
     if app_enabled(ctx, "agent") {
+        s.section("agent");
         for r in ctx.db.agent_projects().owner_id().filter(user_id) {
             if !s.visit() {
                 break;
@@ -428,16 +446,20 @@ pub fn global_search(
         }
     }
     if app_enabled(ctx, "news") {
+        s.section("news");
         crate::news::news_search(ctx, user_id, &mut s);
     }
     if app_enabled(ctx, "mail") {
+        s.section("mail");
         crate::mail::mail_search(ctx, user_id, &mut s);
     }
     if app_enabled(ctx, "photos") {
+        s.section("photos");
         crate::photos::photos_search(ctx, user_id, &mut s);
     }
     for app in ["videos", "audio"] {
         if app_enabled(ctx, app) {
+            s.section(app);
             crate::media::media_search(ctx, user_id, app, &mut s);
         }
     }
@@ -445,6 +467,7 @@ pub fn global_search(
         s.truncated = true;
     }
     if app_enabled(ctx, "prayers") {
+        s.section("prayers");
         let owner_key = serde_json::to_string(&["org.dar.prayer-times", user_id]).expect("key");
         for r in ctx.db.app_data().owner_key().filter(&owner_key) {
             if !s.visit() {
@@ -478,6 +501,7 @@ pub fn global_search(
         }
     }
     if app_enabled(ctx, "torrents") {
+        s.section("torrents");
         for t in ctx.db.torrents().owner_id().filter(user_id) {
             if !s.visit() {
                 break;
@@ -600,4 +624,141 @@ pub fn service_global_search(
         };
         global_search(tx, &user.id, &query, &is_note)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn visits(s: &mut Search, section: &'static str, rows: u32) -> u32 {
+        s.section(section);
+        (0..rows).take_while(|_| s.visit()).count() as u32
+    }
+
+    #[test]
+    fn a_large_section_leaves_rows_for_the_others() {
+        let mut s = Search::new("plan");
+        assert_eq!(visits(&mut s, "files", 100_000), SHARED_ROWS + SECTION_ROWS);
+        assert!(s.truncated);
+        assert_eq!(visits(&mut s, "contacts", 500), 500);
+        assert_eq!(visits(&mut s, "calendar", 100_000), SECTION_ROWS);
+        // Returning to a section gives it no new rows.
+        assert_eq!(visits(&mut s, "contacts", 100_000), SECTION_ROWS - 500);
+        assert_eq!(visits(&mut s, "files", 1), 0);
+        let result = s.result();
+        assert_eq!(result, json!({ "items": [], "truncated": true }));
+    }
+
+    #[test]
+    fn a_search_that_reads_every_row_is_complete() {
+        let mut s = Search::new("plan");
+        assert_eq!(visits(&mut s, "files", SHARED_ROWS), SHARED_ROWS);
+        assert_eq!(visits(&mut s, "contacts", SECTION_ROWS), SECTION_ROWS);
+        assert!(!s.truncated);
+    }
+
+    #[test]
+    fn contacts_are_found_behind_more_files_than_a_search_reads() {
+        use crate::tests::{call, setup, tx};
+        const USER: &str = "11111111-1111-4111-8111-111111111111";
+        const SESSION: &str = "22222222-2222-4222-8222-222222222222";
+        let test = setup();
+        tx(&test, |ctx| {
+            crate::auth::service_create_account(
+                ctx,
+                USER.into(),
+                "amina".into(),
+                "Amina".into(),
+                "verifier".into(),
+                true,
+            )?;
+            crate::auth::service_create_session(
+                ctx,
+                SESSION.into(),
+                USER.into(),
+                "digest".into(),
+                "csrf".into(),
+                crate::now(ctx) + 3_600_000.0,
+                "verifier".into(),
+            )?;
+            for i in 0..=SHARED_ROWS + SECTION_ROWS {
+                let name = format!("{i}.bin");
+                ctx.db.file_entries().insert(FileEntry {
+                    id: format!("file-{i}"),
+                    owner_id: USER.into(),
+                    parent_id: String::new(),
+                    list_key: crate::files::key(USER, "", &name),
+                    name,
+                    kind: "file".into(),
+                    blob_id: String::new(),
+                    size: 0.0,
+                    media_type: "application/octet-stream".into(),
+                    revision: 1,
+                    modified_at: 0.0,
+                    trashed: false,
+                    favorite: false,
+                });
+            }
+            ctx.db.pim_collections().insert(PimCollection {
+                id: "book".into(),
+                owner_id: USER.into(),
+                kind: "contacts".into(),
+                name: "People".into(),
+                color: "#1e66f5".into(),
+                revision: 1,
+                modified_at: 0.0,
+            });
+            ctx.db.pim_resources().insert(PimResource {
+                id: "card".into(),
+                collection_id: "book".into(),
+                href: "card.vcf".into(),
+                href_key: "book/card.vcf".into(),
+                uid: "card".into(),
+                uid_key: "book/card".into(),
+                content: String::new(),
+                projection: json!({ "displayName": "Dolphin Trainer" }).to_string(),
+                revision: 1,
+                modified_at: 0.0,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let search = |query: &str| {
+            call(&test, |ctx| {
+                service_global_search(ctx, SESSION.into(), query.into())
+            })
+            .unwrap()
+        };
+        let found = search("dolphin");
+        assert_eq!(found["items"][0]["title"], "Dolphin Trainer");
+        assert_eq!(found["truncated"], true);
+        assert_eq!(
+            search("nowhere"),
+            json!({ "items": [], "truncated": true }),
+            "an empty answer says it is partial"
+        );
+
+        // The notes lookup of a search reads; only opening Notes creates its folder.
+        let notes = |operation: &str| {
+            call(&test, |ctx| {
+                crate::folders::service_notes(ctx, SESSION.into(), operation.into())
+            })
+            .unwrap()
+        };
+        let folders = || {
+            tx(&test, |ctx| {
+                Ok(ctx
+                    .db
+                    .file_entries()
+                    .iter()
+                    .filter(|e| e.kind == "folder")
+                    .count())
+            })
+            .unwrap()
+        };
+        assert_eq!(notes("search"), json!({ "files": [], "truncated": false }));
+        assert_eq!(folders(), 0);
+        assert_eq!(notes("library")["path"], "docs/notes");
+        assert_eq!(folders(), 2);
+    }
 }

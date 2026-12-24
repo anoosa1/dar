@@ -512,6 +512,8 @@ pub fn WorkspaceAccount(
                 node_ref=trigger
                 class="user-avatar-trigger"
                 aria-label="Open account menu"
+                aria-description="On phones, this menu also lets you switch apps."
+                title=if is_mobile_viewport() { "Apps and account" } else { "Open account menu" }
                 aria-haspopup="menu"
                 aria-controls=move || menu_id_sv.get_value()
                 aria-expanded=move || (open_desktop.get() || open_mobile.get()).to_string()
@@ -1000,6 +1002,16 @@ struct SearchResults {
     truncated: bool,
 }
 
+/// The palette's status line for an answered search.
+fn found_status(found: &SearchResults) -> &'static str {
+    match (found.items.is_empty(), found.truncated) {
+        (true, true) => "No matches found, but not everything could be searched.",
+        (true, false) => "No matches across your apps.",
+        (false, true) => "Showing the first matches. Refine your search for more.",
+        (false, false) => "",
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Recent {
     queries: Vec<String>,
@@ -1320,12 +1332,8 @@ fn Spotlight(account: String, on_close: Callback<()>) -> impl IntoView {
             "Searching all apps…"
         } else if !error.with(String::is_empty) {
             "Search could not be completed."
-        } else if result.with(|r| r.items.is_empty()) {
-            "No matches across your apps."
-        } else if result.with(|r| r.truncated) {
-            "Showing the first matches. Refine your search for more."
         } else {
-            ""
+            result.with(found_status)
         }
     };
     let focus_input = move || {
@@ -1479,5 +1487,34 @@ fn Highlight(text: String, query: String) -> impl IntoView {
             let end = index + needle.len();
             view! { {text[..index].to_owned()}<mark>{text[index..end].to_owned()}</mark>{text[end..].to_owned()} }.into_any()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_incomplete_search_never_claims_there_are_no_matches() {
+        let status = |document: &str| {
+            found_status(&serde_json::from_str::<SearchResults>(document).expect("results"))
+        };
+        assert_eq!(
+            status(r#"{"items":[],"truncated":false}"#),
+            "No matches across your apps."
+        );
+        assert_eq!(
+            status(r#"{"items":[],"truncated":true}"#),
+            "No matches found, but not everything could be searched."
+        );
+        let item = r#"{"id":"a","group":"Files","title":"A","detail":"File","href":"/"}"#;
+        assert_eq!(
+            status(&format!(r#"{{"items":[{item}],"truncated":false}}"#)),
+            ""
+        );
+        assert!(
+            status(&format!(r#"{{"items":[{item}],"truncated":true}}"#))
+                .starts_with("Showing the first matches.")
+        );
     }
 }

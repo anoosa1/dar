@@ -104,6 +104,58 @@ fn account_with_password(test: &TestContext, scope: &str) -> String {
     auth["sessionId"].as_str().unwrap().to_owned()
 }
 
+#[test]
+fn only_progressing_uploads_survive_the_original_expiry() {
+    let test = setup();
+    let session = account_with_password(&test, "v2 files:read files:write");
+    let start = tx(&test, |ctx| Ok(crate::now(ctx) as i64)).unwrap();
+    let at_minute = |minutes: i64| {
+        test.clock
+            .set(spacetimedb::Timestamp::from_micros_since_unix_epoch(
+                (start + minutes * 60_000) * 1000,
+            ));
+    };
+    let active = "44444444-4444-4444-8444-444444444444";
+    let idle = "66666666-6666-4666-8666-666666666666";
+    for id in [active, idle] {
+        call(&test, |ctx| {
+            service_begin_upload(
+                ctx,
+                session.clone(),
+                id.into(),
+                id.into(),
+                String::new(),
+                format!("{id}.txt"),
+                5.0,
+                "text/plain".into(),
+                0,
+            )
+        })
+        .unwrap();
+    }
+    at_minute(30);
+    let updated = call(&test, |ctx| {
+        service_upload(ctx, session.clone(), active.into())
+    })
+    .unwrap();
+    let deadline = start + 90 * 60_000;
+    assert_eq!(updated["expiresAt"].as_f64(), Some(deadline as f64));
+    assert_eq!(updated["expiresKey"], format!("{deadline:016}"));
+    at_minute(72);
+    assert!(
+        call(&test, |ctx| service_upload(
+            ctx,
+            session.clone(),
+            idle.into()
+        ))
+        .is_err()
+    );
+    tx(&test, |ctx| {
+        service_finish_upload(ctx, session.clone(), active.into(), BLOB.into(), 0.0)
+    })
+    .unwrap();
+}
+
 fn dav_call(
     test: &TestContext,
     session: &str,

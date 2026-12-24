@@ -1,5 +1,6 @@
 //! Notes extras: Random note, importing a Logseq graph from Notes settings, ` ```base ` blocks
-//! (Obsidian Bases) rendered with the query engine, and global search by `#tag` and alias.
+//! (Obsidian Bases) rendered with the query engine, global search by `#tag` and alias, and titles
+//! of notes without a heading.
 
 use dar_acceptance::prelude::*;
 use dar_acceptance::session::Upload;
@@ -12,6 +13,7 @@ pub const SUITE: Suite = Suite {
         case!(random_note_and_base_blocks, 120),
         case!(logseq_import, 120),
         case!(tag_and_alias_search, 90),
+        case!(titles_follow_file_names, 60),
     ],
 };
 
@@ -367,5 +369,58 @@ pub async fn tag_and_alias_search(t: &Ctx) -> Result<()> {
 
     let failures = failures.lock().unwrap().clone();
     assert!(failures.is_empty(), "page errors: {failures:?}");
+    Ok(())
+}
+
+/// A note without a heading is titled by its file name: after a rename, and when another note
+/// holds the same content.
+pub async fn titles_follow_file_names(t: &Ctx) -> Result<()> {
+    let base = t.fixture().await?.base.clone();
+    let admin = login(&base).await?;
+    let root = notes_root(&admin).await?;
+    let tag = &uuid()[..6];
+    let text = format!("Only prose here. #plain{tag}\n");
+    let first = note(&admin, &root, &format!("Alpha {tag}.md"), &text).await?;
+    let copy = note(&admin, &root, &format!("Copy {tag}.md"), &text).await?;
+    let titles = async |path: &str, list: &str| -> Result<Vec<String>> {
+        let found = admin.get_json(path).await?;
+        let rows = found[list].as_array().context("rows")?;
+        [&first, &copy]
+            .into_iter()
+            .map(|id| {
+                rows.iter()
+                    .find(|row| row["id"] == id.as_str())
+                    .and_then(|row| row["title"].as_str())
+                    .map(str::to_owned)
+                    .context("title")
+            })
+            .collect()
+    };
+    let search = format!("/api/v1/search?q=%23plain{tag}");
+    let places = [
+        ("/api/v1/notes/library", "notes"),
+        ("/api/v1/notes/graph", "nodes"),
+        (search.as_str(), "items"),
+    ];
+    for (path, list) in places {
+        assert_eq!(
+            titles(path, list).await?,
+            [format!("Alpha {tag}"), format!("Copy {tag}")],
+            "{path}"
+        );
+    }
+    let db = admin.connect().await?;
+    reducer(|done| {
+        db.reducers
+            .rename_entry_then(first.clone(), format!("Beta {tag}.md"), 1, done)
+    })
+    .await?;
+    for (path, list) in places {
+        assert_eq!(
+            titles(path, list).await?,
+            [format!("Beta {tag}"), format!("Copy {tag}")],
+            "{path}"
+        );
+    }
     Ok(())
 }

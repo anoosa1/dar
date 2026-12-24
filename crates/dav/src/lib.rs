@@ -16,7 +16,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use base64::Engine as _;
@@ -155,6 +155,43 @@ impl Request {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether the entity-tag list in header `name` covers the target, whose tag is `tag` (`None`
+/// when nothing is there, which even `*` does not cover). `None` when the header was not sent.
+/// `If-None-Match` compares weakly, `If-Match` strongly (RFC 9110 §8.8.3.2).
+fn covers(headers: &HeaderMap, name: HeaderName, tag: Option<&str>) -> Option<bool> {
+    if !headers.contains_key(&name) {
+        return None;
+    }
+    let weak = name == header::IF_NONE_MATCH;
+    Some(tag.is_some_and(|tag| {
+        headers
+            .get_all(&name)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .any(|t| t == "*" || t == tag || (weak && t.strip_prefix("W/") == Some(tag)))
+    }))
+}
+
+/// `If-Match` against the target's tag, or `None` when it does not exist: a stale save must not
+/// bring back what was deleted.
+fn check_if_match(headers: &HeaderMap, tag: Option<&str>) -> DavResult<()> {
+    if covers(headers, header::IF_MATCH, tag) == Some(false) {
+        return Err(DavError::new(412, "revisionConflict"));
+    }
+    Ok(())
+}
+
+/// Both entity-tag preconditions of a request that creates or replaces its target.
+fn check_write(headers: &HeaderMap, tag: Option<&str>) -> DavResult<()> {
+    check_if_match(headers, tag)?;
+    if covers(headers, header::IF_NONE_MATCH, tag) == Some(true) {
+        return Err(DavError::new(412, "revisionConflict"));
+    }
+    Ok(())
 }
 
 pub fn digest_token(secret: &str) -> String {

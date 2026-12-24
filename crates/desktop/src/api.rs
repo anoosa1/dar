@@ -339,11 +339,49 @@ impl Tree {
         bail!("Files changed during scan")
     }
 
-    fn insert(&mut self, v: &Value) -> Result<()> {
+    fn insert(&mut self, v: &Value) -> Result<&Entry> {
         let e: Entry = serde_json::from_value(v.clone())?;
         e.validate()?;
         self.deleted.remove(&e.id);
-        self.entries.insert(e.id.clone(), e);
+        Ok(self.entries.entry(e.id.clone()).insert_entry(e).into_mut())
+    }
+
+    fn apply_changes(&mut self, changes: &[Value]) -> Result<()> {
+        // Build the index only once a deletion needs it. A move can change the
+        // parent again later in this page, so recheck membership before removal.
+        let mut children: Option<BTreeMap<String, Vec<String>>> = None;
+        for change in changes {
+            if change["action"] != "trashed" {
+                let entry = self.insert(&change["entry"])?;
+                if let Some(index) = &mut children {
+                    index
+                        .entry(entry.parent_id.clone())
+                        .or_default()
+                        .push(entry.id.clone());
+                }
+                continue;
+            }
+            let root = change["id"].as_str().context("missing trash id")?;
+            let index = children.get_or_insert_with(|| {
+                let mut map = BTreeMap::<_, Vec<_>>::new();
+                for entry in self.entries.values() {
+                    map.entry(entry.parent_id.clone())
+                        .or_default()
+                        .push(entry.id.clone());
+                }
+                map
+            });
+            let mut pending = vec![root.to_owned()];
+            while let Some(id) = pending.pop() {
+                if let Some(ids) = index.remove(&id) {
+                    pending.extend(ids.into_iter().filter(|child| {
+                        self.entries.get(child).is_some_and(|e| e.parent_id == id)
+                    }));
+                }
+                self.entries.remove(&id);
+                self.deleted.insert(id);
+            }
+        }
         Ok(())
     }
 
@@ -373,32 +411,40 @@ impl Tree {
             if page["reset"] == true {
                 return Ok(false);
             }
-            for change in page["items"].as_array().context("missing changes")? {
-                if change["action"] == "trashed" {
-                    let mut pending = vec![
-                        change["id"]
-                            .as_str()
-                            .context("missing trash id")?
-                            .to_owned(),
-                    ];
-                    while let Some(id) = pending.pop() {
-                        pending.extend(
-                            self.entries
-                                .values()
-                                .filter(|e| e.parent_id == id)
-                                .map(|e| e.id.clone()),
-                        );
-                        self.entries.remove(&id);
-                        self.deleted.insert(id);
-                    }
-                } else {
-                    self.insert(&change["entry"])?;
-                }
-            }
+            self.apply_changes(page["items"].as_array().context("missing changes")?)?;
             self.cursor = page["cursor"].as_str().context("missing cursor")?.into();
             if !page["more"].as_bool().context("missing feed marker")? {
                 return Ok(true);
             }
         }
     }
+}
+
+#[test]
+fn trash_replay_respects_moves_in_the_same_page() {
+    let folder = |id: &str, parent: &str| {
+        json!({"action":"updated", "entry": Entry {
+            id: id.into(), name: id.into(), parent_id: parent.into(),
+            kind: "folder".into(), ..Entry::default()
+        }})
+    };
+    let mut tree = Tree::default();
+    tree.apply_changes(&[
+        folder("first", ""),
+        folder("second", ""),
+        folder("moving", "second"),
+        folder("nested", "moving"),
+        folder("doomed", ""),
+        json!({"action":"trashed", "id":"first"}),
+        folder("moving", ""),
+        folder("doomed", "second"),
+        folder("child", "doomed"),
+        json!({"action":"trashed", "id":"second"}),
+    ])
+    .unwrap();
+    assert_eq!(tree.path("nested").unwrap(), "moving/nested");
+    assert_eq!(
+        tree.deleted.into_iter().collect::<Vec<_>>(),
+        ["child", "doomed", "first", "second"]
+    );
 }

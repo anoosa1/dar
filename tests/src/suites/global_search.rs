@@ -6,7 +6,10 @@ use dar_acceptance::session::Upload;
 
 pub const SUITE: Suite = Suite {
     name: "global-search",
-    cases: &[case!(spans_apps_scopes_and_bounds, 60)],
+    cases: &[
+        case!(spans_apps_scopes_and_bounds, 60),
+        case!(searching_creates_no_folders, 60),
+    ],
 };
 
 async fn search(session: &Session, query: &str) -> Result<Value> {
@@ -253,5 +256,44 @@ pub async fn spans_apps_scopes_and_bounds(t: &Ctx) -> Result<()> {
             .status,
         400
     );
+    Ok(())
+}
+
+/// Only opening Notes creates its folder; a search of an empty account leaves it empty.
+pub async fn searching_creates_no_folders(t: &Ctx) -> Result<()> {
+    let base = t.fixture().await?.base.clone();
+    let admin = login(&base).await?;
+    let name = format!("search-empty-{}", &uuid()[..6]);
+    admin
+        .post(
+            "/api/v1/auth/users",
+            &json!({"username": name, "displayName": "Empty account", "password": PASSWORD}),
+        )
+        .await?
+        .expect(201)?;
+    let empty = login_as(&base, &name, PASSWORD).await?;
+    for query in ["dolphin", "%23dolphin"] {
+        assert_eq!(
+            search(&empty, query).await?,
+            json!({"items": [], "truncated": false}),
+            "{query}"
+        );
+    }
+    assert_eq!(empty.connect().await?.db.my_files().count(), 0);
+    let library = empty.get_json("/api/v1/notes/library").await?;
+    // my_files lists one folder at a time. Opening Notes creates docs/notes.
+    let root = empty.connect().await?;
+    assert_eq!(root.db.my_files().count(), 1);
+    let docs = root.db.my_files().iter().next().context("docs folder")?;
+    assert_eq!(docs.name, "docs");
+    reducer(|done| {
+        root.reducers
+            .browse_then(docs.id, "files".into(), String::new(), String::new(), done)
+    })
+    .await?;
+    assert_eq!(root.db.my_files().count(), 1);
+    let notes = root.db.my_files().iter().next().context("notes folder")?;
+    assert_eq!(notes.name, "notes");
+    assert_eq!(library["rootId"], notes.id);
     Ok(())
 }

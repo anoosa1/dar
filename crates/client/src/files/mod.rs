@@ -156,9 +156,116 @@ struct FilesOverview {
     native_folder_ids: HashSet<String>,
     shared_ids: HashSet<String>,
     trash_parents: HashMap<String, String>,
+    #[serde(default)]
+    trash_items: Vec<TrashItem>,
     counts: OverviewCounts,
     storage: StorageBreakdown,
 }
+
+/// A deleted item's ID, its revision and how many folders above it are deleted items too.
+type TrashItem = (String, u32, u32);
+
+/// How many permanent deletions are sent at once.
+const TRASH_BATCH: usize = 25;
+
+/// Confirmed items in the order that keeps their revisions current: deleting an item revises the
+/// folder it was in, so a deleted folder goes before the deleted items that came from it.
+fn trash_batches(items: &[TrashItem]) -> Vec<Vec<(String, u32)>> {
+    let mut levels: std::collections::BTreeMap<u32, Vec<(String, u32)>> = Default::default();
+    for (id, revision, level) in items {
+        levels
+            .entry(*level)
+            .or_default()
+            .push((id.clone(), *revision));
+    }
+    levels
+        .into_values()
+        .flat_map(|level| {
+            level
+                .chunks(TRASH_BATCH)
+                .map(<[_]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// What is left of a confirmed set after emptying Deleted files.
+#[derive(Debug, Default, PartialEq)]
+struct TrashLeft {
+    /// Changed after the confirmation (restored and deleted again, for example), so kept.
+    changed: usize,
+    failed: usize,
+    /// Why the first of `failed` was not deleted.
+    cause: String,
+}
+
+impl TrashLeft {
+    fn record(&mut self, result: Result<(), String>) {
+        match result {
+            // Not found: already deleted, or restored since.
+            Ok(()) => {}
+            Err(cause) if cause.contains("notFound") => {}
+            Err(cause) if cause.contains("conflict") => self.changed += 1,
+            Err(cause) => self.fail(1, &cause),
+        }
+    }
+
+    fn fail(&mut self, count: usize, cause: &str) {
+        if self.failed == 0 {
+            self.cause = failure(cause);
+        }
+        self.failed += count;
+    }
+
+    /// The error to show, unless everything confirmed is gone.
+    fn message(&self, total: usize) -> Option<String> {
+        let left = self.changed + self.failed;
+        if left == 0 {
+            return None;
+        }
+        let mut text = format!(
+            "{} of {total} items were permanently deleted.",
+            total - left
+        );
+        if self.changed > 0 {
+            text += &format!(
+                " Kept {} that changed after you confirmed or can’t be deleted right now.",
+                self.changed
+            );
+        }
+        if self.failed > 0 {
+            text += &format!(" {} could not be deleted: {}", self.failed, self.cause);
+        }
+        Some(text)
+    }
+}
+
+/// Where chosen or dropped files go. It is fixed at that moment: uploads wait in a queue, and
+/// the person may open another folder meanwhile.
+#[derive(Clone, Debug)]
+struct Destination {
+    folder_id: String,
+    /// Shown with each transfer.
+    label: String,
+    /// Lowercased names already used there, as far as the page shows them.
+    names: HashSet<String>,
+}
+
+/// How far a refresh of the overview is; see `refresh_overview` in `Files`.
+#[derive(Clone, Copy, Default)]
+struct OverviewRefresh {
+    /// Counts requests, so one made during a fetch is noticed.
+    wanted: u32,
+    /// Something changed, rather than only another folder being opened.
+    changed: bool,
+    running: bool,
+    /// The running refresh; one left behind by a lost connection ends itself.
+    run: u32,
+    fetched_at: f64,
+}
+
+/// Opening folders alone refreshes the overview at most this often (milliseconds).
+const OVERVIEW_BROWSING_MS: f64 = 5_000.0;
 
 fn disconnected() -> String {
     "Files are disconnected.".into()
@@ -289,6 +396,8 @@ fn failure(text: &str) -> String {
         "Choose a name without slashes or control characters.".into()
     } else if has("quotaExceeded") {
         "There isn’t enough storage available for this upload.".into()
+    } else if has("operationTooLarge") {
+        "This holds too many items for one operation. Work in smaller parts.".into()
     } else if has("notFound") {
         "This item is no longer available, or you no longer have access.".into()
     } else {
@@ -336,10 +445,21 @@ struct Modal {
     entries: Vec<FileEntry>,
 }
 
+fn may_be_mail(entry: &FileEntry) -> bool {
+    entry.kind == "file"
+        && entry
+            .name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("eml"))
+}
+
+const MAIL_MOVE_WARNING: &str = "If Mail syncs these messages, moving them out of their account also moves them to Trash on the mail server. Messages already in Trash can be permanently deleted. Use Copy to keep the originals.";
+
 #[derive(Clone, Debug, PartialEq)]
 struct Transfer {
     id: String,
     name: String,
+    destination: String,
     progress: f64,
     status: &'static str,
     message: String,
@@ -437,14 +557,19 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
     let sidebar = RwSignal::new(false);
     let modal: RwSignal<Option<Modal>> = RwSignal::new(None);
     let busy = RwSignal::new(false);
-    let target_path: RwSignal<Vec<Crumb>> = RwSignal::new(Vec::new());
+    let initial_target = RwSignal::new(String::new());
     let target_folder: RwSignal<Option<Selection>> = RwSignal::new(None);
     let transfers: RwSignal<Vec<Transfer>> = RwSignal::new(Vec::new());
     let public_link = RwSignal::new(String::new());
     let public_expiry_days = RwSignal::new("7".to_owned());
     let preview_entry: RwSignal<Option<FileEntry>> = RwSignal::new(None);
     let trash_confirmation: RwSignal<Option<Vec<FileEntry>>> = RwSignal::new(None);
+    let locked_confirmation: RwSignal<Option<Vec<FileEntry>>> = RwSignal::new(None);
     let empty_trash_confirm = RwSignal::new(false);
+    // What the open confirmation covers: the items, and how many of them are hidden.
+    let trash_snapshot: RwSignal<Option<(Vec<TrashItem>, usize)>> = RwSignal::new(None);
+    let trash_error = RwSignal::new(String::new());
+    let trash_progress: RwSignal<Option<(usize, usize)>> = RwSignal::new(None);
     let undo_trash: RwSignal<Option<Vec<FileEntry>>> = RwSignal::new(None);
     let shared_sub = RwSignal::new("with_you");
     let sort_field = RwSignal::new(if initial_section == "recent" {
@@ -455,7 +580,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
     let sort_asc = RwSignal::new(initial_section != "recent");
     let type_filter = RwSignal::new("all");
     let overview: RwSignal<FilesOverview> = RwSignal::new(FilesOverview::default());
-    let overview_seq = RwSignal::new(0u32);
+    let overview_refresh = StoredValue::new(OverviewRefresh::default());
     let tree_open = RwSignal::new(true);
     let dragging_id: RwSignal<Option<String>> = RwSignal::new(None);
     let drop_target: RwSignal<Option<String>> = RwSignal::new(None);
@@ -701,7 +826,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         sidebar.set(false);
         error.set(String::new());
         modal.set(Some(value));
-        target_path.set(Vec::new());
+        initial_target.set(String::new());
         target_folder.set(None);
     };
     let trash_entries = move |targets: Vec<FileEntry>| async move {
@@ -733,7 +858,9 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         ok
     };
     let request_trash = move |entries: Vec<FileEntry>| {
-        if preferences.with_untracked(|p| p.files_confirm_trash.unwrap_or(false)) {
+        if entries.iter().any(may_be_mail)
+            || preferences.with_untracked(|p| p.files_confirm_trash.unwrap_or(false))
+        {
             trash_confirmation.set(Some(entries));
         } else {
             spawn_local(async move {
@@ -856,6 +983,77 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             .await;
         });
     };
+    let request_locked_move = move |entries: Vec<FileEntry>| {
+        if entries.iter().any(may_be_mail) {
+            locked_confirmation.set(Some(entries));
+        } else {
+            move_to_locked(entries, None);
+        }
+    };
+    // The confirmation covers what is in Deleted files when it opens, not what comes later.
+    let confirm_empty_trash = move || {
+        trash_snapshot.set(None);
+        trash_error.set(String::new());
+        empty_trash_confirm.set(true);
+        spawn_local(async move {
+            match fetch_overview().await {
+                Ok(o) => {
+                    let hidden = o.trash_items.len().saturating_sub(o.counts.trash);
+                    trash_snapshot.try_set(Some((o.trash_items, hidden)));
+                }
+                Err(e) => {
+                    trash_error.try_set(failure(&e));
+                }
+            }
+        });
+    };
+    let empty_trash = move || {
+        let Some((items, _)) = trash_snapshot.get_untracked() else {
+            return;
+        };
+        let total = items.len();
+        error.set(String::new());
+        busy.set(true);
+        trash_progress.set(Some((0, total)));
+        spawn_local(async move {
+            let (mut done, mut left) = (0, TrashLeft::default());
+            for batch in trash_batches(&items) {
+                // Finishes after Files closes, but not over a lost connection.
+                let ready = state
+                    .try_get_untracked()
+                    .is_none_or(|s| s == ConnectionState::Ready);
+                let Some(c) = crate::live::connection().filter(|_| ready) else {
+                    left.fail(total - done, "The connection was interrupted. Try again.");
+                    break;
+                };
+                let results = futures::future::join_all(batch.into_iter().map(|(id, revision)| {
+                    let c = c.clone();
+                    async move {
+                        reducer(|tx| c.reducers.delete_entry_then(id, revision, replied(tx))).await
+                    }
+                }))
+                .await;
+                done += results.len();
+                for result in results {
+                    left.record(result);
+                }
+                trash_progress.try_set(Some((done, total)));
+            }
+            busy.try_set(false);
+            trash_progress.try_set(None);
+            empty_trash_confirm.try_set(false);
+            selected.try_set(HashSet::new());
+            details.try_set(None);
+            if section.try_get_untracked() == Some("trash") {
+                cursor.try_set(String::new());
+                previous.try_set(Vec::new());
+            }
+            match left.message(total) {
+                None => notice.try_set("Deleted files emptied.".into()),
+                Some(message) => error.try_set(message),
+            };
+        });
+    };
     let paste = move || {
         let Some(captured) = clipboard.get_untracked() else {
             return;
@@ -877,19 +1075,25 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                     if captured.mode == "cut" && source.entry.parent_id == here {
                         return Err("Choose a different destination for this item.".into());
                     }
-                    if captured.mode == "copy"
-                        && rows
-                            .try_with_untracked(|r| {
-                                r.iter().any(|row| row.name == source.entry.name)
-                            })
-                            .unwrap_or(false)
+                    let confirm_move = captured.mode == "cut" && may_be_mail(&source.entry);
+                    if confirm_move
+                        || captured.mode == "copy"
+                            && rows
+                                .try_with_untracked(|r| {
+                                    r.iter().any(|row| row.name == source.entry.name)
+                                })
+                                .unwrap_or(false)
                     {
                         open_modal(Modal {
-                            kind: ModalKind::Copy,
+                            kind: if confirm_move {
+                                ModalKind::Move
+                            } else {
+                                ModalKind::Copy
+                            },
                             entry: Some(source.entry),
                             entries: Vec::new(),
                         });
-                        target_path.set(path.try_get_untracked().unwrap_or_default());
+                        initial_target.try_set(here);
                         return Ok(());
                     }
                     let id = crate::random_uuid();
@@ -1042,6 +1246,15 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             return;
         };
         if entry.owner_id != me.get_value() || entry.parent_id == dest_id || entry.trashed {
+            return;
+        }
+        if may_be_mail(&entry) {
+            open_modal(Modal {
+                kind: ModalKind::Move,
+                entry: Some(entry),
+                entries: Vec::new(),
+            });
+            initial_target.set(dest_id);
             return;
         }
         let name = entry.name.clone();
@@ -1208,7 +1421,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 MenuAction::new("Move to Locked folder", "lock")
                     .separator()
                     .disabled(!owner || busy_now)
-                    .run(move || move_to_locked(vec![e.get_value()], None)),
+                    .run(move || request_locked_move(vec![e.get_value()])),
             );
             list.push(
                 MenuAction::new("Move to deleted files", "trash")
@@ -1552,8 +1765,69 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             }
         });
     });
-    // Refresh sidebar folder tree, counts, Git folder badges, and trash metadata.
-    let overview_loaded = StoredValue::new(false);
+    // Refreshes the sidebar folder tree, counts, Git folder badges, and trash metadata. One
+    // fetch runs at a time and covers every request made before it: a burst of changes waits
+    // until it is quiet (a second at most), and opening folders, which changes nothing, waits
+    // until the last answer is a few seconds old.
+    let refresh_overview = move |changed: bool| {
+        if connection.with_untracked(Option::is_none)
+            || state.get_untracked() != ConnectionState::Ready
+        {
+            return;
+        }
+        let run = overview_refresh.try_update_value(|r| {
+            r.wanted = r.wanted.wrapping_add(1);
+            r.changed |= changed;
+            (!std::mem::replace(&mut r.running, true)).then(|| {
+                r.run = r.run.wrapping_add(1);
+                r.run
+            })
+        });
+        let Some(run) = run.flatten() else { return };
+        spawn_local(async move {
+            let current = move || {
+                overview_refresh
+                    .try_get_value()
+                    .filter(|r| r.running && r.run == run)
+            };
+            loop {
+                let mut waits = 0;
+                let asked = loop {
+                    let Some(before) = current() else { return };
+                    if before.fetched_at == 0.0 {
+                        break before.wanted;
+                    }
+                    crate::sleep(200).await;
+                    let Some(now) = current() else { return };
+                    waits += 1;
+                    let quiet = now.wanted == before.wanted || waits >= 5;
+                    let due =
+                        now.changed || js_sys::Date::now() - now.fetched_at >= OVERVIEW_BROWSING_MS;
+                    if quiet && due {
+                        break now.wanted;
+                    }
+                };
+                overview_refresh.try_update_value(|r| r.changed = false);
+                let result = fetch_overview().await;
+                if current().is_none() {
+                    return;
+                }
+                let again = overview_refresh.try_update_value(|r| {
+                    if result.is_ok() {
+                        r.fetched_at = js_sys::Date::now();
+                    }
+                    r.running = r.wanted != asked;
+                    r.running
+                });
+                if let Ok(next) = result {
+                    overview.try_set(next);
+                }
+                if again != Some(true) {
+                    return;
+                }
+            }
+        });
+    };
     // An empty or filtered folder can change storage without a visible row
     // changing. A collaborator's usage also stays unchanged on conversion.
     let refresh_storage = RwSignal::new(());
@@ -1575,30 +1849,28 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             on_cleanup(move || handle.clear());
         }
     });
+    // Connected, or connected again: a fetch lost with the old connection is not waited for.
     Effect::new(move |_| {
+        epoch.track();
         if connection.with(Option::is_none) || state.get() != ConnectionState::Ready {
             return;
         }
+        overview_refresh.update_value(|r| r.running = false);
+        refresh_overview(true);
+    });
+    Effect::new(move |_| {
         refresh_storage.track();
-        rows.track();
         usage.track();
-        let seq = overview_seq.get_untracked() + 1;
-        overview_seq.set(seq);
-        let initial = !overview_loaded.get_value();
-        spawn_local(async move {
-            if !initial {
-                crate::sleep(200).await;
-            }
-            if overview_seq.try_get_untracked() != Some(seq) {
-                return;
-            }
-            if let Ok(next) = fetch_overview().await
-                && overview_seq.try_get_untracked() == Some(seq)
-            {
-                let _ = overview_loaded.try_set_value(true);
-                overview.try_set(next);
-            }
-        });
+        refresh_overview(true);
+    });
+    // The first rows after browsing are another folder's; later ones are changes.
+    let rows_of = StoredValue::new(0u32);
+    Effect::new(move |_| {
+        rows.track();
+        let browsed = browse_sequence.get_untracked();
+        let opened = rows_of.get_value() != browsed;
+        rows_of.set_value(browsed);
+        refresh_overview(!opened);
     });
     // A storage switch replaces the listing, including when the tab was in
     // a subfolder. Keep the editor mounted with its unsaved recovery draft.
@@ -1642,24 +1914,44 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         }
     });
 
-    // Each file goes to its own folder (a folder upload), else to the folder on screen.
-    // The optional label is shown in the Uploads panel (for folder uploads, the path inside the uploaded folder).
-    let upload_into = move |files: Vec<(web_sys::File, Option<String>, Option<String>)>,
+    // The folder on screen, for files chosen or dropped now.
+    let destination = move || {
+        let folder_id = folder.get_untracked();
+        let open = parent_id.get_untracked();
+        let name = if !open.is_empty() {
+            path.with_untracked(|p| p.last().filter(|c| c.id == open).map(|c| c.name.clone()))
+                .unwrap_or_else(|| "Folder".to_owned())
+        } else if in_locked.get_untracked() {
+            "Locked folder".to_owned()
+        } else {
+            "All files".to_owned()
+        };
+        Destination {
+            folder_id,
+            label: format!("To {name}"),
+            names: visible.with_untracked(|v| v.iter().map(|e| e.name.to_lowercase()).collect()),
+        }
+    };
+    // Each file with the folder it goes to and the name the Uploads panel shows (for folder
+    // uploads, the path inside the uploaded folder); `label` says where the batch goes.
+    let upload_into = move |files: Vec<(web_sys::File, String, String)>,
+                            label: String,
                             replace: Option<FileEntry>| {
-        if files.is_empty() {
+        // Files closed while a folder was read or created.
+        if files.is_empty() || transfers.try_with_untracked(|_| ()).is_none() {
             return;
         }
         let workers = if replace.is_some() { 1 } else { 4.min(files.len()) };
         let queue = std::rc::Rc::new(RefCell::new(std::collections::VecDeque::new()));
         let mut initial = Vec::with_capacity(files.len());
-        for (file, target, label) in files {
+        for (file, target, name) in files {
             let transfer = crate::random_uuid();
             let controller = web_sys::AbortController::new().expect("abort controller");
             RESERVATIONS.with(|r| r.borrow_mut().insert(transfer.clone(), controller.clone()));
-            let display_name = label.unwrap_or_else(|| file.name());
             initial.push(Transfer {
                 id: transfer.clone(),
-                name: display_name,
+                name,
+                destination: label.clone(),
                 progress: 0.0,
                 status: "uploading",
                 message: String::new(),
@@ -1691,15 +1983,9 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                             break;
                         };
                         // Files closed or cancelled: mark remaining queued item stopped cleanly.
-                        let Some(current) = folder.try_get_untracked() else {
-                            RESERVATIONS.with(|r| r.borrow_mut().remove(&transfer));
-                            update(&transfer, &|t| {
-                                t.status = "cancelled";
-                                t.message = "Upload cancelled.".to_owned();
-                            });
-                            continue;
-                        };
-                        if controller.signal().aborted() {
+                        if transfers.try_with_untracked(|_| ()).is_none()
+                            || controller.signal().aborted()
+                        {
                             RESERVATIONS.with(|r| r.borrow_mut().remove(&transfer));
                             update(&transfer, &|t| {
                                 t.status = "cancelled";
@@ -1707,9 +1993,8 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                             });
                             continue;
                         }
-                        let here = target.unwrap_or(current);
                         let mut body = serde_json::json!({
-                            "parentId": replace.as_ref().map(|r| r.parent_id.clone()).unwrap_or(here),
+                            "parentId": replace.as_ref().map(|r| r.parent_id.clone()).unwrap_or(target),
                             "name": file.name(),
                             "size": file.size(),
                             "mediaType": if file.type_().is_empty() { "application/octet-stream".to_owned() } else { file.type_() }
@@ -1787,26 +2072,32 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
         });
     };
     let upload = move |files: Vec<web_sys::File>, replace: Option<FileEntry>| {
-        upload_into(
-            files.into_iter().map(|f| (f, None, None)).collect(),
-            replace,
-        )
+        let to = destination();
+        let label = match &replace {
+            Some(entry) => format!("New version of {}", entry.name),
+            None => to.label,
+        };
+        let files = files
+            .into_iter()
+            .map(|f| {
+                let name = f.name();
+                (f, to.folder_id.clone(), name)
+            })
+            .collect();
+        upload_into(files, label, replace)
     };
-    // A folder upload recreates the folder and its subfolders here, then uploads each file into
-    // its folder. A top-level name already used here gets a number, as Files names are unique.
-    let upload_folder = move |tree: folder_upload::Tree| {
+    // A folder upload recreates the folder and its subfolders in `to`, then uploads each file into
+    // its folder. A top-level name already used there gets a number, as Files names are unique.
+    let upload_folder = move |tree: folder_upload::Tree, to: Destination| {
         if tree.folders.is_empty() && tree.files.is_empty() {
             return;
         }
         let tree = send_wrapper::SendWrapper::new(tree);
         spawn_local(async move {
             let tree = tree.take();
-            let Some(here) = folder.try_get_untracked() else {
-                return;
-            };
-            let mut taken: std::collections::HashSet<String> =
-                visible.with_untracked(|v| v.iter().map(|e| e.name.to_lowercase()).collect());
-            let mut ids: HashMap<String, String> = HashMap::from([(String::new(), here.clone())]);
+            let mut taken = to.names;
+            let mut ids: HashMap<String, String> =
+                HashMap::from([(String::new(), to.folder_id.clone())]);
             let mut top_names: HashMap<String, String> = HashMap::new();
             let mut idx = 0;
             while idx < tree.folders.len() {
@@ -1869,12 +2160,12 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 .files
                 .into_iter()
                 .map(|(file, dir)| {
-                    let target = ids.get(&dir).cloned();
-                    let label = folder_upload::display_path(&dir, &file.name(), &top_names);
-                    (file, target, Some(label))
+                    let target = ids.get(&dir).unwrap_or(&to.folder_id).clone();
+                    let name = folder_upload::display_path(&dir, &file.name(), &top_names);
+                    (file, target, name)
                 })
                 .collect();
-            upload_into(files, None);
+            upload_into(files, to.label, None);
         });
     };
     let files_of = |input: &web_sys::HtmlInputElement| -> Vec<web_sys::File> {
@@ -1968,7 +2259,14 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                                     replied(tx),
                                 )
                             })
-                            .await?
+                            .await?;
+                            if clipboard.with_untracked(|value| {
+                                value.as_ref().is_some_and(|c| {
+                                    c.mode == "cut" && c.id == e.id && c.revision == e.revision
+                                })
+                            }) {
+                                remember(None);
+                            }
                         }
                         (ModalKind::Copy, Some(e)) => {
                             reducer(|tx| {
@@ -2089,6 +2387,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             )
             .await;
             if ok {
+                refresh_storage.try_set(());
                 show_details(id);
             }
         });
@@ -2131,6 +2430,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 String::new(),
             )
             .await;
+            refresh_storage.try_set(());
             show_details(id);
         });
     };
@@ -2221,7 +2521,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                     run(Box::pin(async move { let c = conn()?; for item in list { if item.favorite != favorite { reducer(|tx| c.reducers.favorite_entry_then(item.id.clone(), favorite, item.revision, replied(tx))).await?; } } Ok(()) }),
                         &if favorite { format!("{count} added to favorites.") } else { format!("{count} removed from favorites.") });
                 })];
-                if !locked_here { list.push(MenuAction::new("Move to Locked folder", "lock").disabled(off || !owned).run(move || move_to_locked(items.get_value(), None))); }
+                if !locked_here { list.push(MenuAction::new("Move to Locked folder", "lock").disabled(off || !owned).run(move || request_locked_move(items.get_value()))); }
                 list
             }><Icon name="more"/></ActionMenu>
         }.into_any()
@@ -2289,6 +2589,14 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             (all, doc, image, code, archive, media)
         })
     });
+    // The Shared views page separately: another one starts at its first page.
+    let show_shared = move |view: &'static str| {
+        if shared_sub.get_untracked() != view {
+            shared_sub.set(view);
+            cursor.set(String::new());
+            previous.set(Vec::new());
+        }
+    };
     let toggle_sort = move |field: &'static str| {
         if sort_field.get_untracked() == field {
             sort_asc.update(|a| *a = !*a);
@@ -2856,7 +3164,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                                 let grant_id = g.id.clone();
                                 view! {
                                     <div class="grant"><span><strong>"@"{g.username.clone()}</strong><small>{if g.role == "write" { "Can edit" } else { "Can view" }}</small></span>
-                                        <button class="icon-button" aria-label=format!("Revoke access for {}", g.username) on:click=move |_| { let (gid, en) = (grant_id.clone(), e.get_value()); run(Box::pin(async move { let c = conn()?; reducer(|tx| c.reducers.revoke_grant_then(gid, replied(tx))).await?; show_details(en.id); Ok(()) }), ""); }><Icon name="close"/></button></div>
+                                        <button class="icon-button" aria-label=format!("Revoke access for {}", g.username) on:click=move |_| { let (gid, en) = (grant_id.clone(), e.get_value()); run(Box::pin(async move { let c = conn()?; reducer(|tx| c.reducers.revoke_grant_then(gid, replied(tx))).await?; refresh_storage.try_set(()); show_details(en.id); Ok(()) }), ""); }><Icon name="close"/></button></div>
                                 }
                             }).collect_view()}
                             <div class="grant">
@@ -2891,7 +3199,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                                 })}
                                 {d.public_shares.iter().map(|link| {
                                     let link_id = link.id.clone();
-                                    view! { <div class="grant"><span>{format!("Expires {}", short_date(link.expires_at))}</span><button class="text-button danger" on:click=move |_| { let (lid, en) = (link_id.clone(), e.get_value()); run(Box::pin(async move { let c = conn()?; reducer(|tx| c.reducers.revoke_public_share_then(lid, replied(tx))).await?; public_link.set(String::new()); show_details(en.id); Ok(()) }), ""); }>"Revoke"</button></div> }
+                                    view! { <div class="grant"><span>{format!("Expires {}", short_date(link.expires_at))}</span><button class="text-button danger" on:click=move |_| { let (lid, en) = (link_id.clone(), e.get_value()); run(Box::pin(async move { let c = conn()?; reducer(|tx| c.reducers.revoke_public_share_then(lid, replied(tx))).await?; refresh_storage.try_set(()); public_link.set(String::new()); show_details(en.id); Ok(()) }), ""); }>"Revoke"</button></div> }
                                 }).collect_view()}
                             })}
                         }.into_any()
@@ -3003,6 +3311,8 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             _ => String::new(),
         };
         let picking = matches!(m.kind, ModalKind::Move | ModalKind::Copy);
+        let moving_mail =
+            m.kind == ModalKind::Move && m.entry.iter().chain(&m.entries).any(may_be_mail);
         let exclude: Vec<String> = match &m.entry {
             Some(e) => vec![e.id.clone()],
             None => m.entries.iter().map(|e| e.id.clone()).collect(),
@@ -3022,11 +3332,10 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             ),
         };
         let kind = m.kind;
-        let initial = target_path
-            .with_untracked(|p| p.last().map(|c| c.id.clone()))
-            .unwrap_or_default();
+        let initial = initial_target.get_untracked();
         view! {
             <form on:submit=submit_modal>
+                {moving_mail.then(|| view! { <p>{MAIL_MOVE_WARNING}</p> })}
                 {has_name.then(|| view! { <label>"Name"<input name="name" required maxlength="255" value=default_name.clone() autofocus/></label> })}
                 {picking.then(|| view! { <FolderPicker initial_folder_id=initial.clone() exclude_ids=exclude.clone() disabled=Signal::derive(move || busy.get()) on_change=Callback::new(move |s| target_folder.set(s))/> })}
                 {(kind == ModalKind::Delete).then(|| view! { <p>{delete_text.clone()}</p> })}
@@ -3053,9 +3362,10 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                     e.prevent_default();
                     if writable_here.get_untracked() {
                         let entries = send_wrapper::SendWrapper::new(entries);
+                        let to = destination();
                         spawn_local(async move {
                             match folder_upload::walk(entries.take()).await {
-                                Ok(tree) => upload_folder(tree),
+                                Ok(tree) => upload_folder(tree, to),
                                 Err(cause) => { error.try_set(cause); }
                             }
                         });
@@ -3161,7 +3471,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                         <div class="heading-actions">
                             {move || locked_open.get().then(|| view! { <button class="secondary-button" title="Lock now" on:click=move |_| spawn_local(async move { match locked.lock().await { Ok(_) => navigate("locked", String::new(), Vec::new()), Err(e) => error.set(failure(&e.message)) } })><Icon name="lock"/><span>"Lock"</span></button> })}
                             {move || (section.get() == "trash" && !visible.with(Vec::is_empty)).then(|| view! {
-                                <button class="files-empty-trash" disabled=move || !connected.get() || busy.get() on:click=move |_| empty_trash_confirm.set(true)><Icon name="trash"/><span>"Empty deleted files"</span></button>
+                                <button class="files-empty-trash" disabled=move || !connected.get() || busy.get() on:click=move |_| confirm_empty_trash()><Icon name="trash"/><span>"Empty deleted files"</span></button>
                             })}
                             {move || (!(in_locked.get() && !locked_open.get())).then(|| view! {
                                 <div class="view-switch" aria-label="File display">
@@ -3230,9 +3540,9 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                                     let counts = overview.with(|o| (o.counts.shared_with_you, o.counts.shared_by_you, o.counts.public_links));
                                     view! {
                                         <div class="segmented" role="tablist" aria-label="Shared views">
-                                            <button type="button" role="tab" aria-pressed=move || (shared_sub.get() == "with_you").to_string() on:click=move |_| shared_sub.set("with_you")>"Shared with you"{(counts.0 > 0).then(|| format!(" ({})", counts.0))}</button>
-                                            <button type="button" role="tab" aria-pressed=move || (shared_sub.get() == "by_you").to_string() on:click=move |_| shared_sub.set("by_you")>"Shared by you"{(counts.1 > 0).then(|| format!(" ({})", counts.1))}</button>
-                                            <button type="button" role="tab" aria-pressed=move || (shared_sub.get() == "links").to_string() on:click=move |_| shared_sub.set("links")>"Public links"{(counts.2 > 0).then(|| format!(" ({})", counts.2))}</button>
+                                            <button type="button" role="tab" aria-pressed=move || (shared_sub.get() == "with_you").to_string() on:click=move |_| show_shared("with_you")>"Shared with you"{(counts.0 > 0).then(|| format!(" ({})", counts.0))}</button>
+                                            <button type="button" role="tab" aria-pressed=move || (shared_sub.get() == "by_you").to_string() on:click=move |_| show_shared("by_you")>"Shared by you"{(counts.1 > 0).then(|| format!(" ({})", counts.1))}</button>
+                                            <button type="button" role="tab" aria-pressed=move || (shared_sub.get() == "links").to_string() on:click=move |_| show_shared("links")>"Public links"{(counts.2 > 0).then(|| format!(" ({})", counts.2))}</button>
                                         </div>
                                         {sort_menu()}
                                     }.into_any()
@@ -3272,11 +3582,22 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                             </div>
                         }
                     })}
+                    {move || (writable_here.get() && !visible.with(Vec::is_empty) && selected.with(HashSet::is_empty)).then(|| view! {
+                        <button type="button" class="text-button files-phone-upload" disabled=move || !connected.get()
+                            on:click=move |_| if let Some(input) = upload_input.get_untracked() { input.click() }>
+                            <Icon name="upload"/>"Upload files"
+                        </button>
+                    })}
                     {listing}
                     {move || (!previous.with(Vec::is_empty) || has_more.get()).then(|| view! {
                         <div class="pagination">
                             <button class="secondary-button" disabled=move || previous.with(Vec::is_empty) on:click=move |_| { cursor.set(previous.with_untracked(|p| p.last().cloned()).unwrap_or_default()); previous.update(|p| { p.pop(); }); }>"Previous"</button>
-                            <span>"Page "{previous.with(Vec::len) + 1}</span>
+                            <span>"Page "{previous.with(Vec::len) + 1}{move || match (type_filter.get() != "all", sort_field.get() != "name" || !sort_asc.get()) {
+                                (true, true) => " · filtered and sorted within this page",
+                                (true, false) => " · filtered within this page",
+                                (false, true) => " · sorted within this page",
+                                _ => "",
+                            }}</span>
                             <button class="secondary-button" disabled=move || !has_more.get() on:click=move |_| { previous.update(|p| p.push(cursor.get_untracked())); cursor.set(visible.with_untracked(|v| v.last().map(|e| e.list_key.clone())).unwrap_or_default()); }>"Next"</button>
                         </div>
                     })}
@@ -3287,7 +3608,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             <input node_ref=upload_input class="sr-only" type="file" multiple tabindex="-1" aria-label="Choose files to upload"
                 on:change=move |e| { if let Some(i) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) { upload(files_of(&i), None); i.set_value(""); } }/>
             <input node_ref=folder_input class="sr-only" type="file" multiple tabindex="-1" aria-label="Choose a folder to upload"
-                on:change=move |e| { if let Some(i) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) { upload_folder(folder_upload::from_picker(files_of(&i))); i.set_value(""); } }/>
+                on:change=move |e| { if let Some(i) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) { upload_folder(folder_upload::from_picker(files_of(&i)), destination()); i.set_value(""); } }/>
             <input node_ref=replacement_input class="sr-only" type="file" tabindex="-1" aria-label="Choose a new file version"
                 on:change=move |e| { if let Some(i) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) { upload(files_of(&i), chosen.get_untracked()); i.set_value(""); } }/>
             {move || (!transfers.with(Vec::is_empty)).then(|| view! {
@@ -3298,7 +3619,7 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                         let uploading = t.status == "uploading";
                         view! {
                             <div class="transfer"><Icon name=if t.status == "complete" { "check" } else { "upload" }/>
-                                <div><strong>{t.name.clone()}</strong><span role="status">{if uploading { format!("Uploading · {}%", (t.progress * 100.0).round()) } else if t.status == "complete" { "Uploaded".into() } else { t.message.clone() }}</span>
+                                <div><strong>{t.name.clone()}</strong><span>{t.destination.clone()}</span><span role="status">{if uploading { format!("Uploading · {}%", (t.progress * 100.0).round()) } else if t.status == "complete" { "Uploaded".into() } else { t.message.clone() }}</span>
                                     {uploading.then(|| view! { <progress prop:value=t.progress max="1" aria-label=format!("Upload progress for {}", t.name)></progress> })}</div>
                                 {uploading.then(|| view! { <button class="icon-button" aria-label=format!("Cancel upload {}", t.name) on:click=move |_| cancel_upload(&id)><Icon name="close"/></button> })}
                             </div>
@@ -3337,12 +3658,27 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 <UnlockDialog folder=locked action=action on_close=Callback::new(move |_| unlock_action.set(None)) on_unlocked=Callback::new(move |s: locked::LockedState| { unlock_action.set(None); if !s.folder_id.is_empty() { then.run(s.folder_id) } })/>
             })}
             {move || settings.get().then(|| view! { <FilesSettings session=session.get_value() on_close=Callback::new(move |_| settings.set(false))/> })}
+            {move || locked_confirmation.get().map(|items| {
+                let items = StoredValue::new(items);
+                view! {
+                    <Dialog title="Move to Locked folder?" on_close=Callback::new(move |_| locked_confirmation.set(None))>
+                        <p>{MAIL_MOVE_WARNING}</p>
+                        <div class="dialog-actions"><button class="text-button" on:click=move |_| locked_confirmation.set(None)>"Cancel"</button>
+                            <button class="primary-button" disabled=move || busy.get() on:click=move |_| {
+                                locked_confirmation.set(None);
+                                move_to_locked(items.get_value(), None);
+                            }>"Move to Locked folder"</button></div>
+                    </Dialog>
+                }
+            })}
             {move || trash_confirmation.get().map(|items| {
                 let text = if items.len() == 1 { items[0].name.clone() } else { format!("{} selected items", items.len()) };
+                let mail = items.iter().any(may_be_mail);
                 let items = StoredValue::new(items);
                 view! {
                     <Dialog title="Move to deleted files?" on_close=Callback::new(move |_| trash_confirmation.set(None))>
                         <p>{format!("{text} can be restored from Deleted files.")}</p>
+                        {mail.then(|| view! { <p>"Mail also moves synced messages to Trash on the mail server. Messages already in Trash can be permanently deleted there."</p> })}
                         <div class="dialog-actions"><button class="text-button" on:click=move |_| trash_confirmation.set(None)>"Cancel"</button>
                             <button class="primary-button" disabled=move || busy.get() on:click=move |_| spawn_local(async move { if trash_entries(items.get_value()).await { trash_confirmation.set(None) } })>"Move to deleted files"</button></div>
                     </Dialog>
@@ -3360,19 +3696,27 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
             })}
             {move || empty_trash_confirm.get().then(|| view! {
                 <Dialog title="Empty deleted files?" on_close=Callback::new(move |_| empty_trash_confirm.set(false))>
-                    <p>"This permanently removes every item in Deleted files and their versions. This cannot be undone."</p>
+                    {move || {
+                        let failed = trash_error.get();
+                        if !failed.is_empty() {
+                            return view! { <p class="error" role="alert">{failed}</p> }.into_any();
+                        }
+                        let text = trash_snapshot.with(|s| s.as_ref().map(|(items, hidden)| match (items.len(), *hidden) {
+                            (0, _) => "Deleted files is already empty.".to_owned(),
+                            (1, 0) => "This permanently removes the item in Deleted files and its versions. This cannot be undone.".to_owned(),
+                            (n, 0) => format!("This permanently removes {n} items in Deleted files and their versions. This cannot be undone."),
+                            (n, hidden) => format!("This permanently removes {n} items in Deleted files, {hidden} of them hidden, and their versions. This cannot be undone."),
+                        }));
+                        view! { <p>{text.unwrap_or_else(|| "Checking what is in Deleted files…".into())}</p> }.into_any()
+                    }}
                     <div class="dialog-actions">
-                        <button class="text-button" on:click=move |_| empty_trash_confirm.set(false)>"Cancel"</button>
-                        <button class="danger-button" disabled=move || busy.get() on:click=move |_| spawn_local(async move {
-                            let ok = perform(Box::pin(async move {
-                                let c = conn()?;
-                                reducer(|tx| c.reducers.empty_trash_then(replied(tx))).await?;
-                                selected.set(HashSet::new());
-                                details.set(None);
-                                Ok(())
-                            }), "Deleted files emptied.".into()).await;
-                            if ok { empty_trash_confirm.set(false); }
-                        })>"Empty deleted files"</button>
+                        <button class="text-button" on:click=move |_| empty_trash_confirm.set(false)>{move || if trash_progress.with(Option::is_some) { "Close" } else { "Cancel" }}</button>
+                        <button class="danger-button" disabled=move || busy.get() || !connected.get() || trash_snapshot.with(|s| s.as_ref().is_none_or(|(items, _)| items.is_empty())) on:click=move |_| empty_trash()>
+                            {move || match trash_progress.get() {
+                                Some((done, total)) => format!("Deleting… {done} of {total}"),
+                                None => "Empty deleted files".to_owned(),
+                            }}
+                        </button>
                     </div>
                 </Dialog>
             })}
@@ -3401,5 +3745,46 @@ pub fn Files(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                 }
             })}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleted_folders_go_before_items_deleted_from_them() {
+        let item = |id: &str, level: u32| (id.to_owned(), 1, level);
+        let mut items = vec![item("child", 1), item("folder", 0), item("deep", 2)];
+        items.extend((0..TRASH_BATCH).map(|n| item(&n.to_string(), 0)));
+        let batches = trash_batches(&items);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [TRASH_BATCH, 1, 1, 1],
+            "levels never share a batch"
+        );
+        assert_eq!(batches[0][0].0, "folder");
+        assert_eq!((&*batches[2][0].0, &*batches[3][0].0), ("child", "deep"));
+        assert!(trash_batches(&[]).is_empty());
+    }
+
+    #[test]
+    fn leftovers_are_reported() {
+        let mut left = TrashLeft::default();
+        left.record(Ok(()));
+        left.record(Err("notFound".into()));
+        assert_eq!(
+            left.message(2),
+            None,
+            "restored or already deleted items are settled"
+        );
+        left.record(Err("conflict".into()));
+        left.record(Err("operationTooLarge".into()));
+        assert_eq!(
+            left.message(501).unwrap(),
+            "499 of 501 items were permanently deleted. Kept 1 that changed after you confirmed or \
+             can’t be deleted right now. 1 could not be deleted: This holds too many items for one \
+             operation. Work in smaller parts."
+        );
     }
 }

@@ -1,11 +1,12 @@
 //! Contacts data model, sorting, birthday countdowns, duplicate detection, merge, and vCard QR.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::pim::{Collection, Item};
+use crate::api;
+use crate::pim::{Collection, Item, etag, send};
 
 pub const BASE: &str = "/api/v1/contacts/books";
 
@@ -81,6 +82,157 @@ pub struct People {
     pub items: Vec<Item>,
     pub groups: Vec<String>,
     pub next_cursor: String,
+}
+
+/// Contacts per page of the people search.
+pub const PAGE: usize = 200;
+
+/// Every contact, or every member of `group`, across all pages of the people search.
+pub async fn every_person(group: &str) -> Result<People, String> {
+    let mut attempts = 0;
+    'again: loop {
+        attempts += 1;
+        let mut all = People {
+            items: Vec::new(),
+            groups: Vec::new(),
+            next_cursor: String::new(),
+        };
+        let mut seen = HashSet::new();
+        let mut first_revision = None;
+        loop {
+            let page = api::get::<People>(&format!(
+                "/api/v1/contacts/people?{}",
+                search_params(&[
+                    ("sort", "firstName".into()),
+                    ("group", group.to_owned()),
+                    ("cursor", all.next_cursor.clone()),
+                ])
+            ))
+            .await
+            .map_err(|e| e.message)?;
+            let revision = api::loaded_pim_revision();
+            // A change between pages can move a contact past the cursor, so start over.
+            if *first_revision.get_or_insert(revision) != revision && attempts < 3 {
+                continue 'again;
+            }
+            all.items.extend(
+                page.items
+                    .into_iter()
+                    .filter(|item| seen.insert(item.id.clone())),
+            );
+            all.groups = page.groups;
+            if page.next_cursor.is_empty() {
+                all.next_cursor = String::new();
+                return Ok(all);
+            }
+            if page.next_cursor == all.next_cursor {
+                return Err("The contact list could not be read completely.".into());
+            }
+            all.next_cursor = page.next_cursor;
+        }
+    }
+}
+
+/// What a group rename or removal did, checked against the server afterwards.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GroupChange {
+    /// Contacts in writable books that no longer have the group.
+    pub changed: usize,
+    /// Names of the contacts in writable books that still have it.
+    pub remaining: Vec<String>,
+    /// Members in books shared read-only, which keep it.
+    pub read_only: usize,
+    /// Why the first contact failed.
+    pub reason: String,
+}
+
+impl GroupChange {
+    /// The message for a change that did not reach every writable contact.
+    pub fn problem(&self) -> Option<String> {
+        if self.remaining.is_empty() {
+            return None;
+        }
+        let shown = self.remaining.iter().take(3).cloned().collect::<Vec<_>>();
+        let more = self.remaining.len() - shown.len();
+        Some(format!(
+            "Updated {} of {} contacts. Still in the group: {}{}.{}{} Try again to finish.",
+            self.changed,
+            self.changed + self.remaining.len(),
+            shown.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            },
+            if self.reason.is_empty() { "" } else { " " },
+            self.reason,
+        ))
+    }
+}
+
+/// Renames `group` (or removes it, without `renamed`) on every contact in a writable book.
+/// One contact failing does not stop the others.
+pub async fn change_group(
+    group: &str,
+    renamed: Option<&str>,
+    csrf: &str,
+) -> Result<GroupChange, String> {
+    let writable: HashSet<String> = api::get::<Books>(BASE)
+        .await
+        .map_err(|e| e.message)?
+        .items
+        .into_iter()
+        .filter(|b| b.role != "read")
+        .map(|b| b.id)
+        .collect();
+    let targets: Vec<Item> = every_person(group)
+        .await?
+        .items
+        .into_iter()
+        .filter(|item| writable.contains(&item.collection_id))
+        .collect();
+    let mut change = GroupChange::default();
+    for item in &targets {
+        let mut groups = contact_groups(&item.data);
+        groups.retain(|g| g != group);
+        if let Some(name) = renamed
+            && !groups.iter().any(|g| g == name)
+        {
+            groups.push(name.to_owned());
+        }
+        let mut data = item.data.clone();
+        data["groups"] = json!(groups);
+        if let Err(e) = send::<Item>(
+            &format!("{BASE}/{}/items/{}", item.collection_id, item.href),
+            "PUT",
+            Some(json!({ "data": data })),
+            csrf,
+            Some(etag(&item.id, item.revision)),
+        )
+        .await
+            && change.reason.is_empty()
+        {
+            change.reason = e.message;
+        }
+    }
+    let left = every_person(group)
+        .await
+        .map_err(|e| format!("The result could not be checked. {e} Try again to finish."))?;
+    let (remaining, read_only): (Vec<&Item>, Vec<&Item>) = left
+        .items
+        .iter()
+        .partition(|item| writable.contains(&item.collection_id));
+    let still: HashSet<&str> = remaining.iter().map(|item| item.id.as_str()).collect();
+    change.changed = targets
+        .iter()
+        .filter(|item| !still.contains(item.id.as_str()))
+        .count();
+    change.read_only = read_only.len();
+    change.remaining = remaining
+        .iter()
+        .map(|item| display_name(&item.data, "firstLast"))
+        .collect();
+    Ok(change)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -428,68 +580,79 @@ fn norm_name(data: &Value) -> String {
         .join(" ")
 }
 
+/// The most duplicate suggestions offered at once.
+const SUGGESTIONS: usize = 1000;
+
 /// Detects likely duplicate contact pairs by shared email, normalized phone, or exact name.
 pub fn find_duplicates(items: &[Item], dismissed: &HashSet<String>) -> Vec<DuplicatePair> {
+    let values = |data: &Value, field: &str| -> Vec<String> {
+        data[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["value"].as_str())
+            .map(str::to_owned)
+            .collect()
+    };
+    // Each contact's comparable values, strongest reason first, and who else has them.
+    let keys: Vec<HashSet<(u8, String)>> = items
+        .iter()
+        .map(|item| {
+            let emails = values(&item.data, "emails")
+                .into_iter()
+                .map(|e| e.trim().to_lowercase())
+                .filter(|e| !e.is_empty())
+                .map(|e| (0, e));
+            let phones = values(&item.data, "phones")
+                .into_iter()
+                .map(|p| norm_phone(&p))
+                .filter(|p| p.len() >= 7)
+                .map(|p| (1, p));
+            let name = Some(norm_name(&item.data))
+                .filter(|n| !n.is_empty())
+                .map(|n| (2, n));
+            emails.chain(phones).chain(name).collect()
+        })
+        .collect();
+    let mut holders: HashMap<&(u8, String), Vec<usize>> = HashMap::new();
+    for (i, set) in keys.iter().enumerate() {
+        for key in set {
+            holders.entry(key).or_default().push(i);
+        }
+    }
     let mut pairs = Vec::new();
-    let mut seen_keys = HashSet::new();
-    let cap = items.len().min(400);
-    for i in 0..cap {
-        let a = &items[i];
-        let a_emails: HashSet<String> = a.data["emails"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v["value"].as_str())
-            .map(|e| e.trim().to_lowercase())
-            .filter(|e| !e.is_empty())
-            .collect();
-        let a_phones: HashSet<String> = a.data["phones"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v["value"].as_str())
-            .map(norm_phone)
-            .filter(|p| p.len() >= 7)
-            .collect();
-        let a_name = norm_name(&a.data);
-        for b in items.iter().take(cap).skip(i + 1) {
-            let reason = if b.data["emails"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v["value"].as_str())
-                .any(|e| a_emails.contains(&e.trim().to_lowercase()))
-            {
-                Some("Same email address")
-            } else if b.data["phones"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v["value"].as_str())
-                .map(norm_phone)
-                .any(|p| p.len() >= 7 && a_phones.contains(&p))
-            {
-                Some("Same phone number")
-            } else if !a_name.is_empty() && a_name == norm_name(&b.data) {
-                Some("Same name")
+    for (i, a) in items.iter().enumerate() {
+        let mut matches: BTreeMap<usize, u8> = BTreeMap::new();
+        for key in &keys[i] {
+            for j in holders[key].iter().copied().filter(|j| *j > i) {
+                let kind = matches.entry(j).or_insert(key.0);
+                *kind = key.0.min(*kind);
+            }
+        }
+        for (j, kind) in matches {
+            let b = &items[j];
+            let (k1, k2) = if a.id <= b.id {
+                (&a.id, &b.id)
             } else {
-                None
+                (&b.id, &a.id)
             };
-            if let Some(reason) = reason {
-                let (k1, k2) = if a.id <= b.id {
-                    (&a.id, &b.id)
-                } else {
-                    (&b.id, &a.id)
-                };
-                let key = format!("{k1}::{k2}");
-                if !dismissed.contains(&key) && seen_keys.insert(key.clone()) {
-                    pairs.push(DuplicatePair {
-                        key,
-                        reason: reason.to_owned(),
-                        primary: a.clone(),
-                        secondary: b.clone(),
-                    });
+            let key = format!("{k1}::{k2}");
+            if dismissed.contains(&key) {
+                continue;
+            }
+            pairs.push(DuplicatePair {
+                key,
+                reason: match kind {
+                    0 => "Same email address",
+                    1 => "Same phone number",
+                    _ => "Same name",
                 }
+                .to_owned(),
+                primary: a.clone(),
+                secondary: b.clone(),
+            });
+            if pairs.len() >= SUGGESTIONS {
+                return pairs;
             }
         }
     }
@@ -666,4 +829,61 @@ pub fn search_params(pairs: &[(&str, String)]) -> String {
         params.append(k, v);
     }
     params.to_string().as_string().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn person(id: usize, data: Value) -> Item {
+        Item {
+            id: format!("{id:04}"),
+            collection_id: "book".into(),
+            href: format!("{id}.vcf"),
+            revision: 1,
+            data,
+        }
+    }
+
+    #[test]
+    fn group_change_reports_who_is_left() {
+        let mut change = GroupChange {
+            changed: 205,
+            read_only: 2,
+            ..Default::default()
+        };
+        assert_eq!(change.problem(), None);
+        change.changed = 200;
+        change.remaining = ["A", "B", "C", "D", "E"].map(str::to_owned).to_vec();
+        change.reason = "Changed elsewhere.".into();
+        assert_eq!(
+            change.problem().unwrap(),
+            "Updated 200 of 205 contacts. Still in the group: A, B, C and 2 more. Changed elsewhere. Try again to finish."
+        );
+    }
+
+    #[test]
+    fn duplicates_are_found_past_the_first_pages() {
+        let mut items: Vec<Item> = (0..900)
+            .map(|i| person(i, json!({ "displayName": format!("Person {i}") })))
+            .collect();
+        items[1].data["phones"] = json!([{ "value": "+1 (555) 010-0000" }]);
+        items[1].data["emails"] = json!([{ "value": "One@example.com" }]);
+        items[899].data["phones"] = json!([{ "value": "15550100000" }]);
+        items[898].data["emails"] = json!([{ "value": "one@example.com " }]);
+        items[898].data["displayName"] = json!("person 1");
+        let pairs = find_duplicates(&items, &HashSet::new());
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|p| (p.secondary.id.as_str(), p.reason.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("0898", "Same email address"),
+                ("0899", "Same phone number")
+            ]
+        );
+        let dismissed = HashSet::from([pairs[0].key.clone()]);
+        assert_eq!(find_duplicates(&items, &dismissed).len(), 1);
+    }
 }

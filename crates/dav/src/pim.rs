@@ -1,14 +1,16 @@
 //! CardDAV and CalDAV (`next/runtime/pim/dav.ts`), using the same checked domain operations
 //! as native edits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::ical::{self, Component};
 use crate::xml::{self, D, Xml, escape};
-use crate::{App, Dav, DavError, DavResult, Principal, Request, encode_component, http_date};
+use crate::{
+    App, Dav, DavError, DavResult, Principal, Request, check_write, encode_component, http_date,
+};
 
 pub const CARDDAV: &str = "urn:ietf:params:xml:ns:carddav";
 pub const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
@@ -41,12 +43,17 @@ pub struct Resource {
 /// Dar's `service_pim` operations used by DAV.
 pub trait PimBackend: Send + Sync + 'static {
     fn collections(&self, session: &str) -> DavResult<Vec<Collection>>;
-    fn list(
+    fn list(&self, session: &str, collection_id: &str) -> DavResult<Vec<Resource>>;
+    /// One resource, without reading the rest of its collection; `None` when `href` names
+    /// nothing, valid or not. `write` looks it up to change it, which a write-only password
+    /// may do: `content` can then be empty.
+    fn find(
         &self,
         session: &str,
         collection_id: &str,
-        metadata_only: bool,
-    ) -> DavResult<Vec<Resource>>;
+        href: &str,
+        write: bool,
+    ) -> DavResult<Option<Resource>>;
     /// Validate and store `content`; `revision` 0 creates. Returns the stored row.
     fn put(
         &self,
@@ -71,14 +78,12 @@ pub fn pim_etag(id: &str, revision: u64) -> String {
 
 /// `requireMatch`: creating needs `If-None-Match: *`; changing needs the current `If-Match`.
 fn require_match(request: &Request, row: Option<&Resource>) -> DavResult<u64> {
+    let tag = row.map(|r| pim_etag(&r.id, r.revision));
+    check_write(&request.headers, tag.as_deref())?;
     match row {
         None if request.header("if-none-match") == Some("*") => Ok(0),
-        None => Err(DavError::new(428, "preconditionRequired")),
-        Some(row) => match request.header("if-match") {
-            None => Err(DavError::new(428, "preconditionRequired")),
-            Some(m) if m == pim_etag(&row.id, row.revision) => Ok(row.revision),
-            Some(_) => Err(DavError::new(412, "revisionConflict")),
-        },
+        Some(row) if request.headers.contains_key(header::IF_MATCH) => Ok(row.revision),
+        _ => Err(DavError::new(428, "preconditionRequired")),
     }
 }
 
@@ -390,11 +395,6 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
     }
     let href = tail.get(1).copied();
     let path = collection.map_or_else(|| pathname.to_owned(), |c| format!("{home}{}/", c.id));
-    let items: Vec<Resource> = match collection {
-        Some(c) => dav.pim.list(session, &c.id, write)?,
-        None => Vec::new(),
-    };
-    let resource = href.and_then(|h| items.iter().find(|r| r.href == h));
     let ctx = Context {
         kind,
         principal: principal_href.clone(),
@@ -429,14 +429,21 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
             if depth != "0" && depth != "1" {
                 return Err(DavError::new(403, "finiteDepthRequired"));
             }
-            if href.is_some() && resource.is_none() {
-                return Err(DavError::not_found());
-            }
+            let resource = match (collection, href) {
+                (Some(c), Some(h)) => Some(
+                    dav.pim
+                        .find(session, &c.id, h, false)?
+                        .ok_or(DavError::not_found())?,
+                ),
+                _ => None,
+            };
             let name = resource
+                .as_ref()
                 .map(|r| r.href.clone())
                 .or(collection.map(|c| c.name.clone()))
                 .unwrap_or_else(|| principal.username.clone());
             let row = resource
+                .as_ref()
                 .map(Row::Resource)
                 .or(collection.map(Row::Collection));
             let mut result = vec![response(
@@ -464,8 +471,8 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
                 ));
             }
             if depth != "0" && href.is_none() {
-                if collection.is_some() {
-                    for row in &items {
+                if let Some(c) = collection {
+                    for row in &dav.pim.list(session, &c.id)? {
                         result.push(response(
                             &format!("{path}{}", row.href),
                             &ctx.props(&row.href, false, Some(Row::Resource(row))),
@@ -485,7 +492,8 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
             Ok(multi(result))
         }
         "REPORT" => {
-            let (Some(_), None, Some(report)) = (collection, href, request_xml.as_ref()) else {
+            let (Some(collection), None, Some(report)) = (collection, href, request_xml.as_ref())
+            else {
                 return Err(DavError::new(403, "invalidReport"));
             };
             let (ns, prefix) = if kind == PimKind::Contacts {
@@ -502,7 +510,7 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
             if report.name.ends_with("multiget") {
                 let base =
                     url::Url::parse(&dav.origin).map_err(|_| DavError::bad("invalidHref"))?;
-                let mut responses = Vec::new();
+                let mut wanted: Vec<(String, String)> = Vec::new();
                 for node in report.children(D, "href") {
                     let target = base
                         .join(node.text.trim())
@@ -514,13 +522,35 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
                     let Some(name) = name.filter(|_| target.origin() == base.origin()) else {
                         return Err(DavError::bad("invalidHref"));
                     };
-                    responses.push(match items.iter().find(|r| r.href == name) {
-                        Some(row) => response(target.path(), &ctx.props(&row.href, false, Some(Row::Resource(row))), requested),
-                        None => format!("<d:response><d:href>{}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>", escape(target.path())),
-                    });
+                    wanted.push((target.path().to_owned(), name.to_owned()));
                 }
-                return Ok(multi(responses));
+                // One lookup or one listing, never a call per href.
+                let items = match wanted.first() {
+                    None => Vec::new(),
+                    Some((_, name)) if wanted.iter().all(|(_, n)| n == name) => dav
+                        .pim
+                        .find(session, &collection.id, name, false)?
+                        .into_iter()
+                        .collect(),
+                    Some(_) => dav.pim.list(session, &collection.id)?,
+                };
+                let rows: HashMap<&str, &Resource> =
+                    items.iter().map(|r| (r.href.as_str(), r)).collect();
+                return Ok(multi(
+                    wanted
+                        .iter()
+                        .map(|(path, name)| match rows.get(name.as_str()) {
+                            Some(row) => response(
+                                path,
+                                &ctx.props(&row.href, false, Some(Row::Resource(row))),
+                                requested,
+                            ),
+                            None => format!("<d:response><d:href>{}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>", escape(path)),
+                        })
+                        .collect(),
+                ));
             }
+            let items = dav.pim.list(session, &collection.id)?;
             let mut rows: Vec<&Resource> = items.iter().collect();
             if let Some(filter) = report.child(ns, "filter") {
                 rows = if kind == PimKind::Contacts {
@@ -545,9 +575,10 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
             let (Some(collection), Some(href)) = (collection, href) else {
                 return Err(DavError::new(405, "methodNotAllowed"));
             };
+            let find = || dav.pim.find(session, &collection.id, href, write);
             match method {
                 "GET" | "HEAD" => {
-                    let resource = resource.ok_or(DavError::not_found())?;
+                    let resource = find()?.ok_or(DavError::not_found())?;
                     let content_type = if kind == PimKind::Contacts {
                         "text/vcard; charset=utf-8"
                     } else {
@@ -574,7 +605,8 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
                     Ok(r)
                 }
                 "PUT" => {
-                    let revision = require_match(request, resource)?;
+                    let resource = find()?;
+                    let revision = require_match(request, resource.as_ref())?;
                     if request.body.len() > 262_144 {
                         return Err(DavError::new(413, "requestTooLarge"));
                     }
@@ -589,8 +621,8 @@ fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
                     Ok((status, [(header::ETAG, pim_etag(&row.id, row.revision))]).into_response())
                 }
                 "DELETE" => {
-                    let resource = resource.ok_or(DavError::not_found())?;
-                    let revision = require_match(request, Some(resource))?;
+                    let resource = find()?.ok_or(DavError::not_found())?;
+                    let revision = require_match(request, Some(&resource))?;
                     dav.pim.delete(session, &collection.id, href, revision)?;
                     Ok(StatusCode::NO_CONTENT.into_response())
                 }

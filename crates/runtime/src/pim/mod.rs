@@ -144,6 +144,12 @@ impl<'a> Pim<'a> {
             let payload = json!({ "collectionId": collection["id"], "href": href, "revision": revision, "id": crate::auth::uuid(), "uid": uid, "content": note.0, "projection": note.1.to_string() });
             return self.call("put", payload).await;
         }
+        let parsed = Self::prepare_edit(kind, input, previous)?;
+        let payload = json!({ "collectionId": collection["id"], "href": href, "revision": revision, "id": crate::auth::uuid(), "uid": parsed.uid, "content": parsed.content, "projection": parsed.data.to_string() });
+        self.call("put", payload).await
+    }
+
+    fn prepare_edit(kind: &str, input: &Value, previous: Option<&str>) -> Result<Parsed> {
         let task = kind == "calendar"
             && match input["content"].as_str() {
                 Some(content) => tasks::is_task(content),
@@ -212,8 +218,7 @@ impl<'a> Pim<'a> {
                 "A resource UID cannot change; create another resource instead.",
             ));
         }
-        let payload = json!({ "collectionId": collection["id"], "href": href, "revision": revision, "id": crate::auth::uuid(), "uid": parsed.uid, "content": parsed.content, "projection": parsed.data.to_string() });
-        self.call("put", payload).await
+        Ok(parsed)
     }
 
     pub async fn import(&self, collection: &Value, text: &str) -> Result<Value> {
@@ -813,9 +818,32 @@ pub async fn handle(
             Method::PUT => {
                 let revision = require_match(headers, &old)?;
                 let input = Value::Object(json_body(body, 3 * 1024 * 1024).await?);
-                let row = pim
-                    .put(&collection, href, &input, revision, old["content"].as_str())
-                    .await?;
+                let previous = old["content"].as_str();
+                let row = if let Some(target) = input.get("targetCollectionId") {
+                    if target == id
+                        || input.get("occurrenceId").is_some()
+                        || input.get("cancelOccurrence").is_some()
+                    {
+                        return Err(invalid(
+                            "Choose another collection and move the entire item.",
+                        ));
+                    }
+                    let mut payload = json!({
+                        "collectionId": id, "href": href, "revision": revision,
+                        "id": old["id"], "targetCollectionId": target,
+                    });
+                    // A plain move preserves the original bytes. Apply any form
+                    // edits to the original vCard or series in the same write.
+                    if input.get("data").is_some() || input.get("content").is_some() {
+                        let edited = Pim::prepare_edit(kind, &input, previous)?;
+                        payload["content"] = json!(edited.content);
+                        payload["projection"] = json!(edited.data.to_string());
+                    }
+                    pim.call("move", payload).await?
+                } else {
+                    pim.put(&collection, href, &input, revision, previous)
+                        .await?
+                };
                 return Ok(respond(
                     &pim,
                     with_data(row.clone()),

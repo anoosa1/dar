@@ -24,8 +24,10 @@ const LETTERS: [char; 27] = [
 pub fn ContactsList(
     title: Signal<String>,
     rows: Memo<Vec<Item>>,
+    /// Matching contacts on every page, not only the rows shown.
+    match_count: Memo<usize>,
     books: RwSignal<Vec<Collection>>,
-    loading: RwSignal<bool>,
+    loading: Memo<bool>,
     sort: RwSignal<String>,
     name_order: Signal<String>,
     view_mode: RwSignal<String>,
@@ -77,7 +79,7 @@ pub fn ContactsList(
     view! {
         <div class="contacts-heading">
             <h1>{move || title.get()}</h1>
-            <span class="contacts-count-pill" aria-hidden="true">{move || rows.with(Vec::len)}</span>
+            <span class="contacts-count-pill" aria-hidden="true">{move || match_count.get()}</span>
             {move || (!active_group.with(String::is_empty)).then(|| {
                 let g = active_group.get();
                 view! {

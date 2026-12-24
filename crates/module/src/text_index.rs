@@ -37,8 +37,13 @@ pub fn is_text_file(name: &str, media_type: &str) -> bool {
         || extension.is_some_and(|e| TEXT_EXTENSIONS.contains(&e.as_str()))
 }
 
+/// The most blobs one answer lists. Each call reads every file entry, so the worker asks for
+/// many at once.
+const PENDING_LIMIT: u32 = 10_000;
+
+/// Stored text content without a row in `blob_texts`, by blob ID after `after`.
 pub fn blobs_without_text(ctx: &ReducerContext, after: &str, limit: u32) -> Res<Value> {
-    if !(1..=200).contains(&limit) {
+    if !(1..=PENDING_LIMIT).contains(&limit) {
         return fail("invalidInput");
     }
     let mut ids: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
@@ -48,23 +53,16 @@ pub fn blobs_without_text(ctx: &ReducerContext, after: &str, limit: u32) -> Res<
             || !is_blob_id(&entry.blob_id)
             || entry.blob_id.as_str() <= after
             || entry.size > TEXT_INDEX_BYTES
-        {
-            continue;
-        }
-        if !is_text_file(&entry.name, &entry.media_type)
-            || ctx
-                .db
-                .blob_texts()
-                .id()
-                .find(entry.blob_id.clone())
-                .is_some()
+            || !is_text_file(&entry.name, &entry.media_type)
         {
             continue;
         }
         ids.insert(entry.blob_id, entry.size);
     }
     Ok(Value::Array(
+        // Looking for a text reads all of it: once per blob, and only until the answer is full.
         ids.into_iter()
+            .filter(|(id, _)| ctx.db.blob_texts().id().find(id.clone()).is_none())
             .take(limit as usize)
             .map(|(id, size)| json!({ "id": id, "size": size }))
             .collect(),
@@ -144,4 +142,69 @@ pub fn service_record_texts(ctx: &ReducerContext, items: String) -> Res<()> {
         ctx,
         &serde_json::from_str(&items).map_err(|_| "invalidInput".to_owned())?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{setup, tx};
+
+    #[test]
+    fn pending_texts_are_listed_in_pages() {
+        let test = setup();
+        let blob = |n: usize| format!("{n:064x}");
+        let entry = |n: usize, name: String, blob_id: String| FileEntry {
+            id: format!("file-{n}"),
+            owner_id: "owner".into(),
+            parent_id: String::new(),
+            list_key: format!("owner//{name}"),
+            name,
+            kind: "file".into(),
+            blob_id,
+            size: 4.0,
+            media_type: "application/octet-stream".into(),
+            revision: 1,
+            modified_at: 0.0,
+            trashed: false,
+            favorite: false,
+        };
+        tx(&test, |ctx| {
+            for n in 0..300 {
+                ctx.db
+                    .file_entries()
+                    .insert(entry(n, format!("{n}.md"), blob(n)));
+            }
+            // Repeated content is listed once, and only for a text name.
+            let entries = ctx.db.file_entries();
+            entries.insert(entry(300, "copy.txt".into(), blob(7)));
+            entries.insert(entry(301, "same.bin".into(), blob(8)));
+            entries.insert(entry(302, "image.png".into(), blob(999)));
+            for n in [0, 5] {
+                ctx.db.blob_texts().insert(BlobText {
+                    id: blob(n),
+                    text: String::new(),
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        let pending = |after: &str, limit: u32| {
+            tx(&test, |ctx| blobs_without_text(ctx, after, limit)).map(|found| {
+                found
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i["id"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let all: Vec<String> = (0..300).filter(|n| ![0, 5].contains(n)).map(blob).collect();
+        assert_eq!(pending("", PENDING_LIMIT).unwrap(), all, "one read for all");
+        // The recorded texts do not count towards a page.
+        assert_eq!(pending("", 5).unwrap(), all[..5]);
+        assert_eq!(pending(&all[4], 5).unwrap(), all[5..10]);
+        assert!(pending(&all[297], 5).unwrap().is_empty());
+        assert_eq!(pending("", 0), Err("invalidInput".into()));
+        assert_eq!(pending("", PENDING_LIMIT + 1), Err("invalidInput".into()));
+    }
 }

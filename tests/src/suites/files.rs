@@ -1,10 +1,14 @@
 //! Files on real storage (`files.integration.test.ts`): immutable uploads, ranges, revisions,
 //! versions, copies, cycles, trash and restore; isolation between people, grants, live
-//! revocation and public links; storage limits.
+//! revocation and public links; storage limits; emptying the trash and what the overview counts;
+//! in the browser, where queued uploads go and what emptying Deleted files covers.
 
 use dar_acceptance::prelude::*;
 use dar_acceptance::session::Upload;
+use futures_util::future::join_all;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 pub const SUITE: Suite = Suite {
     name: "files",
@@ -12,6 +16,9 @@ pub const SUITE: Suite = Suite {
         case!(immutable_upload_and_trash, 40),
         case!(isolation_grants_and_public_links, 40),
         case!(storage_limits, 40),
+        case!(empty_trash_and_overview, 90),
+        case!(queued_uploads_keep_their_folder, 90),
+        case!(empty_trash_covers_what_was_confirmed, 90),
     ],
 };
 
@@ -475,5 +482,226 @@ pub async fn storage_limits(t: &Ctx) -> Result<()> {
         "x".repeat(100),
     )
     .await?;
+    Ok(())
+}
+
+const PERSON_PASSWORD: &str = "a separate person password";
+
+/// A new person, so what others keep in their trash does not count.
+async fn person(base: &str) -> Result<(String, Session)> {
+    let username = format!("files-{}", &uuid()[..8]);
+    login(base)
+        .await?
+        .post(
+            "/api/v1/auth/users",
+            &json!({"username": username, "displayName": "Files person", "password": PERSON_PASSWORD}),
+        )
+        .await?
+        .expect(201)?;
+    let session = login_as(base, &username, PERSON_PASSWORD).await?;
+    Ok((username, session))
+}
+
+async fn folder(db: &Live, parent: &str, name: &str) -> Result<String> {
+    let id = uuid();
+    reducer(|done| {
+        db.reducers
+            .create_folder_then(id.clone(), parent.into(), name.into(), done)
+    })
+    .await?;
+    Ok(id)
+}
+
+/// Moves an entry to the trash at its current revision.
+async fn trash(db: &Live, id: &str) -> Result<()> {
+    let details = procedure(|done| db.procedures.file_details_then(id.into(), done)).await?;
+    let revision = details["entry"]["revision"].as_u64().context("revision")? as u32;
+    reducer(|done| db.reducers.trash_entry_then(id.into(), revision, done)).await
+}
+
+async fn trash_folders(db: &Live, count: usize) -> Result<()> {
+    for batch in (0..count).collect::<Vec<_>>().chunks(25) {
+        join_all(batch.iter().map(|n| async move {
+            let id = folder(db, "", &format!("Trashed {n:03}")).await?;
+            trash(db, &id).await
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    }
+    Ok(())
+}
+
+async fn overview(db: &Live) -> Result<Value> {
+    procedure(|done| db.procedures.files_overview_then(done)).await
+}
+
+pub async fn empty_trash_and_overview(t: &Ctx) -> Result<()> {
+    let base = t.fixture().await?.base.clone();
+    let (_, session) = person(&base).await?;
+    let db = session.connect().await?;
+    let outer = folder(&db, "", "Outer").await?;
+    let inner = folder(&db, &outer, "Inner").await?;
+    let file = upload_with(
+        &session,
+        "nested.bin",
+        vec![7u8; 4096],
+        Upload {
+            parent_id: &inner,
+            ..Upload::default()
+        },
+    )
+    .await?
+    .file_id;
+    reducer(|done| db.reducers.favorite_entry_then(file.clone(), true, 1, done)).await?;
+    let before = overview(&db).await?;
+    assert_eq!(before["counts"]["favorites"], 1);
+    assert_eq!(before["storage"]["activeBytes"].as_f64(), Some(4096.0));
+
+    trash(&db, &outer).await?;
+    let trashed = overview(&db).await?;
+    assert_eq!(trashed["counts"]["favorites"], 0);
+    assert_eq!(trashed["counts"]["trash"], 1);
+    assert_eq!(trashed["storage"]["activeBytes"].as_f64(), Some(0.0));
+    assert_eq!(trashed["storage"]["trashBytes"].as_f64(), Some(4096.0));
+    let revision = trashed["trashItems"][0][1].as_u64().context("revision")? as u32;
+    reducer(|done| {
+        db.reducers
+            .restore_entry_then(outer.clone(), revision, done)
+    })
+    .await?;
+    let restored = overview(&db).await?;
+    assert_eq!(restored["counts"], before["counts"]);
+    assert_eq!(restored["storage"], before["storage"]);
+
+    trash_folders(&db, 501).await?;
+    assert_eq!(overview(&db).await?["counts"]["trash"], 501);
+    reducer(|done| db.reducers.empty_trash_then(done)).await?;
+    let emptied = overview(&db).await?;
+    assert_eq!(emptied["counts"]["trash"], 0);
+    assert_eq!(emptied["counts"]["favorites"], 1, "active files stay");
+    Ok(())
+}
+
+/// Five files are chosen in All files; the person opens another folder while the first four
+/// wait. All five land where they were chosen.
+pub async fn queued_uploads_keep_their_folder(t: &Ctx) -> Result<()> {
+    let base = t.fixture().await?.base.clone();
+    let (username, session) = person(&base).await?;
+    let db = session.connect().await?;
+    let other = folder(&db, "", "Other").await?;
+    let context = Browser::shared()
+        .await?
+        .new_context(ContextOptions::sized(1440, 950))
+        .await?;
+    let page = context.new_page().await?;
+    ui::sign_in(&page, &base, &username, PERSON_PASSWORD).await?;
+    page.get_by_role("button", "Other").wait_for().await?;
+
+    let (gate, held) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    let (route_gate, route_held) = (gate.clone(), held.clone());
+    page.route("**/api/v1/files/uploads", Some(4), move |route| {
+        let (gate, held) = (route_gate.clone(), route_held.clone());
+        async move {
+            held.add_permits(1);
+            gate.acquire().await?.forget();
+            route.continue_().await
+        }
+    })
+    .await?;
+    page.get_by_label("Choose files to upload")
+        .set_input_files(
+            (1..=5)
+                .map(|n| FilePayload::new(&format!("Queued {n}.txt"), "text/plain", format!("{n}")))
+                .collect(),
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(20), held.acquire_many(4))
+        .await
+        .context("four reservations were not sent")??
+        .forget();
+    page.get_by_role("button", "Other").click().await?;
+    page.get_by_role("heading", "Other").wait_for().await?;
+    gate.add_permits(4);
+
+    let names = |parent: String| {
+        let session = &session;
+        async move {
+            let found = session
+                .get_json(&format!("/api/v1/files/picker?parentId={parent}&kind=file"))
+                .await?;
+            Ok::<_, Error>(
+                found["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i["name"].as_str())
+                    .filter(|n| n.starts_with("Queued"))
+                    .count(),
+            )
+        }
+    };
+    eventually(Duration::from_secs(20), "all five in All files", || async {
+        Ok((names(String::new()).await? == 5).then_some(()))
+    })
+    .await?;
+    assert_eq!(names(other).await?, 0);
+    assert_eq!(
+        page.get_by_role("region", "Uploads")
+            .get_by_text("To All files")
+            .count()
+            .await?,
+        5,
+        "each transfer names its destination"
+    );
+    page.screenshot(t.screenshot("files-upload-destination.png"), true)
+        .await?;
+    context.close().await?;
+    Ok(())
+}
+
+/// The confirmation covers the items in the trash when it opened, over more than one listing
+/// page and folders trashed inside each other; an item trashed after that stays.
+pub async fn empty_trash_covers_what_was_confirmed(t: &Ctx) -> Result<()> {
+    let base = t.fixture().await?.base.clone();
+    let (username, session) = person(&base).await?;
+    let db = session.connect().await?;
+    let outer = folder(&db, "", "Outer").await?;
+    let inner = folder(&db, &outer, "Inner").await?;
+    trash(&db, &inner).await?;
+    trash(&db, &outer).await?;
+    trash_folders(&db, 210).await?;
+    let late = folder(&db, "", "Trashed later").await?;
+
+    let context = Browser::shared()
+        .await?
+        .new_context(ContextOptions::sized(1440, 950))
+        .await?;
+    let page = context.new_page().await?;
+    ui::sign_in(&page, &base, &username, PERSON_PASSWORD).await?;
+    page.get_by_role("button", "Deleted files").click().await?;
+    page.get_by_role("button", "Empty deleted files")
+        .click()
+        .await?;
+    let dialog = page.get_by_role("dialog", "Empty deleted files?");
+    dialog
+        .get_by_text(contains("This permanently removes 212 items"))
+        .wait_for()
+        .await?;
+    trash(&db, &late).await?;
+    dialog
+        .get_by_role("button", "Empty deleted files")
+        .click()
+        .await?;
+    page.get_by_text("Deleted files emptied.")
+        .wait_for()
+        .await?;
+    page.get_by_role("button", "Trashed later")
+        .wait_for()
+        .await?;
+    let left = overview(&db).await?;
+    assert_eq!(left["counts"]["trash"], 1);
+    assert_eq!(left["trashItems"][0][0], late.as_str());
+    context.close().await?;
     Ok(())
 }

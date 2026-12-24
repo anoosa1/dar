@@ -125,6 +125,25 @@ pub async fn scoped_app_passwords_webdav(t: &Ctx) -> Result<()> {
         412
     );
 
+    // A download resumed across the update starts over; one of the current version continues.
+    for (validator, status, content) in [
+        (&plain_etag, 200, "version two"),
+        (&update_etag, 206, "two"),
+    ] {
+        let resumed = dav_request(
+            "GET",
+            &file,
+            &[
+                ("authorization", &auth),
+                ("range", "bytes=8-"),
+                ("if-range", validator),
+            ],
+            None,
+        )
+        .await?;
+        assert_eq!((resumed.status, resumed.text().as_str()), (status, content));
+    }
+
     let moved = format!("{folder}moved.txt");
     let copy = format!("{folder}copy.txt");
     assert_eq!(
@@ -204,6 +223,24 @@ pub async fn scoped_app_passwords_webdav(t: &Ctx) -> Result<()> {
         .await?
         .status,
         204
+    );
+    assert_eq!(
+        dav_request("GET", &moved, &[("authorization", &auth)], None)
+            .await?
+            .status,
+        404
+    );
+    // A save based on the deleted file does not bring it back.
+    assert_eq!(
+        dav_request(
+            "PUT",
+            &moved,
+            &[("authorization", &auth), ("if-match", &current_etag)],
+            Some(b"stale".to_vec()),
+        )
+        .await?
+        .status,
+        412
     );
     assert_eq!(
         dav_request("GET", &moved, &[("authorization", &auth)], None)

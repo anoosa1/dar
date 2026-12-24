@@ -6,8 +6,8 @@ use leptos::task::spawn_local;
 use serde_json::{Value, json};
 
 use super::model::{
-    ITEMS_BASE, TaskData, TaskEditorMode, TaskItem, date_slice, priority_class, task_status_label,
-    visible_url,
+    ITEMS_BASE, TaskData, TaskEditorMode, TaskItem, date_slice, is_conflict, priority_class,
+    task_status_label, visible_url,
 };
 use crate::api::BrowserSession;
 use crate::date_popover::add_days;
@@ -287,7 +287,11 @@ pub fn TaskEditor(
                     on_save.try_run(row);
                 }
                 Err(cause) => {
-                    error.try_set(cause.message);
+                    error.try_set(if is_conflict(&cause) {
+                        "This task was changed or removed elsewhere, so nothing was overwritten. Open it again to edit the current version.".into()
+                    } else {
+                        cause.message
+                    });
                     busy.try_set(false);
                 }
             }

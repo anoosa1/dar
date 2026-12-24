@@ -793,7 +793,8 @@ pub fn delete_entry(ctx: &ReducerContext, id: String, expectedRevision: u32) -> 
     delete_for(ctx, &user.id, &id, expected_revision, Unlock::Caller)
 }
 
-/// Permanently deletes every trashed item owned by the caller.
+/// Permanently deletes every trashed item owned by the caller, or none of them: success means
+/// the trash is empty. Files in the browser deletes the items the person confirmed instead.
 #[spacetimedb::reducer]
 pub fn empty_trash(ctx: &ReducerContext) -> Res<()> {
     let user = caller(ctx)?;
@@ -807,7 +808,6 @@ pub fn empty_trash(ctx: &ReducerContext) -> Res<()> {
             upper.as_ref().map(String::as_str),
         ))
         .filter(|e| e.owner_id == user.id && e.trashed)
-        .take(500)
         .collect();
     for entry in trashed {
         // Re-fetch in case deleting a trashed folder already removed a nested entry.
@@ -822,6 +822,8 @@ pub fn empty_trash(ctx: &ReducerContext) -> Res<()> {
 }
 
 // ---------- Uploads ----------
+
+const UPLOAD_LEASE_MS: f64 = 3_600_000.0;
 
 pub(crate) fn valid_media_type(value: &str) -> bool {
     let token = |s: &str| {
@@ -881,7 +883,7 @@ pub fn begin_upload_for(
         reserved: usage.reserved + size,
         ..usage
     });
-    let expires_at = now(tx) + 3_600_000.0;
+    let expires_at = now(tx) + UPLOAD_LEASE_MS;
     let upload = Upload {
         id: id.into(),
         session_id: upload_key.into(),
@@ -936,19 +938,26 @@ pub fn service_begin_upload(
     })
 }
 
+/// Called when a PUT starts and periodically as the runtime receives more bytes.
+/// Never renew a cancelled, completed or already expired reservation.
 #[spacetimedb::procedure]
 pub fn service_upload(ctx: &mut ProcedureContext, sessionId: String, id: String) -> String {
     let session_id = sessionId;
     run(ctx, |tx| {
         service(tx)?;
         from_session(tx, &session_id)?;
-        let upload = tx
+        let mut upload = tx
             .db
             .uploads()
             .id()
             .find(id.clone())
             .filter(|u| u.session_id == session_id && u.expires_at > now(tx))
             .ok_or("notFound")?;
+        if upload.state == "uploading" && upload.expires_at - now(tx) <= UPLOAD_LEASE_MS * 0.75 {
+            upload.expires_at = now(tx) + UPLOAD_LEASE_MS;
+            upload.expires_key = format!("{:016}", upload.expires_at as u64);
+            tx.db.uploads().id().update(upload.clone());
+        }
         serde_json::to_string(&upload).map_err(|_| "internal".into())
     })
 }

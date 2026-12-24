@@ -781,9 +781,16 @@ pub fn pim_operation(
         return fail("forbidden");
     }
     if operation == "move" {
-        let Some(old) = old.filter(|_| batch) else {
-            return fail("invalidInput");
-        };
+        let old = old.ok_or("notFound")?;
+        if !batch {
+            // Tasks and notes use the workspace batch to preserve relationships.
+            if c.kind == "notes" || projection(&old)["kind"] == "task" {
+                return fail("invalidInput");
+            }
+            if p["id"] != old.id {
+                return fail("conflict");
+            }
+        }
         expected(old.revision, &p["revision"])?;
         let (target, target_role) = collection(ctx, user_id, &p["targetCollectionId"], true)?;
         if ctx
@@ -799,6 +806,16 @@ pub fn pim_operation(
         }
         if target.id == c.id {
             return Ok(serde_json::to_value(old).unwrap_or_default());
+        }
+        if ctx
+            .db
+            .pim_resources()
+            .collection_id()
+            .filter(target.id.as_str())
+            .count()
+            >= 10_000
+        {
+            return fail("operationTooLarge");
         }
         if ctx
             .db

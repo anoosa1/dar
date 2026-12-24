@@ -42,6 +42,14 @@ pub struct Editor {
     pub collection_id: String,
 }
 
+/// What the event popover asks for; each needs the event's full item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventAction {
+    Edit,
+    Duplicate,
+    Delete,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuickCreate {
     pub date: String,

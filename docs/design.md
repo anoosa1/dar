@@ -73,7 +73,9 @@ Selected [search mock A](spacetimedb/search-palette-mocks.html) (spotlight) over
   installed apps' own-user data. Never another account's or a disabled app's data.
 - Group results by app (with a count) with keyboard selection and loading, empty,
   partial-error and retry states. Rows use the app's glyph (initials for contacts,
-  file-type tiles) and highlight the match. Bound scans and say when truncated.
+  file-type tiles) and highlight the match. Each app has a chance to return results
+  even when Files uses the shared scan budget. Show when a search was partial,
+  including when it found no matches.
 - Ctrl/Cmd+K works outside open editors/dialogs. Apps do not add their own
   duplicate search or tag/category filter fields.
 
@@ -150,11 +152,14 @@ Selected from [settings mock B](spacetimedb/settings-revamp-mock-b.html) over
   `Favorites`, `Shared` with *Shared with you* / *Shared by you* / *Public links* sub-tabs,
   `Locked folder`, `Deleted files`) and a storage meter card at the bottom. Upload lives inside the
   `+ New` menu (Folder, Upload files, Upload folder, File → Text/Markdown) rather than a separate
-  header button; a picked or dropped folder is recreated with its subfolders (a name already used
-  gets a number). The breadcrumb is the title with a current-folder actions menu, beside the
+  header button. In populated writable folders, phones show Upload files above the list in place
+  of the desktop drag hint. A picked or dropped folder is recreated with its subfolders (a name
+  already used gets a number). The breadcrumb is the title with a current-folder actions menu, beside the
   list/grid switch and an Inspector toggle (`i`); a command strip below holds lightweight type
   filter chips (`All`, `Docs`, `Images`, `Code`, `Archives`, `Media`) and a sort menu (Name,
-  Modified, Size, Type) that works in both List and Grid views. Folders sit in a compact horizontal
+  Modified, Size, Type) that works in both List and Grid views. When the folder has multiple
+  pages, the controls apply to the current page and the pagination label says so.
+  Folders sit in a compact horizontal
   shelf (with item counts and a Git branch badge when tracked) above the sortable Files list/grid.
   Rows show a type tile, relative modified date, size and hover quick actions (favorite, share,
   download) beside the three-dot menu; drag-and-drop moves items onto folders and breadcrumbs;
@@ -168,7 +173,8 @@ Selected from [settings mock B](spacetimedb/settings-revamp-mock-b.html) over
   changes with Review and commit (right pane with per-file diffs) and Snapshot, agent branches,
   the commit list (a commit opens in the right pane with Restore folder to this point), a Git card
   (clone address with Copy, pushed branches and tags, Open in Git), Download as Git bundle and Stop
-  keeping history. Moving to deleted files shows a toast with Undo; Deleted files adds original
+  keeping history. Files confirms trashing `.eml` messages and explains the possible mail server
+  effects in the move and trash forms. Moving to deleted files shows a toast with Undo. Deleted files adds original
   folder subtitles, inline Restore and Empty deleted files. The Locked folder hides view controls
   until unlocked, then works as a normal folder with a Lock button whose Delete is permanent.
   Text and Markdown files open in the Notes editor layout; other files preview in the same sheet

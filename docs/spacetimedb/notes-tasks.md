@@ -124,13 +124,15 @@ the [design guide](../design.md).
   (nodes and resolved, deduplicated edges from the cache), `/api/v1/notes/cards` (due and new
   flashcards and per-deck counts from the cache) and `/api/v1/notes/attachments`
   (the folder's other files, `service_notes` operation `attachments`); writes use the
-  Files APIs. The runtime reads each note version once and caches what it found by blob ID.
+  Files APIs. The runtime caches parsed content by blob ID. A note without a heading
+  takes its title from the current filename. Searching does not create a Notes folder.
+
   The older `/api/v1/notes/notebooks`, `/items` and `/trash` remain for the copy.
 
 ## Tasks
 
 - Modular client under `crates/client/src/pim/tasks/` (`model`, `sidebar`, `list`,
-  `board`, `inspector`, `settings`, `mod`) styled by `crates/client/styles/tasks/tasks.css`.
+  `board`, `inspector`, `settings`, `sync`, `mod`) styled by `crates/client/styles/tasks/tasks.css`.
 - Standard VTODO resources in calendar collections, so CalDAV clients and the app
   edit the same records; sharing a list shares its events and tasks.
 - Subtasks (no cycles, expandable nested trees in List view and inline checkable
@@ -144,8 +146,11 @@ the [design guide](../design.md).
   Completed drawer), List Board (side-by-side task lists with drag-and-drop moves),
   and Status Kanban (To do / In progress / Completed with drag-and-drop status updates).
 - Direct-manipulation right inspector autosaves inline edits; reversible actions
-  show a floating Undo toast. Tasks settings holds layout/view/sort/quick-add defaults,
+  show a floating Undo toast. Undo checks the revision saved by that action and
+  skips tasks changed since then. Tasks settings holds layout/view/sort/quick-add defaults,
   display switches, smart-view visibility, CalDAV sync URL and ICS + Markdown export.
+  Markdown export reads all pages and includes nested subtasks. If it cannot get
+  a consistent list, it reports an error without downloading a partial file.
 - Recurring tasks: completing an occurrence stores a completed exception; the
   series continues. Completing the whole series is explicit. Parent completion
   and deletion ask how to handle children and commit atomically.

@@ -8,33 +8,32 @@ use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 
 use super::model::{
-    CollectionList, ITEMS_BASE, LISTS_BASE, SmartViewVis, TaskListResponse, export_markdown,
-    sort_label, view_label,
+    CollectionList, LISTS_BASE, SmartViewVis, export_markdown, sort_label, view_label,
 };
+use super::sync::load_complete_list;
 use crate::api::{self, BrowserSession};
 use crate::pim::{Collection, PimLive, send};
 use crate::settings::{SaveProblems, Saver, Segmented, SettingRow, SettingSwitch, SettingsSheet};
 use crate::ui::{Dialog, document, window};
 use crate::workspace::ReactiveSelect;
 
-fn trigger_download(filename: &str, content: &str, mime: &str) {
+/// Hands a text file to the browser; `None` when it could not be made.
+fn trigger_download(filename: &str, content: &str, mime: &str) -> Option<()> {
     let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(content));
     let opts = web_sys::BlobPropertyBag::new();
     opts.set_type(mime);
-    let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&parts, &opts) else {
-        return;
-    };
-    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
-        return;
-    };
-    if let Ok(a) = document().create_element("a")
-        && let Ok(anchor) = a.dyn_into::<web_sys::HtmlAnchorElement>()
-    {
-        anchor.set_href(&url);
-        anchor.set_download(filename);
-        anchor.click();
-    }
+    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &opts).ok()?;
+    let anchor = document()
+        .create_element("a")
+        .ok()?
+        .dyn_into::<web_sys::HtmlAnchorElement>()
+        .ok()?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).ok()?;
+    anchor.set_href(&url);
+    anchor.set_download(filename);
+    anchor.click();
     let _ = web_sys::Url::revoke_object_url(&url);
+    Some(())
 }
 
 #[component]
@@ -406,26 +405,24 @@ fn TasksTransfers(session: BrowserSession, pim: PimLive) -> impl IntoView {
         busy.set(true);
         error.set(String::new());
         spawn_local(async move {
-            let url = format!("{ITEMS_BASE}?view=all&collection={}&limit=200", c.id);
-            match api::get::<TaskListResponse>(&url).await {
-                Ok(resp) => {
-                    let md = export_markdown(&c.name, &resp.items);
-                    let slug: String = c
-                        .name
-                        .to_lowercase()
-                        .chars()
-                        .map(|ch| if ch.is_alphanumeric() { ch } else { '-' })
-                        .collect();
-                    let fname = format!("{}.md", slug.trim_matches('-'));
-                    trigger_download(
-                        if fname == ".md" { "tasks.md" } else { &fname },
-                        &md,
-                        "text/markdown;charset=utf-8",
-                    );
-                }
-                Err(e) => {
-                    error.try_set(e.message);
-                }
+            // The file holds the whole list or is not offered at all.
+            let result = load_complete_list(&c.id).await.and_then(|(list, items)| {
+                let slug: String = list
+                    .name
+                    .to_lowercase()
+                    .chars()
+                    .map(|ch| if ch.is_alphanumeric() { ch } else { '-' })
+                    .collect();
+                let slug = slug.trim_matches('-');
+                trigger_download(
+                    &format!("{}.md", if slug.is_empty() { "tasks" } else { slug }),
+                    &export_markdown(&list.name, &items),
+                    "text/markdown;charset=utf-8",
+                )
+                .ok_or_else(|| "The file could not be saved.".to_owned())
+            });
+            if let Err(message) = result {
+                error.try_set(message);
             }
             busy.try_set(false);
         });

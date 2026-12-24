@@ -327,7 +327,15 @@ impl FilesBackend for DarFiles {
                         ]),
                     )
                     .await?;
-                let digest = match self.blobs.receive(body.into_data_stream(), size).await {
+                let digest = match self
+                    .blobs
+                    .receive_named(
+                        body.into_data_stream(),
+                        size,
+                        Some((&self.db, session, &upload_id)),
+                    )
+                    .await
+                {
                     Ok(d) => d,
                     Err(e) => {
                         let _ = self
@@ -452,6 +460,27 @@ impl DarPim {
         .map_err(dav_error)?;
         Ok(value["value"].clone())
     }
+
+    /// A collection's rows; `metadata_only` leaves out content and needs write access instead
+    /// of read.
+    fn items(
+        &self,
+        session: &str,
+        collection_id: &str,
+        metadata_only: bool,
+    ) -> DavResult<Vec<Resource>> {
+        let value = self.read(
+            session,
+            "list",
+            json!({ "collectionId": collection_id, "metadataOnly": metadata_only }),
+        )?;
+        Ok(value["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(resource)
+            .collect())
+    }
 }
 
 impl PimBackend for DarPim {
@@ -472,23 +501,33 @@ impl PimBackend for DarPim {
             .collect())
     }
 
-    fn list(
+    fn list(&self, session: &str, collection_id: &str) -> DavResult<Vec<Resource>> {
+        self.items(session, collection_id, false)
+    }
+
+    fn find(
         &self,
         session: &str,
         collection_id: &str,
-        metadata_only: bool,
-    ) -> DavResult<Vec<Resource>> {
-        let value = self.read(
+        href: &str,
+        write: bool,
+    ) -> DavResult<Option<Resource>> {
+        let found = self.read(
             session,
-            "list",
-            json!({ "collectionId": collection_id, "metadataOnly": metadata_only }),
-        )?;
-        Ok(value["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(resource)
-            .collect())
+            "read",
+            json!({ "collectionId": collection_id, "href": href }),
+        );
+        match found {
+            Ok(value) => Ok(Some(resource(&value))),
+            // `invalidInput` is a name no resource can have.
+            Err(e) if e.code == "notFound" || e.code == "invalidInput" => Ok(None),
+            // Write-only passwords cannot read a resource, only the collection's revisions.
+            Err(e) if write && e.code == "forbidden" => Ok(self
+                .items(session, collection_id, true)?
+                .into_iter()
+                .find(|r| r.href == href)),
+            Err(e) => Err(e),
+        }
     }
 
     fn put(

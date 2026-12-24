@@ -20,8 +20,8 @@ use wasm_bindgen::{JsCast, JsValue};
 use self::agenda::AgendaView;
 use self::editor::{EventEditor, SubscriptionEditor};
 use self::model::{
-    BASE, Calendars, Editor, QuickCreate, UndoToast, at, calendar_dots, day, local, occurrence_key,
-    parse_ms, period_title, range, s, shift_view,
+    BASE, Calendars, Editor, EventAction, QuickCreate, UndoToast, at, calendar_dots, day, local,
+    occurrence_key, parse_ms, period_title, range, s, shift_view,
 };
 use self::month::MonthView;
 use self::popovers::{EventPeekPopover, QuickCreatePopover, ShortcutsDialog};
@@ -160,6 +160,10 @@ pub fn Calendar(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
     let action_sequence = RwSignal::new(0u32);
     let selected: RwSignal<Option<Value>> = RwSignal::new(None);
     let detail: RwSignal<Option<Item>> = RwSignal::new(None);
+    let detail_loading = StoredValue::new(false);
+    let detail_sequence = StoredValue::new(0u32);
+    // An Edit, Duplicate or Delete chosen before the event's detail arrived.
+    let pending: RwSignal<Option<EventAction>> = RwSignal::new(None);
     let editor: RwSignal<Option<Editor>> = RwSignal::new(None);
     let quick_create: RwSignal<Option<QuickCreate>> = RwSignal::new(None);
     let scope: RwSignal<Option<&'static str>> = RwSignal::new(None);
@@ -385,13 +389,38 @@ pub fn Calendar(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
         }
     });
 
-    // Fetch full item detail when an event is selected.
-    Effect::new(move |_| {
-        let Some(sel) = selected.get() else {
-            detail.set(None);
-            return;
-        };
-        let key = occurrence_key(&sel);
+    let run_event_action = move |action: EventAction, d: Item| {
+        let recurring = d.data["recurring"] == json!(true) || !s(&d.data, "recurrence").is_empty();
+        match action {
+            EventAction::Edit if recurring => scope.set(Some("edit")),
+            EventAction::Edit => editor.set(Some(Editor {
+                collection_id: d.collection_id.clone(),
+                occurrence: None,
+                data: d.data.clone(),
+                resource: Some(d),
+            })),
+            EventAction::Duplicate => {
+                let mut copy = d.data;
+                let orig = s(&copy, "title");
+                copy["title"] = json!(format!("{orig} (copy)"));
+                selected.set(None);
+                editor.set(Some(Editor {
+                    collection_id: d.collection_id,
+                    resource: None,
+                    occurrence: None,
+                    data: copy,
+                }));
+            }
+            EventAction::Delete if recurring => scope.set(Some("delete")),
+            EventAction::Delete => modal.set(Some("deleteEvent")),
+        }
+    };
+
+    // Fetches the selected event's full item, then runs the action that was waiting for it.
+    let load_detail = move |sel: Value| {
+        let id = detail_sequence.get_value() + 1;
+        detail_sequence.set_value(id);
+        detail_loading.set_value(true);
         spawn_local(async move {
             let result = api::get::<Item>(&format!(
                 "{BASE}/{}/items/{}",
@@ -399,17 +428,64 @@ pub fn Calendar(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                 s(&sel, "href")
             ))
             .await;
-            if selected
-                .try_with_untracked(|cur| cur.as_ref().is_some_and(|x| occurrence_key(x) == key))
-                .unwrap_or(false)
-            {
-                match result {
-                    Ok(item) => detail.set(Some(item)),
-                    Err(e) => error.set(e.message),
+            if detail_sequence.try_get_value() != Some(id) {
+                return;
+            }
+            detail_loading.set_value(false);
+            let waiting = pending.get_untracked();
+            pending.set(None);
+            match result {
+                Ok(item) => {
+                    detail.set(Some(item.clone()));
+                    if let Some(action) = waiting
+                        && modal.with_untracked(Option::is_none)
+                    {
+                        run_event_action(action, item);
+                    }
                 }
+                Err(e) => error.set(e.message),
             }
         });
+    };
+
+    // A new selection drops the previous event's detail and any action waiting for it;
+    // refreshing the same occurrence keeps both.
+    Effect::new(move |previous: Option<String>| {
+        let sel = selected.get();
+        let key = sel.as_ref().map(occurrence_key).unwrap_or_default();
+        if previous.as_deref() != Some(key.as_str()) {
+            detail.set(None);
+            pending.set(None);
+        }
+        match sel {
+            Some(sel) => load_detail(sel),
+            None => {
+                detail_sequence.update_value(|id| *id += 1);
+                detail_loading.set_value(false);
+            }
+        }
+        key
     });
+
+    let request_event_action = move |action: EventAction| {
+        let Some(sel) = selected.get_untracked() else {
+            return;
+        };
+        match detail
+            .get_untracked()
+            .filter(|d| d.id == s(&sel, "resourceId"))
+        {
+            Some(d) => run_event_action(action, d),
+            None => {
+                pending.set(Some(action));
+                // The first load failed, so this also retries it.
+                if !detail_loading.get_value() {
+                    error.set(String::new());
+                    load_detail(sel);
+                }
+            }
+        }
+    };
 
     // Sync URL query params.
     Effect::new(move |_| {
@@ -575,22 +651,6 @@ pub fn Calendar(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
         scope.set(None);
     };
 
-    let duplicate_selected = move || {
-        let Some(d) = detail.get_untracked() else {
-            return;
-        };
-        let mut copy = d.data.clone();
-        let orig = s(&copy, "title");
-        copy["title"] = json!(format!("{orig} (copy)"));
-        selected.set(None);
-        editor.set(Some(Editor {
-            collection_id: d.collection_id,
-            resource: None,
-            occurrence: None,
-            data: copy,
-        }));
-    };
-
     // Save handler for both `EventEditor` and `QuickCreatePopover`.
     let save_event = Callback::new(move |(payload, target_cid, done): (Value, String, Done)| {
         let current_editor = editor.get_untracked();
@@ -602,47 +662,24 @@ pub fn Calendar(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                         occurrence,
                         ..
                     }) => {
+                        let mut body = json!({ "data": payload });
+                        let moving = occurrence.is_none() && target_cid != res.collection_id;
                         if let Some(occ) = occurrence {
-                            send::<Item>(
-                                &format!("{BASE}/{}/items/{}", res.collection_id, res.href),
-                                "PUT",
-                                Some(json!({ "occurrenceId": occ, "data": payload })),
-                                &csrf(),
-                                Some(etag(&res.id, res.revision)),
-                            )
-                            .await
-                            .map_err(|e| e.message)?;
-                        } else if target_cid != res.collection_id {
-                            // Move event across calendars: create in destination then delete old.
-                            send::<Item>(
-                                &format!("{BASE}/{target_cid}/items"),
-                                "POST",
-                                Some(json!({ "data": payload })),
-                                &csrf(),
-                                None,
-                            )
-                            .await
-                            .map_err(|e| e.message)?;
-                            send::<Value>(
-                                &format!("{BASE}/{}/items/{}", res.collection_id, res.href),
-                                "DELETE",
-                                None,
-                                &csrf(),
-                                Some(etag(&res.id, res.revision)),
-                            )
-                            .await
-                            .map_err(|e| e.message)?;
+                            body["occurrenceId"] = json!(occ);
+                        } else if moving {
+                            body["targetCollectionId"] = json!(target_cid);
+                        }
+                        send::<Item>(
+                            &format!("{BASE}/{}/items/{}", res.collection_id, res.href),
+                            "PUT",
+                            Some(body),
+                            &csrf(),
+                            Some(etag(&res.id, res.revision)),
+                        )
+                        .await
+                        .map_err(|e| e.message)?;
+                        if moving {
                             selected.set(None);
-                        } else {
-                            send::<Item>(
-                                &format!("{BASE}/{}/items/{}", res.collection_id, res.href),
-                                "PUT",
-                                Some(json!({ "data": payload })),
-                                &csrf(),
-                                Some(etag(&res.id, res.revision)),
-                            )
-                            .await
-                            .map_err(|e| e.message)?;
                         }
                     }
                     _ => {
@@ -790,28 +827,34 @@ pub fn Calendar(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
         }));
     };
 
-    // Clickable task completion directly from Calendar!
+    // Clickable task completion directly from Calendar! A repeating task changes only the
+    // occurrence that was clicked. The write carries just the status, so it keeps newer edits.
     let toggle_task = Callback::new(move |ev: Value| {
-        let task_id = s(&ev, "resourceId");
         run(Box::pin(async move {
-            let enc = js_sys::encode_uri_component(&task_id)
+            let enc = js_sys::encode_uri_component(&s(&ev, "resourceId"))
                 .as_string()
                 .unwrap_or_default();
             let item: Value = api::get(&format!("/api/v1/tasks/items/{enc}"))
                 .await
                 .map_err(|e| e.message)?;
-            let id = s(&item, "id");
-            let rev = item["revision"].as_u64().unwrap_or(0);
-            let mut next = item["data"].clone();
-            let done = s(&next, "status") == "COMPLETED";
-            next["status"] = json!(if done { "NEEDS-ACTION" } else { "COMPLETED" });
-            next["progress"] = json!(if done { 0 } else { 100 });
+            let done = s(&ev, "status") == "COMPLETED";
+            let mut body = json!({ "data": {
+                "status": if done { "NEEDS-ACTION" } else { "COMPLETED" },
+                "progress": if done { 0 } else { 100 },
+            } });
+            // Changed occurrences do not say they repeat; the series does.
+            if item["data"]["recurring"] == json!(true) {
+                body["occurrenceId"] = json!(s(&ev, "recurrenceId"));
+            }
             send::<Value>(
                 &format!("/api/v1/tasks/items/{enc}"),
                 "PUT",
-                Some(json!({ "data": next })),
+                Some(body),
                 &csrf(),
-                Some(etag(&id, rev)),
+                Some(etag(
+                    &s(&item, "id"),
+                    item["revision"].as_u64().unwrap_or(0),
+                )),
             )
             .await
             .map_err(|e| e.message)?;
@@ -875,6 +918,12 @@ pub fn Calendar(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
                 calendars.with(|c| c.iter().find(|x| x.id == s(e, "collectionId")).cloned())
             })
         })
+    });
+    // Memoized so that a detail load or refresh does not rebuild the open popover under a click.
+    let peek = Memo::new(move |_| {
+        (editor.with(Option::is_none) && scope.with(Option::is_none) && modal.with(Option::is_none))
+            .then(|| selected.get())
+            .flatten()
     });
     let can_edit = Memo::new(move |_| {
         selected_calendar.with(|c| {
@@ -1332,51 +1381,18 @@ pub fn Calendar(session: BrowserSession, on_signed_out: Callback<()>) -> impl In
 
             {main_view}
 
-            {move || (editor.with(Option::is_none)
-                && scope.with(Option::is_none)
-                && modal.with(Option::is_none))
-                .then(|| selected.get())
-                .flatten()
-                .map(|ev| {
-                view! {
-                    <EventPeekPopover
-                        event=ev
-                        detail=detail.get()
-                        calendar=selected_calendar.get()
-                        zone=zone.get()
-                        time_format=time_format.get()
-                        can_edit=can_edit.get()
-                        on_close=Callback::new(move |()| selected.set(None))
-                        on_edit=Callback::new(move |()| {
-                            if let Some(d) = detail.get_untracked() {
-                                let recurring = d.data["recurring"] == json!(true)
-                                    || !s(&d.data, "recurrence").is_empty();
-                                if recurring {
-                                    scope.set(Some("edit"));
-                                } else {
-                                    editor.set(Some(Editor {
-                                        collection_id: d.collection_id.clone(),
-                                        occurrence: None,
-                                        data: d.data.clone(),
-                                        resource: Some(d),
-                                    }));
-                                }
-                            }
-                        })
-                        on_duplicate=Callback::new(move |()| duplicate_selected())
-                        on_delete=Callback::new(move |()| {
-                            if let Some(d) = detail.get_untracked() {
-                                let recurring = d.data["recurring"] == json!(true)
-                                    || !s(&d.data, "recurrence").is_empty();
-                                if recurring {
-                                    scope.set(Some("delete"));
-                                } else {
-                                    modal.set(Some("deleteEvent"));
-                                }
-                            }
-                        })
-                    />
-                }
+            {move || peek.get().map(|ev| view! {
+                <EventPeekPopover
+                    event=ev
+                    detail=detail
+                    pending=pending
+                    calendar=selected_calendar.get()
+                    zone=zone.get()
+                    time_format=time_format.get()
+                    can_edit=can_edit.get()
+                    on_close=Callback::new(move |()| selected.set(None))
+                    on_action=Callback::new(request_event_action)
+                />
             })}
 
             {move || quick_create.get().map(|draft| {

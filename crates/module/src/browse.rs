@@ -137,40 +137,39 @@ pub fn my_files(ctx: &ViewContext) -> Vec<FileEntry> {
         return recent;
     }
     if section == "shared_by_me" || section == "public_links" {
+        let listed = |id: &str| {
+            if section == "shared_by_me" {
+                ctx.db.grants().file_id().filter(id).next().is_some()
+            } else {
+                ctx.db.public_shares().file_id().filter(id).next().is_some()
+            }
+        };
+        // Listed by name, then ID, like Favorites: the key a row carries is its place in this
+        // list, so the last one shown is the cursor of the next page.
+        let after = if cursor.starts_with(&format!("{}/", user.id)) {
+            cursor.as_str()
+        } else {
+            ""
+        };
         let mut items: Vec<FileEntry> = ctx
             .db
             .file_entries()
             .owner_id()
             .filter(user.id.as_str())
             .filter(|e| {
-                if e.trashed || !visible(e) || !view_access(ctx, e, &user.id) {
-                    return false;
-                }
-                if !query.is_empty() && !e.name.to_lowercase().contains(&query) {
-                    return false;
-                }
-                if section == "shared_by_me" {
-                    ctx.db
-                        .grants()
-                        .file_id()
-                        .filter(e.id.as_str())
-                        .next()
-                        .is_some()
-                } else {
-                    ctx.db
-                        .public_shares()
-                        .file_id()
-                        .filter(e.id.as_str())
-                        .next()
-                        .is_some()
-                }
+                !e.trashed
+                    && visible(e)
+                    && (query.is_empty() || e.name.to_lowercase().contains(&query))
+            })
+            .map(|e| FileEntry {
+                list_key: favorite_key(&e),
+                ..e
+            })
+            .filter(|e| {
+                e.list_key.as_str() > after && listed(&e.id) && view_access(ctx, e, &user.id)
             })
             .collect();
-        items.sort_by(|a, b| {
-            b.modified_at
-                .total_cmp(&a.modified_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        items.sort_by(|a, b| a.list_key.cmp(&b.list_key));
         items.truncate(201);
         return items;
     }
@@ -327,6 +326,7 @@ pub fn browse(
     Ok(())
 }
 
+/// An entry's place in a list by name across folders (Favorites, Shared by you, Public links).
 fn favorite_key(entry: &FileEntry) -> String {
     format!(
         "{}/{}/{}",
@@ -624,7 +624,78 @@ pub fn file_details(ctx: &mut ProcedureContext, id: String) -> String {
     })
 }
 
+/// Where an entry really is: a trashed folder takes everything in it along, and so does the
+/// Locked folder, though only the folder's own row says so.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    Active,
+    Trashed,
+    Locked,
+}
+
+/// Each entry's parent, as an index into `entries` (none at the top or when it is gone).
+fn parents_of(entries: &[FileEntry]) -> Vec<Option<usize>> {
+    let folders: std::collections::HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == "folder")
+        .map(|(i, e)| (e.id.as_str(), i))
+        .collect();
+    entries
+        .iter()
+        .map(|e| {
+            (!e.parent_id.is_empty())
+                .then(|| folders.get(e.parent_id.as_str()).copied())
+                .flatten()
+        })
+        .collect()
+}
+
+/// The place of every entry, following each chain of folders once.
+fn places_of(entries: &[FileEntry], parents: &[Option<usize>]) -> Vec<Place> {
+    let mut places: Vec<Option<Place>> = vec![None; entries.len()];
+    let mut path = Vec::new();
+    for start in 0..entries.len() {
+        let mut at = start;
+        let place = loop {
+            if let Some(known) = places[at] {
+                break known;
+            }
+            path.push(at);
+            if entries[at].trashed {
+                break Place::Trashed;
+            }
+            if is_locked_root(&entries[at]) {
+                break Place::Locked;
+            }
+            match parents[at] {
+                // Longer than every entry means a cycle, which no operation makes.
+                Some(parent) if path.len() <= entries.len() => at = parent,
+                _ => break Place::Active,
+            }
+        };
+        for i in path.drain(..) {
+            places[i] = Some(place);
+        }
+    }
+    places
+        .into_iter()
+        .map(|p| p.unwrap_or(Place::Active))
+        .collect()
+}
+
+/// How many folders directly above a trashed entry were themselves moved to the trash.
+fn trash_level(entries: &[FileEntry], parents: &[Option<usize>], entry: usize) -> usize {
+    std::iter::successors(parents[entry], |p| parents[*p])
+        .take(128)
+        .take_while(|p| entries[*p].trashed)
+        .count()
+}
+
 /// Sidebar folder tree, counts, folder metadata, Git-tracked folders, and trash metadata.
+///
+/// Reads the account's entries once and joins everything else in memory: a lookup per entry
+/// dominated the time in large accounts.
 #[spacetimedb::procedure]
 pub fn files_overview(ctx: &mut ProcedureContext) -> String {
     crate::read_result(ctx, |tx| {
@@ -639,133 +710,144 @@ pub fn files_overview(ctx: &mut ProcedureContext) -> String {
             .owner_id()
             .filter(user.id.as_str())
             .collect();
-        let names_by_id: HashMap<String, String> = owned
-            .iter()
-            .filter(|e| !e.trashed && !is_locked_root(e))
-            .map(|e| (e.id.clone(), e.name.clone()))
-            .collect();
-        let locked_id = find_key(tx, &format!("{}/locked", user.id)).map(|e| e.id);
-        // Compute Locked-folder membership in memory from `owned` to avoid per-file DB ancestor walks.
-        let parent_by_id: HashMap<&str, &str> = if locked_id.is_some() {
-            owned
-                .iter()
-                .map(|e| (e.id.as_str(), e.parent_id.as_str()))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let mut locked_memo: HashMap<&str, bool> = HashMap::new();
-        if let Some(ref lid) = locked_id {
-            locked_memo.insert(lid.as_str(), true);
-        }
-        let mut child_counts: HashMap<String, usize> = HashMap::new();
-        let mut tracked_ids: Vec<String> = Vec::new();
-        let mut native_ids = Vec::new();
-        let mut shared_ids: Vec<String> = Vec::new();
-        let mut trash_parents: HashMap<String, String> = HashMap::new();
-        let mut root_folders: Vec<FileEntry> = Vec::new();
-        let (mut favorites, mut shared_by_you, mut public_links, mut trash_count) =
-            (0usize, 0usize, 0usize, 0usize);
-        let (mut active_bytes, mut trash_bytes) = (0.0f64, 0.0f64);
+        let parents = parents_of(&owned);
+        let places = places_of(&owned, &parents);
         let current_time = now(tx);
 
-        for repo in tx.db.native_repos().iter() {
-            let Some(entry) = tx.db.file_entries().id().find(repo.id.clone()) else {
-                continue;
-            };
-            if entry.owner_id == user.id {
-                if entry.trashed {
-                    trash_bytes += repo.used;
+        // Grants and links have no owner index: read the whole table, unless this account has
+        // fewer entries than the instance has shares.
+        let entries = owned.len() as u64;
+        let granted: HashSet<String> = if tx.db.grants().count() <= entries {
+            tx.db.grants().iter().map(|g| g.file_id).collect()
+        } else {
+            owned
+                .iter()
+                .filter(|e| {
+                    let mut grants = tx.db.grants().file_id().filter(e.id.as_str());
+                    grants.next().is_some()
+                })
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        let linked: HashSet<String> = if tx.db.public_shares().count() <= entries {
+            tx.db
+                .public_shares()
+                .iter()
+                .filter(|s| s.expires_at > current_time)
+                .map(|s| s.file_id)
+                .collect()
+        } else {
+            owned
+                .iter()
+                .filter(|e| {
+                    let mut links = tx.db.public_shares().file_id().filter(e.id.as_str());
+                    links.any(|s| s.expires_at > current_time)
+                })
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        let repos: HashSet<String> = tx
+            .db
+            .file_repos()
+            .owner_id()
+            .filter(user.id.as_str())
+            .map(|r| r.id)
+            .collect();
+        let received: HashSet<String> = tx
+            .db
+            .grants()
+            .user_id()
+            .filter(user.id.as_str())
+            .map(|g| g.file_id)
+            .collect();
+
+        let (mut active_bytes, mut trash_bytes) = (0.0f64, 0.0f64);
+        let mut native_ids = Vec::new();
+        if tx.db.native_repos().count() > 0 {
+            let index: HashMap<&str, usize> = owned
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.kind == "folder")
+                .map(|(i, e)| (e.id.as_str(), i))
+                .collect();
+            let unlocked = crate::files::unlocked(tx, &user.id, Unlock::Caller);
+            for repo in tx.db.native_repos().iter() {
+                let readable = if let Some(&i) = index.get(repo.id.as_str()) {
+                    if places[i] == Place::Trashed {
+                        trash_bytes += repo.used;
+                    } else {
+                        active_bytes += repo.used;
+                    }
+                    places[i] == Place::Active || places[i] == Place::Locked && unlocked
                 } else {
-                    active_bytes += repo.used;
+                    !received.is_empty()
+                        && tx
+                            .db
+                            .file_entries()
+                            .id()
+                            .find(repo.id.clone())
+                            .is_some_and(|e| access(tx, &e, &user.id, Unlock::Caller).is_some())
+                };
+                if readable {
+                    native_ids.push(repo.id);
                 }
-            }
-            if access(tx, &entry, &user.id, Unlock::Caller).is_some() {
-                native_ids.push(repo.id);
             }
         }
-        for entry in &owned {
-            if is_locked_root(entry) {
-                continue;
-            }
-            if entry.trashed {
-                if visible(entry) {
-                    trash_count += 1;
-                    let parent_name = if entry.parent_id.is_empty() {
-                        "All files".to_owned()
-                    } else {
-                        names_by_id
-                            .get(&entry.parent_id)
-                            .cloned()
-                            .unwrap_or_else(|| "All files".to_owned())
-                    };
-                    trash_parents.insert(entry.id.clone(), parent_name);
-                }
-                if entry.kind == "file" {
-                    trash_bytes += entry.size;
-                }
-                continue;
-            }
-            // Skip entries inside the Locked folder unless counting total storage.
-            let in_locked = if let Some(ref lid) = locked_id {
-                let mut cur = entry.parent_id.as_str();
-                let mut found = false;
-                for _ in 0..128 {
-                    if cur.is_empty() {
-                        break;
-                    }
-                    if let Some(&cached) = locked_memo.get(cur) {
-                        found = cached;
-                        break;
-                    }
-                    if cur == lid.as_str() {
-                        found = true;
-                        break;
-                    }
-                    match parent_by_id.get(cur) {
-                        Some(&next) => cur = next,
-                        None => break,
-                    }
-                }
-                if !entry.parent_id.is_empty() {
-                    locked_memo.insert(entry.parent_id.as_str(), found);
-                }
-                locked_memo.insert(entry.id.as_str(), found);
-                found
-            } else {
-                false
-            };
-            if in_locked {
+
+        let mut child_counts = vec![0usize; owned.len()];
+        let mut tracked_ids: Vec<&str> = Vec::new();
+        let mut shared_ids: Vec<&str> = Vec::new();
+        let mut trash_parents: HashMap<&str, &str> = HashMap::new();
+        let mut trash_items = Vec::new();
+        let mut root_folders: Vec<usize> = Vec::new();
+        let (mut favorites, mut shared_by_you, mut public_links, mut trash_count) =
+            (0usize, 0usize, 0usize, 0usize);
+        for (i, entry) in owned.iter().enumerate() {
+            let place = places[i];
+            // The Locked folder's contents are not counted anywhere.
+            if place == Place::Locked {
                 continue;
             }
             if entry.kind == "file" {
-                active_bytes += entry.size;
+                if place == Place::Trashed {
+                    trash_bytes += entry.size;
+                } else {
+                    active_bytes += entry.size;
+                }
+            }
+            if entry.trashed {
+                trash_items.push(json!([
+                    entry.id,
+                    entry.revision,
+                    trash_level(&owned, &parents, i)
+                ]));
+                if visible(entry) {
+                    trash_count += 1;
+                    // Restoring returns to the parent, or to All files when it is not usable.
+                    let parent_name = parents[i]
+                        .filter(|p| places[*p] == Place::Active)
+                        .map_or("All files", |p| owned[p].name.as_str());
+                    trash_parents.insert(&entry.id, parent_name);
+                }
+                continue;
             }
             if !visible(entry) {
                 continue;
             }
-            if !entry.parent_id.is_empty() {
-                *child_counts.entry(entry.parent_id.clone()).or_insert(0) += 1;
+            if let Some(parent) = parents[i] {
+                child_counts[parent] += 1;
+            }
+            // Inside a trashed folder: not listed, and its shares pause.
+            if place == Place::Trashed {
+                continue;
             }
             if entry.favorite {
                 favorites += 1;
             }
-            if entry.kind == "folder" && tx.db.file_repos().id().find(entry.id.clone()).is_some() {
-                tracked_ids.push(entry.id.clone());
+            if entry.kind == "folder" && repos.contains(&entry.id) {
+                tracked_ids.push(&entry.id);
             }
-            let has_grant = tx
-                .db
-                .grants()
-                .file_id()
-                .filter(entry.id.as_str())
-                .next()
-                .is_some();
-            let has_link = tx
-                .db
-                .public_shares()
-                .file_id()
-                .filter(entry.id.as_str())
-                .any(|s| s.expires_at > current_time);
+            let (has_grant, has_link) = (granted.contains(&entry.id), linked.contains(&entry.id));
             if has_grant {
                 shared_by_you += 1;
             }
@@ -773,54 +855,54 @@ pub fn files_overview(ctx: &mut ProcedureContext) -> String {
                 public_links += 1;
             }
             if has_grant || has_link {
-                shared_ids.push(entry.id.clone());
+                shared_ids.push(&entry.id);
             }
             if entry.kind == "folder" && entry.parent_id.is_empty() {
-                root_folders.push(entry.clone());
+                root_folders.push(i);
             }
         }
-        root_folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        let tracked_set: HashSet<&str> = tracked_ids.iter().map(String::as_str).collect();
-        let shared_set: HashSet<&str> = shared_ids.iter().map(String::as_str).collect();
+        root_folders.sort_by_cached_key(|i| owned[*i].name.to_lowercase());
         let root_folders_json: Vec<_> = root_folders
             .iter()
             .take(40)
-            .map(|f| {
+            .map(|&i| {
+                let f = &owned[i];
                 json!({
                     "id": f.id,
                     "name": f.name,
-                    "itemCount": child_counts.get(&f.id).copied().unwrap_or(0),
-                    "gitTracked": tracked_set.contains(f.id.as_str()),
+                    "itemCount": child_counts[i],
+                    "gitTracked": repos.contains(&f.id),
                     "favorite": f.favorite,
-                    "shared": shared_set.contains(f.id.as_str()),
+                    "shared": granted.contains(&f.id) || linked.contains(&f.id),
                 })
             })
             .collect();
-        let shared_with_you = tx
-            .db
-            .grants()
-            .user_id()
-            .filter(user.id.as_str())
-            .filter(|g| {
-                tx.db
-                    .file_entries()
-                    .id()
-                    .find(g.file_id.clone())
-                    .is_some_and(|e| {
-                        visible(&e) && access(tx, &e, &user.id, Unlock::Caller).is_some()
-                    })
+        let folder_counts: HashMap<&str, usize> = child_counts
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .map(|(i, count)| (owned[i].id.as_str(), *count))
+            .collect();
+        let shared_with_you = received
+            .into_iter()
+            .filter(|id| {
+                tx.db.file_entries().id().find(id.clone()).is_some_and(|e| {
+                    visible(&e) && access(tx, &e, &user.id, Unlock::Caller).is_some()
+                })
             })
-            .map(|g| g.file_id)
-            .collect::<HashSet<_>>()
-            .len();
+            .count();
 
         Ok(json!({
             "rootFolders": root_folders_json,
-            "folderCounts": child_counts,
+            "folderCounts": folder_counts,
             "trackedFolderIds": tracked_ids,
             "nativeFolderIds": native_ids,
             "sharedIds": shared_ids,
             "trashParents": trash_parents,
+            // [id, revision, level] of everything in the trash, hidden items too: what a person
+            // confirms when emptying it. Deleting an item revises its parent, so the lowest
+            // levels go first.
+            "trashItems": trash_items,
             "counts": {
                 "favorites": favorites,
                 "sharedWithYou": shared_with_you,
@@ -1210,4 +1292,279 @@ pub fn service_public_download(ctx: &mut ProcedureContext, digest: String) -> St
         value["locked"] = json!(false);
         Ok(value.to_string())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{service_create_account, service_create_session};
+    use crate::tests::{setup, tx};
+    use spacetimedb::test_utils::{TestAuth, TestContext};
+
+    const OWNER: &str = "11111111-1111-4111-8111-111111111111";
+    const OTHER: &str = "33333333-3333-4333-8333-333333333333";
+    const SESSION: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn id(n: usize) -> String {
+        format!("aaaaaaaa-aaaa-4aaa-8aaa-{n:012}")
+    }
+
+    fn auth() -> TestAuth {
+        TestAuth::Authenticated {
+            jwt_payload: "{}".into(),
+            connection_id: spacetimedb::ConnectionId::ZERO,
+            sender: spacetimedb::Identity::from_byte_array([7; 32]),
+        }
+    }
+
+    /// Two accounts; `auth` is a browser tab of the first.
+    fn accounts() -> TestContext {
+        let test = setup();
+        tx(&test, |ctx| {
+            for (id, name) in [(OWNER, "amina"), (OTHER, "bilal")] {
+                service_create_account(
+                    ctx,
+                    id.into(),
+                    name.into(),
+                    name.into(),
+                    "verifier".into(),
+                    id == OWNER,
+                )?;
+            }
+            service_create_session(
+                ctx,
+                SESSION.into(),
+                OWNER.into(),
+                "digest".into(),
+                "csrf".into(),
+                now(ctx) + 3_600_000.0,
+                "verifier".into(),
+            )?;
+            ctx.db.principals().insert(PrincipalRow {
+                identity: spacetimedb::Identity::from_byte_array([7; 32]),
+                session_id: SESSION.into(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        test
+    }
+
+    fn row(n: usize, parent: &str, name: &str, kind: &str, size: f64) -> FileEntry {
+        FileEntry {
+            id: id(n),
+            owner_id: OWNER.into(),
+            parent_id: parent.into(),
+            name: name.into(),
+            kind: kind.into(),
+            blob_id: String::new(),
+            size,
+            media_type: "text/plain".into(),
+            revision: 1,
+            modified_at: 0.0,
+            trashed: false,
+            favorite: false,
+            list_key: crate::files::key(OWNER, parent, name),
+        }
+    }
+
+    fn overview(test: &TestContext) -> serde_json::Value {
+        let mut ctx = test.procedure_context(auth());
+        serde_json::from_str(&files_overview(&mut ctx)).unwrap()
+    }
+
+    fn page(test: &TestContext, section: &str, cursor: &str) -> Vec<FileEntry> {
+        test.with_reducer_tx(auth(), |ctx| {
+            browse(
+                ctx,
+                String::new(),
+                section.into(),
+                String::new(),
+                cursor.into(),
+            )
+        })
+        .unwrap();
+        my_files(&test.view_context(auth()))
+    }
+
+    #[test]
+    fn trashed_folders_take_their_contents_out_of_the_counts() {
+        let test = accounts();
+        tx(&test, |ctx| {
+            let files = ctx.db.file_entries();
+            files.insert(row(1, "", "Work", "folder", 0.0));
+            files.insert(row(2, &id(1), "Deep", "folder", 0.0));
+            files.insert(FileEntry {
+                favorite: true,
+                ..row(3, &id(2), "a.txt", "file", 4096.0)
+            });
+            files.insert(row(4, "", "b.txt", "file", 10.0));
+            for (n, file) in [(50, 3), (51, 4)] {
+                ctx.db.grants().insert(GrantRow {
+                    id: id(n),
+                    file_id: id(file),
+                    user_id: OTHER.into(),
+                    role: "read".into(),
+                    list_key: String::new(),
+                });
+            }
+            for (n, expires_at) in [(60, now(ctx) + 1000.0), (61, now(ctx) - 1000.0)] {
+                ctx.db.public_shares().insert(PublicShare {
+                    id: id(n),
+                    file_id: id(if n == 60 { 3 } else { 4 }),
+                    digest: format!("digest-{n}"),
+                    expires_at,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = overview(&test);
+        assert_eq!(
+            before["counts"],
+            json!({ "favorites": 1, "sharedWithYou": 0, "sharedByYou": 2, "publicLinks": 1, "trash": 0 })
+        );
+        assert_eq!(
+            before["storage"],
+            json!({ "activeBytes": 4106.0, "trashBytes": 0.0 })
+        );
+        assert_eq!(before["rootFolders"][0]["itemCount"], 1);
+
+        // The nested folder is trashed first, then the one around it.
+        test.with_reducer_tx(auth(), |ctx| {
+            crate::files::trash_entry(ctx, id(2), 1)?;
+            let revision = ctx.db.file_entries().id().find(id(1)).unwrap().revision;
+            crate::files::trash_entry(ctx, id(1), revision)
+        })
+        .unwrap();
+        let after = overview(&test);
+        assert_eq!(
+            after["counts"],
+            json!({ "favorites": 0, "sharedWithYou": 0, "sharedByYou": 1, "publicLinks": 0, "trash": 2 })
+        );
+        assert_eq!(
+            after["storage"],
+            json!({ "activeBytes": 10.0, "trashBytes": 4096.0 })
+        );
+        assert_eq!(after["sharedIds"], json!([id(4)]));
+        assert_eq!(after["rootFolders"], json!([]));
+        assert_eq!(
+            after["trashParents"][id(2)],
+            "All files",
+            "a trashed parent is not where it returns to"
+        );
+        let mut items: Vec<(String, u32, u32)> =
+            serde_json::from_value(after["trashItems"].clone()).unwrap();
+        items.sort_by_key(|i| i.2);
+        assert_eq!(
+            items.iter().map(|i| (i.0.clone(), i.2)).collect::<Vec<_>>(),
+            [(id(1), 0), (id(2), 1)]
+        );
+        // In that order every confirmed revision still holds.
+        for (item, revision, _) in items {
+            test.with_reducer_tx(auth(), |ctx| {
+                crate::files::delete_entry(ctx, item.clone(), revision)
+            })
+            .unwrap();
+        }
+        assert_eq!(overview(&test)["counts"]["trash"], 0);
+    }
+
+    #[test]
+    fn the_locked_folder_stays_out_of_the_counts() {
+        let test = accounts();
+        tx(&test, |ctx| {
+            let locked = locked_folder_for(ctx, OWNER);
+            let files = ctx.db.file_entries();
+            files.insert(row(1, &locked, "Private", "folder", 0.0));
+            files.insert(FileEntry {
+                favorite: true,
+                ..row(2, &id(1), "secret.txt", "file", 7.0)
+            });
+            Ok(())
+        })
+        .unwrap();
+        let found = overview(&test);
+        assert_eq!(found["counts"]["favorites"], 0);
+        assert_eq!(found["storage"]["activeBytes"], 0.0);
+        assert_eq!(found["rootFolders"], json!([]));
+        assert_eq!(found["folderCounts"], json!({}));
+    }
+
+    #[test]
+    fn shared_and_linked_pages_follow_one_order() {
+        let test = accounts();
+        tx(&test, |ctx| {
+            // Two folders hold the same names, so only the ID separates the pairs.
+            for (n, name) in [(1, "One"), (2, "Two")] {
+                ctx.db
+                    .file_entries()
+                    .insert(row(n, "", name, "folder", 0.0));
+            }
+            for n in 0..205 {
+                let mut entry = row(
+                    1000 + n,
+                    &id(1 + n % 2),
+                    &format!("Item {:03}", n / 2),
+                    "file",
+                    1.0,
+                );
+                // Newest first is the opposite order.
+                entry.modified_at = n as f64;
+                ctx.db.grants().insert(GrantRow {
+                    id: id(5000 + n),
+                    file_id: entry.id.clone(),
+                    user_id: OTHER.into(),
+                    role: "read".into(),
+                    list_key: String::new(),
+                });
+                ctx.db.public_shares().insert(PublicShare {
+                    id: id(6000 + n),
+                    file_id: entry.id.clone(),
+                    digest: format!("digest-{n}"),
+                    expires_at: now(ctx) + 1000.0,
+                });
+                ctx.db.file_entries().insert(entry);
+            }
+            Ok(())
+        })
+        .unwrap();
+        for section in ["shared_by_me", "public_links"] {
+            let first = page(&test, section, "");
+            assert_eq!(first.len(), 201, "{section}: one more than a page");
+            assert!(first.is_sorted_by(|a, b| a.list_key < b.list_key));
+            let second = page(&test, section, &first[199].list_key);
+            assert_eq!(second.len(), 5, "{section}: the rest");
+            let ids: std::collections::HashSet<_> = first[..200]
+                .iter()
+                .chain(&second)
+                .map(|e| e.id.clone())
+                .collect();
+            assert_eq!(ids.len(), 205, "{section}: every item once");
+        }
+    }
+
+    #[test]
+    fn emptying_the_trash_leaves_nothing() {
+        let test = accounts();
+        tx(&test, |ctx| {
+            for n in 0..501 {
+                let name = format!("Item {n}");
+                ctx.db.file_entries().insert(FileEntry {
+                    trashed: true,
+                    list_key: format!("{OWNER}/trash/{}/{}", name.to_lowercase(), id(n)),
+                    ..row(n, "", &name, "folder", 0.0)
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            overview(&test)["trashItems"].as_array().map(Vec::len),
+            Some(501)
+        );
+        test.with_reducer_tx(auth(), crate::files::empty_trash)
+            .unwrap();
+        assert_eq!(overview(&test)["counts"]["trash"], 0);
+    }
 }

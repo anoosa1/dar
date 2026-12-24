@@ -8,6 +8,7 @@ pub mod list;
 pub mod model;
 pub mod settings;
 pub mod sidebar;
+mod sync;
 
 pub use settings::TasksSettings;
 
@@ -24,20 +25,22 @@ use inspector::{TaskEditor, TaskInspector};
 use list::{TasksHeader, TasksList};
 use model::{
     CollectionList, ConfirmAction, ConfirmState, ITEMS_BASE, LISTS_BASE, MoveState, SmartViewVis,
-    TaskData, TaskEditorMode, TaskFilterChip, TaskItem, TaskLayout, TaskListResponse, TasksPrefs,
-    UndoSnapshot, UndoToast, build_display_rows, compute_counts, encode_uri, filter_tasks,
-    normalize_view, sort_tasks, today_in_zone, view_label,
+    TaskData, TaskEditorMode, TaskFilterChip, TaskItem, TaskLayout, TasksPrefs, UndoChange,
+    UndoSnapshot, UndoToast, apply_saved, build_display_rows, compute_counts, encode_uri,
+    filter_tasks, is_conflict, list_problems, may_have_changed, merge_saved, normalize_view,
+    remove_saved, sort_tasks, today_in_zone, undo_conflicts, view_label, write_problem,
 };
 use settings::ShortcutsDialog;
 use sidebar::TasksSidebar;
+use sync::{ListSync, load_tasks};
 
-use crate::api::{self, BrowserSession};
+use crate::api::{self, BrowserSession, RequestError};
 use crate::icons::Icon;
 use crate::pim::{Collection, CollectionEditor, Done, Sharing, etag, send, use_pim};
 use crate::shared::{PREFERENCES, Preferences, context, save_preferences};
 use crate::ui::{Dialog, document, listen, window};
 use crate::workspace::task_occurrences::ReminderInbox;
-use crate::workspace::{ReactiveSelect, WorkspaceShell, browser_timezone, search_params};
+use crate::workspace::{ReactiveSelect, WorkspaceShell, browser_timezone};
 
 #[derive(serde::Deserialize)]
 struct ReminderCountResp {
@@ -100,7 +103,9 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     let inbox = RwSignal::new(false);
     let shortcuts_open = RwSignal::new(false);
 
-    let latest_load = RwSignal::new(0u32);
+    let sync = StoredValue::new(ListSync::default());
+    // Moves after each write, for what is read besides the list (the open task).
+    let written = RwSignal::new(0u32);
     let sel_seq = RwSignal::new(0u32);
     let reload = RwSignal::new(0u32);
     let prefs_applied = RwSignal::new(false);
@@ -148,7 +153,10 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     });
 
     Effect::new(move |_| {
-        if let Some(z) = pref_zone.get() {
+        // Setting the same timezone again would load every task again.
+        if let Some(z) = pref_zone.get()
+            && zone.with_untracked(|current| *current != z)
+        {
             zone.set(z);
         }
     });
@@ -172,9 +180,9 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     });
 
     let show_toast = move |message: String, snapshot: Option<UndoSnapshot>| {
-        let seq = toast_seq.get_untracked() + 1;
-        toast_seq.set(seq);
-        toast.set(Some(UndoToast { message, snapshot }));
+        let seq = toast_seq.try_get_untracked().unwrap_or_default() + 1;
+        toast_seq.try_set(seq);
+        toast.try_set(Some(UndoToast { message, snapshot }));
         spawn_local(async move {
             crate::sleep(6000).await;
             if toast_seq.try_get_untracked() == Some(seq) {
@@ -215,8 +223,128 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     });
 
     let close_task = move || {
-        selected.set(None);
+        selected.try_set(None);
         model::set_url_item(None);
+    };
+
+    // Fetches all task lists and every task in them, so smart views, counts, tags, Today's pace,
+    // subtask trees, List Board and Status Kanban stay instant and complete. Returns once the
+    // page shows everything known, or as soon as a newer load or a write replaced this one.
+    let load_list = move || async move {
+        let Some(generation) = sync.try_update_value(ListSync::start) else {
+            return;
+        };
+        let current = move || sync.try_with_value(|s| s.is_current(generation)) == Some(true);
+        loop {
+            let loaded = async {
+                let lists = api::get::<CollectionList>(LISTS_BASE)
+                    .await
+                    .map_err(|e| e.message)?;
+                let revision = api::loaded_pim_revision();
+                if sync.try_update_value(|s| s.begin_pages(generation, revision)) != Some(true) {
+                    return Ok(None);
+                }
+                // An unchanged value keeps the details and their focus.
+                if collections.with_untracked(|c| *c != lists.items) {
+                    collections.set(lists.items);
+                }
+                load_tasks("", "due", &zone.get_untracked(), current).await
+            }
+            .await;
+            if !current() {
+                return;
+            }
+            match loaded {
+                Ok(Some(items)) => {
+                    // If expand_subtasks preference is enabled, auto-expand parents on first load.
+                    if prefs.with_untracked(|p| p.expand_subtasks)
+                        && expanded_subtasks.with_untracked(HashSet::is_empty)
+                    {
+                        let parents: HashSet<String> = items
+                            .iter()
+                            .filter(|t| !t.children_slice().is_empty())
+                            .map(|t| t.id.clone())
+                            .collect();
+                        if !parents.is_empty() {
+                            expanded_subtasks.set(parents);
+                        }
+                    }
+                    all_items.set(items);
+                    loading.set(false);
+                }
+                Ok(None) => return,
+                Err(message) => {
+                    // The tasks shown stay; a part of the list never replaces them.
+                    error.set(message);
+                    loading.set(false);
+                    sync.update_value(|s| s.fail(generation));
+                    return;
+                }
+            }
+            // Best-effort refresh of due reminder badge count.
+            if let Ok(rems) = api::get::<ReminderCountResp>("/api/v1/pim/reminders").await {
+                reminder_count.try_set(rems.items.len());
+            }
+            let revision = api::loaded_pim_revision();
+            if sync.try_update_value(|s| s.finish(generation, revision)) != Some(true) {
+                return;
+            }
+        }
+    };
+
+    // Loads the list if a response came from a newer revision than it: once this page has seen
+    // that revision, no live notification reports it any more.
+    let follow_revision = move || {
+        let revision = api::loaded_pim_revision();
+        if sync.try_update_value(|s| s.seen(revision)) == Some(true) {
+            spawn_local(load_list());
+        }
+    };
+
+    // Every write runs between `begin_write` and one of the two ends below. Live notifications
+    // wait for the end, so the write and its notifications load the list once.
+    let begin_write = move || {
+        busy.try_set(true);
+        error.try_set(String::new());
+        sync.try_update_value(ListSync::begin_write);
+    };
+    let end_write = move |changed: bool| {
+        if changed {
+            written.try_update(|n| *n += 1);
+        }
+        sync.try_update_value(|s| s.end_write(changed)) == Some(true)
+    };
+    // For writes whose result `show_saved` already put on the page.
+    let finish_write = move |changed: bool| {
+        if end_write(changed) {
+            spawn_local(load_list());
+        }
+        busy.try_set(false);
+    };
+    // For writes that return no tasks: the page stays busy until it has the new revisions.
+    let finish_write_and_load = move |changed: bool| async move {
+        if end_write(changed) {
+            load_list().await;
+        }
+        busy.try_set(false);
+    };
+
+    let show_saved = move |rows: Vec<TaskItem>| {
+        if rows.is_empty() {
+            return;
+        }
+        let merged = selected.try_with_untracked(|s| {
+            let open = s.as_ref()?;
+            let row = rows
+                .iter()
+                .find(|r| r.id == open.id && r.revision >= open.revision)?;
+            Some(merge_saved(open, row.clone())).filter(|next| next != open)
+        });
+        if let Some(Some(next)) = merged {
+            selected.try_set(Some(next));
+        }
+        let lists = collections.try_get_untracked().unwrap_or_default();
+        all_items.try_update(|items| apply_saved(items, rows, &lists));
     };
 
     let open_task_async = move |id: String| async move {
@@ -224,6 +352,7 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
             Ok(value) => {
                 model::set_url_item(Some(&value.id));
                 selected.try_set(Some(value));
+                follow_revision();
             }
             Err(cause) => {
                 error.try_set(cause.message);
@@ -235,76 +364,19 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         spawn_local(open_task_async(id));
     };
 
-    // Fetch all task lists and tasks across all lists (paginated up to 1000) so smart views,
-    // counts, tags, Today's pace, subtask trees, List Board and Status Kanban stay instant.
-    let refresh_all = move || async move {
-        let generation = latest_load.get_untracked() + 1;
-        latest_load.set(generation);
-        let books = api::get::<CollectionList>(LISTS_BASE)
-            .await
-            .map_err(|e| e.message)?;
-        if latest_load.try_get_untracked() != Some(generation) {
-            return Ok(());
+    Effect::new(move |previous: Option<(String, u32)>| {
+        pim.epoch.track();
+        let inputs = (zone.get(), reload.get());
+        let start = if previous.as_ref() == Some(&inputs) {
+            sync.try_update_value(ListSync::changed)
+        } else {
+            loading.set(true);
+            sync.try_update_value(ListSync::restart)
+        };
+        if start == Some(true) {
+            spawn_local(load_list());
         }
-        collections.try_set(books.items);
-
-        let tz = zone.get_untracked();
-        let mut combined: Vec<TaskItem> = Vec::new();
-        let mut cur = String::new();
-        for _ in 0..5 {
-            let mut pairs = vec![
-                ("view", "all".to_owned()),
-                ("sort", "due".to_owned()),
-                ("timezone", tz.clone()),
-                ("limit", "200".to_owned()),
-            ];
-            if !cur.is_empty() {
-                pairs.push(("cursor", cur.clone()));
-            }
-            let qs = search_params(&pairs);
-            let page = api::get::<TaskListResponse>(&format!("{ITEMS_BASE}?{qs}"))
-                .await
-                .map_err(|e| e.message)?;
-            combined.extend(page.items);
-            if page.next_cursor.is_empty() {
-                break;
-            }
-            cur = page.next_cursor;
-        }
-        if latest_load.try_get_untracked() == Some(generation) {
-            // If expand_subtasks preference is enabled, auto-expand parents on first load.
-            if prefs.with_untracked(|p| p.expand_subtasks)
-                && expanded_subtasks.with_untracked(HashSet::is_empty)
-            {
-                let parents: HashSet<String> = combined
-                    .iter()
-                    .filter(|t| !t.children_slice().is_empty())
-                    .map(|t| t.id.clone())
-                    .collect();
-                if !parents.is_empty() {
-                    expanded_subtasks.try_set(parents);
-                }
-            }
-            all_items.try_set(combined);
-        }
-        // Best-effort refresh of due reminder badge count.
-        if let Ok(rems) = api::get::<ReminderCountResp>("/api/v1/pim/reminders").await {
-            reminder_count.try_set(rems.items.len());
-        }
-        Ok::<(), String>(())
-    };
-
-    Effect::new(move |_| {
-        let _z = zone.get();
-        let _e = pim.epoch.get();
-        let _r = reload.get();
-        loading.set(true);
-        spawn_local(async move {
-            if let Err(msg) = refresh_all().await {
-                error.try_set(msg);
-            }
-            loading.try_set(false);
-        });
+        inputs
     });
 
     // Deep-link ?item=<id> on initial mount.
@@ -333,7 +405,8 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     // Refresh the selected task whenever live PIM data changes or a new task is selected.
     let selected_id = Memo::new(move |_| selected.with(|s| s.as_ref().map(|i| i.id.clone())));
     Effect::new(move |_| {
-        let _epoch = pim.epoch.get();
+        pim.epoch.track();
+        written.track();
         selection_error.set(String::new());
         let seq = sel_seq.get_untracked() + 1;
         sel_seq.set(seq);
@@ -341,7 +414,17 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         spawn_local(async move {
             match api::get::<TaskItem>(&format!("{ITEMS_BASE}/{}", encode_uri(&id))).await {
                 Ok(value) if sel_seq.try_get_untracked() == Some(seq) => {
-                    selected.try_set(Some(value));
+                    // An older answer or an equal one leaves the open details as they are.
+                    let newer = selected.with_untracked(|s| {
+                        s.as_ref().is_none_or(|open| {
+                            open.id != value.id
+                                || (open.revision <= value.revision && *open != value)
+                        })
+                    });
+                    if newer {
+                        selected.set(Some(value));
+                    }
+                    follow_revision();
                 }
                 Err(cause) if sel_seq.try_get_untracked() == Some(seq) => {
                     if matches!(cause.status, 401 | 403 | 404 | 410) {
@@ -403,10 +486,8 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
 
     let patch_task_data = move |row: TaskItem, next_data: TaskData, toast_msg: Option<String>| {
         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
-        let prev_data = row.data.clone();
         spawn_local(async move {
-            busy.try_set(true);
-            error.try_set(String::new());
+            begin_write();
             match send::<TaskItem>(
                 &format!("{ITEMS_BASE}/{}", encode_uri(&row.id)),
                 "PUT",
@@ -417,31 +498,17 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
             .await
             {
                 Ok(updated) => {
-                    if selected.with_untracked(|s| {
-                        s.as_ref().map(|x| x.id.as_str()) == Some(row.id.as_str())
-                    }) {
-                        selected.try_set(Some(updated.clone()));
-                    }
                     if let Some(msg) = toast_msg {
-                        show_toast(
-                            msg,
-                            Some(UndoSnapshot::RestoreTask {
-                                id: row.id.clone(),
-                                collection_id: row.collection_id.clone(),
-                                data: prev_data,
-                            }),
-                        );
+                        show_toast(msg, UndoSnapshot::restore(UndoChange::new(&row, &updated)));
                     }
-                    if let Err(msg) = refresh_all().await {
-                        error.try_set(msg);
-                    }
-                    pim.refresh();
+                    show_saved(vec![updated]);
+                    finish_write(true);
                 }
                 Err(cause) => {
-                    error.try_set(cause.message);
+                    error.try_set(write_problem(&row.data.title, &cause));
+                    finish_write(may_have_changed(&cause));
                 }
             }
-            busy.try_set(false);
         });
     };
 
@@ -468,111 +535,107 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         spawn_local(async move {
             busy.try_set(true);
             error.try_set(String::new());
-            let outcome: Result<(), String> = async {
-                let data = row.data.clone();
-                let full = api::get::<TaskItem>(&format!("{ITEMS_BASE}/{}", encode_uri(&row.id)))
-                    .await
-                    .map_err(|e| e.message)?;
-                if data.status != "COMPLETED"
-                    && full
-                        .children_slice()
-                        .iter()
-                        .any(|c| !matches!(c.status.as_str(), "COMPLETED" | "CANCELLED"))
-                {
-                    confirm.try_set(Some(ConfirmState {
-                        title: "Complete task and subtasks?".into(),
-                        text: "All unfinished subtasks will be marked completed. Reopening the parent later will keep its children completed.".into(),
-                        destructive: false,
-                        action: ConfirmAction::CompleteWithSubtasks {
-                            id: full.id,
-                            revision: full.revision,
-                        },
-                        alternative: None,
-                    }));
-                    return Ok(());
-                }
-                if !data.recurrence.is_empty() || data.recurring {
-                    let mut edited = full.clone();
-                    let next_occ = full.next_occurrence.clone();
-                    edited.editing_occurrence_id =
-                        next_occ.as_ref().map(|o| o.recurrence_id.clone());
-                    let mut next_data = next_occ
-                        .map(|o| o.data)
-                        .unwrap_or_else(|| full.data.clone());
-                    let reopen = data.status == "COMPLETED";
-                    next_data.status = if reopen {
-                        "NEEDS-ACTION".into()
-                    } else {
-                        "COMPLETED".into()
-                    };
-                    next_data.progress = if reopen { 0 } else { 100 };
-                    edited.data = next_data;
-                    task_editor.try_set(Some(TaskEditorMode::Edit(edited)));
-                    show_toast(
-                        "Choose an occurrence in the task editor to complete it.".into(),
-                        None,
-                    );
-                    return Ok(());
-                }
-                let reopen = data.status == "COMPLETED";
-                let prev_data = data.clone();
-                let mut updated = data;
-                updated.status = if reopen {
-                    "NEEDS-ACTION".into()
-                } else {
-                    "COMPLETED".into()
-                };
-                updated.progress = if reopen { 0 } else { 100 };
-                send::<Value>(
-                    &format!("{ITEMS_BASE}/{}", encode_uri(&row.id)),
-                    "PUT",
-                    Some(json!({ "data": updated })),
-                    &csrf,
-                    Some(etag(&row.id, full.revision)),
-                )
+            let reopen = row.is_done();
+            // The change starts from the saved task, never from the row, which may be older.
+            let full = match api::get::<TaskItem>(&format!("{ITEMS_BASE}/{}", encode_uri(&row.id)))
                 .await
-                .map_err(|e| e.message)?;
-                if selected.with_untracked(|s| s.as_ref().map(|x| x.id.as_str()) == Some(row.id.as_str())) {
-                    open_task_async(row.id.clone()).await;
+            {
+                Ok(full) => full,
+                Err(cause) => {
+                    error.try_set(cause.message);
+                    busy.try_set(false);
+                    return;
                 }
-                let msg = if reopen {
-                    format!("Reopened \u{201c}{}\u{201d}", row.data.title)
-                } else {
-                    format!("Completed \u{201c}{}\u{201d}", row.data.title)
-                };
+            };
+            let recurring = full.data.recurring || !full.data.recurrence.is_empty();
+            if !recurring
+                && !reopen
+                && full
+                    .children_slice()
+                    .iter()
+                    .any(|c| !matches!(c.status.as_str(), "COMPLETED" | "CANCELLED"))
+            {
+                confirm.try_set(Some(ConfirmState {
+                    title: "Complete task and subtasks?".into(),
+                    text: "All unfinished subtasks will be marked completed. Reopening the parent later will keep its children completed.".into(),
+                    destructive: false,
+                    action: ConfirmAction::CompleteWithSubtasks {
+                        id: full.id,
+                        revision: full.revision,
+                    },
+                    alternative: None,
+                }));
+                follow_revision();
+                busy.try_set(false);
+                return;
+            }
+            let (status, progress) = if reopen {
+                ("NEEDS-ACTION", 0)
+            } else {
+                ("COMPLETED", 100)
+            };
+            if recurring {
+                let mut edited = full;
+                let next = edited.next_occurrence.clone();
+                edited.editing_occurrence_id = next.as_ref().map(|o| o.recurrence_id.clone());
+                if let Some(occurrence) = next {
+                    edited.data = occurrence.data;
+                }
+                edited.data.status = status.into();
+                edited.data.progress = progress;
+                task_editor.try_set(Some(TaskEditorMode::Edit(edited)));
                 show_toast(
-                    msg,
-                    Some(UndoSnapshot::RestoreTask {
-                        id: row.id.clone(),
-                        collection_id: row.collection_id.clone(),
-                        data: prev_data,
-                    }),
+                    "Choose an occurrence in the task editor to complete it.".into(),
+                    None,
                 );
-                Ok(())
+                follow_revision();
+                busy.try_set(false);
+                return;
             }
-            .await;
-            match outcome {
-                Ok(()) => {
-                    if let Err(msg) = refresh_all().await {
-                        error.try_set(msg);
-                    }
-                    pim.refresh();
+            if full.is_done() != reopen {
+                // Someone else already did it.
+                show_saved(vec![full]);
+                follow_revision();
+                busy.try_set(false);
+                return;
+            }
+            let mut next = full.data.clone();
+            next.status = status.into();
+            next.progress = progress;
+            begin_write();
+            match send::<TaskItem>(
+                &format!("{ITEMS_BASE}/{}", encode_uri(&full.id)),
+                "PUT",
+                Some(json!({ "data": next })),
+                &csrf,
+                Some(etag(&full.id, full.revision)),
+            )
+            .await
+            {
+                Ok(updated) => {
+                    show_toast(
+                        format!(
+                            "{} \u{201c}{}\u{201d}",
+                            if reopen { "Reopened" } else { "Completed" },
+                            updated.data.title
+                        ),
+                        UndoSnapshot::restore(UndoChange::new(&full, &updated)),
+                    );
+                    show_saved(vec![updated]);
+                    finish_write(true);
                 }
-                Err(msg) => {
-                    error.try_set(msg);
+                Err(cause) => {
+                    error.try_set(write_problem(&full.data.title, &cause));
+                    finish_write(may_have_changed(&cause));
                 }
             }
-            busy.try_set(false);
         });
     };
 
     let delete_task_direct = move |row: TaskItem| {
         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
         spawn_local(async move {
-            busy.try_set(true);
-            error.try_set(String::new());
-            let prev_col = row.collection_id.clone();
-            let prev_data = row.data.clone();
+            begin_write();
             match send::<Value>(
                 &format!("{ITEMS_BASE}/{}", encode_uri(&row.id)),
                 "DELETE",
@@ -583,28 +646,26 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
             .await
             {
                 Ok(_) => {
-                    if selected.with_untracked(|s| {
-                        s.as_ref().map(|x| x.id.as_str()) == Some(row.id.as_str())
-                    }) {
+                    if selected.try_with_untracked(|s| s.as_ref().is_some_and(|x| x.id == row.id))
+                        == Some(true)
+                    {
                         close_task();
                     }
+                    all_items.try_update(|items| remove_saved(items, &row.id));
                     show_toast(
-                        format!("Deleted \u{201c}{}\u{201d}", prev_data.title),
+                        format!("Deleted \u{201c}{}\u{201d}", row.data.title),
                         Some(UndoSnapshot::RecreateTask {
-                            collection_id: prev_col,
-                            data: prev_data,
+                            collection_id: row.collection_id,
+                            data: row.data,
                         }),
                     );
-                    if let Err(msg) = refresh_all().await {
-                        error.try_set(msg);
-                    }
-                    pim.refresh();
+                    finish_write(true);
                 }
                 Err(cause) => {
-                    error.try_set(cause.message);
+                    error.try_set(write_problem(&row.data.title, &cause));
+                    finish_write(may_have_changed(&cause));
                 }
             }
-            busy.try_set(false);
         });
     };
 
@@ -690,8 +751,7 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
 
         spawn_local(async move {
-            busy.try_set(true);
-            error.try_set(String::new());
+            begin_write();
             let mut data = json!({ "title": title.trim() });
             if let Some(obj) = data.as_object_mut() {
                 let effective_due = due_override.or_else(|| {
@@ -723,16 +783,15 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         format!("Added \u{201c}{}\u{201d} to {target_name}", row.data.title),
                         None,
                     );
-                    if let Err(msg) = refresh_all().await {
-                        error.try_set(msg);
-                    }
-                    pim.refresh();
+                    show_saved(vec![row]);
+                    finish_write(true);
                 }
                 Err(cause) => {
+                    let changed = may_have_changed(&cause);
                     error.try_set(cause.message);
+                    finish_write(changed);
                 }
             }
-            busy.try_set(false);
         });
     };
 
@@ -740,8 +799,7 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
         let parent_id = parent.id.clone();
         spawn_local(async move {
-            busy.try_set(true);
-            error.try_set(String::new());
+            begin_write();
             let data = json!({
                 "title": title,
                 "parentUid": parent.uid,
@@ -750,29 +808,27 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
             });
             let body = json!({ "collectionId": parent.collection_id, "data": data });
             match send::<TaskItem>(ITEMS_BASE, "POST", Some(body), &csrf, None).await {
-                Ok(_) => {
+                Ok(row) => {
                     expanded_subtasks.try_update(|e| {
                         e.insert(parent_id.clone());
                     });
-                    if let Err(msg) = refresh_all().await {
-                        error.try_set(msg);
-                    }
+                    show_saved(vec![row]);
                     open_task_async(parent_id).await;
-                    pim.refresh();
+                    finish_write(true);
                 }
                 Err(cause) => {
+                    let changed = may_have_changed(&cause);
                     error.try_set(cause.message);
+                    finish_write(changed);
                 }
             }
-            busy.try_set(false);
         });
     };
 
     let duplicate_task = move |row: TaskItem| {
         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
         spawn_local(async move {
-            busy.try_set(true);
-            error.try_set(String::new());
+            begin_write();
             match send::<Value>(
                 &format!("{ITEMS_BASE}/{}/copy", encode_uri(&row.id)),
                 "POST",
@@ -787,16 +843,13 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         format!("Duplicated \u{201c}{}\u{201d}", row.data.title),
                         None,
                     );
-                    if let Err(msg) = refresh_all().await {
-                        error.try_set(msg);
-                    }
-                    pim.refresh();
+                    finish_write_and_load(true).await;
                 }
                 Err(cause) => {
-                    error.try_set(cause.message);
+                    error.try_set(write_problem(&row.data.title, &cause));
+                    finish_write_and_load(may_have_changed(&cause)).await;
                 }
             }
-            busy.try_set(false);
         });
     };
 
@@ -808,61 +861,122 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         let Some(snap) = t.snapshot else { return };
         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
         spawn_local(async move {
-            busy.try_set(true);
-            error.try_set(String::new());
+            begin_write();
             match snap {
-                UndoSnapshot::RestoreTask { id, data, .. } => {
-                    if let Ok(cur) =
-                        api::get::<TaskItem>(&format!("{ITEMS_BASE}/{}", encode_uri(&id))).await
-                    {
-                        let _ = send::<TaskItem>(
-                            &format!("{ITEMS_BASE}/{}", encode_uri(&id)),
+                UndoSnapshot::Restore { changes } => {
+                    let total = changes.len();
+                    let (mut saved, mut conflicts) = (Vec::new(), Vec::new());
+                    let (mut left, mut problems) = (Vec::new(), Vec::new());
+                    for change in changes {
+                        // Only the fields the action changed, over the revision it produced.
+                        match send::<TaskItem>(
+                            &format!("{ITEMS_BASE}/{}", encode_uri(&change.id)),
                             "PUT",
-                            Some(json!({ "data": data })),
+                            Some(json!({ "data": change.fields })),
                             &csrf,
-                            Some(etag(&id, cur.revision)),
+                            Some(etag(&change.id, change.revision)),
                         )
-                        .await;
-                        if selected.with_untracked(|s| {
-                            s.as_ref().map(|x| x.id.as_str()) == Some(id.as_str())
-                        }) {
-                            open_task_async(id).await;
+                        .await
+                        {
+                            Ok(row) => saved.push(row),
+                            Err(cause) if is_conflict(&cause) => conflicts.push(change.title),
+                            Err(cause) => {
+                                problems.push(write_problem(&change.title, &cause));
+                                left.push(change);
+                            }
                         }
                     }
-                }
-                UndoSnapshot::RestoreMany { items } => {
-                    for (id, data) in items {
-                        if let Ok(cur) =
-                            api::get::<TaskItem>(&format!("{ITEMS_BASE}/{}", encode_uri(&id))).await
-                        {
-                            let _ = send::<TaskItem>(
-                                &format!("{ITEMS_BASE}/{}", encode_uri(&id)),
-                                "PUT",
-                                Some(json!({ "data": data })),
-                                &csrf,
-                                Some(etag(&id, cur.revision)),
-                            )
-                            .await;
-                        }
+                    show_saved(saved);
+                    let mut message = Vec::new();
+                    if !conflicts.is_empty() {
+                        message.push(undo_conflicts(&conflicts, total));
+                    }
+                    if !problems.is_empty() {
+                        message.push(list_problems(&problems));
+                        show_toast(
+                            "Undo did not finish.".into(),
+                            Some(UndoSnapshot::Restore { changes: left }),
+                        );
+                    }
+                    if !message.is_empty() {
+                        error.try_set(message.join(" "));
                     }
                 }
                 UndoSnapshot::RecreateTask {
                     collection_id,
                     data,
                 } => {
-                    let _ = send::<TaskItem>(
-                        ITEMS_BASE,
-                        "POST",
-                        Some(json!({ "collectionId": collection_id, "data": data })),
-                        &csrf,
-                        None,
-                    )
-                    .await;
+                    let body = json!({ "collectionId": collection_id, "data": data });
+                    match send::<TaskItem>(ITEMS_BASE, "POST", Some(body), &csrf, None).await {
+                        Ok(row) => show_saved(vec![row]),
+                        Err(cause) => {
+                            error.try_set(format!(
+                                "\u{201c}{}\u{201d} could not be restored: {}",
+                                data.title, cause.message
+                            ));
+                            show_toast(
+                                "Undo did not finish.".into(),
+                                Some(UndoSnapshot::RecreateTask {
+                                    collection_id,
+                                    data,
+                                }),
+                            );
+                        }
+                    }
                 }
             }
-            let _ = refresh_all().await;
-            pim.refresh();
-            busy.try_set(false);
+            finish_write(true);
+        });
+    };
+
+    // Changes several tasks one after another. Undo covers those that were saved; the others
+    // are named and stay selected.
+    let change_tasks = move |rows: Vec<TaskItem>,
+                             mutate: fn(&mut TaskData, &str),
+                             describe: Box<dyn Fn(usize) -> String>| {
+        if rows.is_empty() {
+            return;
+        }
+        let t = today.get_untracked();
+        let csrf = session_sv.with_value(|s| s.csrf_token.clone());
+        spawn_local(async move {
+            begin_write();
+            let (mut changes, mut saved, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+            let mut done = HashSet::new();
+            for row in rows {
+                let mut next = row.data.clone();
+                mutate(&mut next, &t);
+                if next == row.data {
+                    done.insert(row.id);
+                    continue;
+                }
+                match send::<TaskItem>(
+                    &format!("{ITEMS_BASE}/{}", encode_uri(&row.id)),
+                    "PUT",
+                    Some(json!({ "data": next })),
+                    &csrf,
+                    Some(etag(&row.id, row.revision)),
+                )
+                .await
+                {
+                    Ok(updated) => {
+                        changes.extend(UndoChange::new(&row, &updated));
+                        saved.push(updated);
+                        done.insert(row.id);
+                    }
+                    Err(cause) => problems.push(write_problem(&row.data.title, &cause)),
+                }
+            }
+            let changed = !saved.is_empty() || !problems.is_empty();
+            show_saved(saved);
+            selected_ids.try_update(|ids| ids.retain(|id| !done.contains(id)));
+            if !done.is_empty() {
+                show_toast(describe(done.len()), UndoSnapshot::restore(changes));
+            }
+            if !problems.is_empty() {
+                error.try_set(list_problems(&problems));
+            }
+            finish_write(changed);
         });
     };
 
@@ -874,41 +988,20 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
             .map(|d| d.item)
             .filter(|r| r.role != "read" && r.is_overdue(&t))
             .collect();
-        if overdue_rows.is_empty() {
-            return;
-        }
-        let csrf = session_sv.with_value(|s| s.csrf_token.clone());
-        spawn_local(async move {
-            busy.try_set(true);
-            error.try_set(String::new());
-            let mut prev = Vec::new();
-            let count = overdue_rows.len();
-            for row in overdue_rows {
-                prev.push((row.id.clone(), row.data.clone()));
-                let mut next = row.data.clone();
-                next.due = t.clone();
-                next.all_day = true;
-                next.timezone = "floating".into();
-                let _ = send::<TaskItem>(
-                    &format!("{ITEMS_BASE}/{}", encode_uri(&row.id)),
-                    "PUT",
-                    Some(json!({ "data": next })),
-                    &csrf,
-                    Some(etag(&row.id, row.revision)),
-                )
-                .await;
-            }
-            show_toast(
+        change_tasks(
+            overdue_rows,
+            |d, t| {
+                d.due = t.to_owned();
+                d.all_day = true;
+                d.timezone = "floating".into();
+            },
+            Box::new(|count| {
                 format!(
                     "Moved {count} overdue task{} to Today",
                     if count == 1 { "" } else { "s" }
-                ),
-                Some(UndoSnapshot::RestoreMany { items: prev }),
-            );
-            let _ = refresh_all().await;
-            pim.refresh();
-            busy.try_set(false);
-        });
+                )
+            }),
+        );
     };
 
     let selected_rows_vec = move || -> Vec<TaskItem> {
@@ -920,48 +1013,38 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
             .collect()
     };
 
-    let bulk_mutate = move |label: &'static str, mutate: fn(&mut TaskData, &str)| {
-        let rows = selected_rows_vec();
-        if rows.is_empty() {
-            return;
-        }
-        let t = today.get_untracked();
-        let csrf = session_sv.with_value(|s| s.csrf_token.clone());
-        spawn_local(async move {
-            busy.try_set(true);
-            error.try_set(String::new());
-            let mut prev = Vec::new();
-            let count = rows.len();
-            for row in rows {
-                prev.push((row.id.clone(), row.data.clone()));
-                let mut next = row.data.clone();
-                mutate(&mut next, &t);
-                let _ = send::<TaskItem>(
-                    &format!("{ITEMS_BASE}/{}", encode_uri(&row.id)),
-                    "PUT",
-                    Some(json!({ "data": next })),
-                    &csrf,
-                    Some(etag(&row.id, row.revision)),
-                )
-                .await;
-            }
-            selected_ids.try_set(HashSet::new());
-            show_toast(
-                format!("{label} {count} task{}", if count == 1 { "" } else { "s" }),
-                Some(UndoSnapshot::RestoreMany { items: prev }),
+    let bulk_mutate =
+        move |rows: Vec<TaskItem>, label: &'static str, mutate: fn(&mut TaskData, &str)| {
+            change_tasks(
+                rows,
+                mutate,
+                Box::new(move |count| {
+                    format!("{label} {count} task{}", if count == 1 { "" } else { "s" })
+                }),
             );
-            let _ = refresh_all().await;
-            pim.refresh();
-            busy.try_set(false);
+        };
+
+    let complete_rows = move |rows| {
+        bulk_mutate(rows, "Completed", |d, _| {
+            d.status = "COMPLETED".into();
+            d.progress = 100;
         });
     };
 
     let run_confirm = move |action: ConfirmAction| {
         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
         spawn_local(async move {
-            busy.try_set(true);
-            error.try_set(String::new());
-            let result: Result<(), String> = match action {
+            // Bulk changes manage their own write and refresh.
+            if !matches!(action, ConfirmAction::CompleteSeries { .. }) {
+                begin_write();
+            }
+            let mut problems = Vec::new();
+            let result: Result<(), RequestError> = match action {
+                ConfirmAction::CompleteSeries { rows } => {
+                    confirm.try_set(None);
+                    complete_rows(rows);
+                    return;
+                }
                 ConfirmAction::DeleteTask {
                     id,
                     revision,
@@ -977,7 +1060,6 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                     )
                     .await
                     .map(|_| close_task())
-                    .map_err(|e| e.message)
                 }
                 ConfirmAction::CompleteWithSubtasks { id, revision } => {
                     match send::<Value>(
@@ -993,7 +1075,7 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                             open_task_async(id).await;
                             Ok(())
                         }
-                        Err(e) => Err(e.message),
+                        Err(cause) => Err(cause),
                     }
                 }
                 ConfirmAction::DeleteList { id, revision } => send::<Value>(
@@ -1005,45 +1087,63 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                 )
                 .await
                 .map(|_| {
-                    if collection.get_untracked() == id {
+                    if collection.try_get_untracked().as_ref() == Some(&id) {
                         collection.try_set(String::new());
                     }
                     if selected
-                        .with_untracked(|s| s.as_ref().is_some_and(|x| x.collection_id == id))
+                        .try_with_untracked(|s| s.as_ref().is_some_and(|x| x.collection_id == id))
+                        == Some(true)
                     {
                         close_task();
                     }
-                })
-                .map_err(|e| e.message),
+                }),
                 ConfirmAction::BulkDelete { rows } => {
-                    for (id, rev) in rows {
-                        let _ = send::<Value>(
-                            &format!("{ITEMS_BASE}/{}", encode_uri(&id)),
+                    let mut done = HashSet::new();
+                    for row in rows {
+                        match send::<Value>(
+                            &format!("{ITEMS_BASE}/{}", encode_uri(&row.id)),
                             "DELETE",
                             None,
                             &csrf,
-                            Some(etag(&id, rev)),
+                            Some(etag(&row.id, row.revision)),
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(_) => {
+                                done.insert(row.id);
+                            }
+                            Err(cause) => problems.push(write_problem(&row.data.title, &cause)),
+                        }
                     }
-                    selected_ids.try_set(HashSet::new());
+                    selected_ids.try_update(|ids| ids.retain(|id| !done.contains(id)));
                     close_task();
                     Ok(())
                 }
             };
-            match result {
+            let changed = match result {
                 Ok(()) => {
                     confirm.try_set(None);
-                    if let Err(msg) = refresh_all().await {
-                        error.try_set(msg);
+                    true
+                }
+                Err(cause) => {
+                    let changed = may_have_changed(&cause);
+                    if is_conflict(&cause) {
+                        // The dialog asked about a revision that is gone.
+                        confirm.try_set(None);
+                        problems.push(
+                            "This was changed or removed elsewhere, so nothing was done. Check it and try again."
+                                .to_owned(),
+                        );
+                    } else {
+                        problems.push(cause.message);
                     }
-                    pim.refresh();
+                    changed
                 }
-                Err(msg) => {
-                    error.try_set(msg);
-                }
+            };
+            if !problems.is_empty() {
+                error.try_set(list_problems(&problems));
             }
-            busy.try_set(false);
+            finish_write_and_load(changed).await;
         });
     };
 
@@ -1326,20 +1426,28 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                     on_open_shortcuts=Callback::new(move |_| shortcuts_open.set(true))
                     on_clear_tag=Callback::new(move |_| active_tag.set(None))
                     on_bulk_complete=Callback::new(move |_| {
-                        bulk_mutate("Completed", |d, _| {
-                            d.status = "COMPLETED".into();
-                            d.progress = 100;
-                        });
+                        let rows = selected_rows_vec();
+                        if rows.iter().any(|r| r.data.recurring || !r.data.recurrence.is_empty()) {
+                            confirm.set(Some(ConfirmState {
+                                title: "Complete tasks and entire series?".into(),
+                                text: "This completes all selected tasks, including every occurrence of repeating tasks. To finish just one occurrence, cancel and use that task’s checkbox.".into(),
+                                destructive: false,
+                                action: ConfirmAction::CompleteSeries { rows },
+                                alternative: None,
+                            }));
+                        } else {
+                            complete_rows(rows);
+                        }
                     })
                     on_bulk_today=Callback::new(move |_| {
-                        bulk_mutate("Moved to Today:", |d, t| {
+                        bulk_mutate(selected_rows_vec(), "Moved to Today:", |d, t| {
                             d.due = t.to_owned();
                             d.all_day = true;
                             d.timezone = "floating".into();
                         });
                     })
                     on_bulk_star=Callback::new(move |_| {
-                        bulk_mutate("Starred", |d, _| {
+                        bulk_mutate(selected_rows_vec(), "Starred", |d, _| {
                             d.starred = true;
                         });
                     })
@@ -1350,10 +1458,7 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         }
                     })
                     on_bulk_delete=Callback::new(move |_| {
-                        let rows: Vec<(String, u64)> = selected_rows_vec()
-                            .into_iter()
-                            .map(|r| (r.id, r.revision))
-                            .collect();
+                        let rows = selected_rows_vec();
                         if !rows.is_empty() {
                             let n = rows.len();
                             confirm.set(Some(ConfirmState {
@@ -1448,7 +1553,7 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                 }
                                 let csrf = session_sv.with_value(|s| s.csrf_token.clone());
                                 spawn_local(async move {
-                                    busy.try_set(true);
+                                    begin_write();
                                     match send::<Value>(
                                         &format!("{ITEMS_BASE}/{}/move", encode_uri(&row.id)),
                                         "POST",
@@ -1458,15 +1563,12 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                     )
                                     .await
                                     {
-                                        Ok(_) => {
-                                            let _ = refresh_all().await;
-                                            pim.refresh();
-                                        }
-                                        Err(e) => {
-                                            error.try_set(e.message);
+                                        Ok(_) => finish_write_and_load(true).await,
+                                        Err(cause) => {
+                                            error.try_set(write_problem(&row.data.title, &cause));
+                                            finish_write_and_load(may_have_changed(&cause)).await;
                                         }
                                     }
-                                    busy.try_set(false);
                                 });
                             })
                             on_new_list=Callback::new(move |_| collection_editor.set(Some(None)))
@@ -1487,6 +1589,10 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                     return;
                                 };
                                 if row.data.status == new_status || row.role == "read" {
+                                    return;
+                                }
+                                if new_status == "COMPLETED" && (row.data.recurring || !row.data.recurrence.is_empty()) {
+                                    complete_task(row);
                                     return;
                                 }
                                 let mut next = row.data.clone();
@@ -1543,6 +1649,7 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         let target = old_for_save.clone();
                         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
                         spawn_local(async move {
+                            begin_write();
                             let (url, method, if_match) = match &target {
                                 Some(t) => (format!("{LISTS_BASE}/{}", encode_uri(&t.id)), "PUT", Some(etag(&t.id, t.revision))),
                                 None => (LISTS_BASE.to_owned(), "POST", None),
@@ -1556,11 +1663,11 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                             layout.try_set(TaskLayout::List);
                                         }
                                     }
-                                    let _ = refresh_all().await;
-                                    pim.refresh();
+                                    finish_write_and_load(true).await;
                                     done.try_run(Ok(()));
                                 }
                                 Err(e) => {
+                                    finish_write(may_have_changed(&e));
                                     done.try_run(Err(e.message));
                                 }
                             }
@@ -1643,8 +1750,7 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         let op = if copy { "copy" } else { "move" };
                         let csrf = session_sv.with_value(|s| s.csrf_token.clone());
                         spawn_local(async move {
-                            busy.try_set(true);
-                            error.try_set(String::new());
+                            begin_write();
                             let mut failed = None;
                             for r in rows {
                                 if !copy && r.collection_id == collection_id {
@@ -1659,7 +1765,7 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                 )
                                 .await
                                 {
-                                    failed = Some(cause.message);
+                                    failed = Some(write_problem(&r.data.title, &cause));
                                     break;
                                 }
                             }
@@ -1668,16 +1774,13 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                     move_dialog.try_set(None);
                                     selected_ids.try_set(HashSet::new());
                                     close_task();
-                                    if let Err(msg) = refresh_all().await {
-                                        error.try_set(msg);
-                                    }
-                                    pim.refresh();
                                 }
                                 Some(msg) => {
                                     error.try_set(msg);
                                 }
                             }
-                            busy.try_set(false);
+                            // Tasks before the failed one have moved.
+                            finish_write_and_load(true).await;
                         });
                     }>
                         <label>"Destination"
@@ -1712,14 +1815,11 @@ pub fn TasksWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                     on_close=Callback::new(move |_| task_editor.set(None))
                     on_save=Callback::new(move |row: TaskItem| {
                         task_editor.set(None);
-                        let id = row.id;
-                        spawn_local(async move {
-                            if let Err(msg) = refresh_all().await {
-                                error.try_set(msg);
-                            }
-                            open_task_async(id).await;
-                            pim.refresh();
-                        });
+                        let id = row.id.clone();
+                        show_saved(vec![row]);
+                        // A live notification may already have loaded the list.
+                        follow_revision();
+                        open_task(id);
                     })
                 />
             }

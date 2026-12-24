@@ -332,24 +332,26 @@ impl Blobs {
         &self,
         mut source: S,
         size: u64,
-        name: Option<&str>,
+        reservation: Option<(&crate::db::Database, &str, &str)>,
     ) -> Result<String>
     where
         S: Stream<Item = std::result::Result<axum::body::Bytes, E>> + Unpin,
     {
         let temporary = self.uploads.join(format!(
             "{}.tmp",
-            name.map_or_else(crate::auth::uuid, str::to_owned)
+            reservation.map_or_else(crate::auth::uuid, |(_, _, id)| id.to_owned())
         ));
+        // Only the request that created this path may remove it on exit.
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .await
+            .map_err(|_| AppError::internal())?;
         let result = async {
-            let mut file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .await
-                .map_err(|_| AppError::internal())?;
             let (mut hash, mut written) = (Sha256::new(), 0u64);
+            let mut renewed = tokio::time::Instant::now();
             while let Some(chunk) = source.next().await {
                 let chunk = chunk.map_err(|_| {
                     AppError::with("incompleteUpload", 400, "The upload was interrupted.")
@@ -362,6 +364,18 @@ impl Blobs {
                 file.write_all(&chunk)
                     .await
                     .map_err(|_| AppError::internal())?;
+                if let Some((db, session, id)) = reservation
+                    && !chunk.is_empty()
+                    && renewed.elapsed() >= std::time::Duration::from_secs(15 * 60)
+                {
+                    let upload = db
+                        .call("service_upload", serde_json::json!([session, id]))
+                        .await?;
+                    if upload["state"] != "uploading" {
+                        return Err(AppError::new("conflict", 409));
+                    }
+                    renewed = tokio::time::Instant::now();
+                }
             }
             if written != size {
                 return Err(AppError::new("incompleteUpload", 400));

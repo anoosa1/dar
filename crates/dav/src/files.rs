@@ -10,7 +10,8 @@ use axum::response::{IntoResponse, Response};
 
 use crate::xml::{self, D, Xml, escape};
 use crate::{
-    App, Dav, DavError, DavResult, Principal, Request, decode_component, encode_component, http_date,
+    App, Dav, DavError, DavResult, Principal, Request, check_if_match, check_write, covers,
+    decode_component, encode_component, http_date,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -152,16 +153,8 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// If-Match is optional: without it a write replaces the current file, whose earlier content
 /// stays a version.
-fn condition_headers(headers: &HeaderMap, entry: &Entry) -> DavResult<()> {
-    match header_str(headers, "if-match").map(str::trim) {
-        None | Some("*") => Ok(()),
-        Some(value) if value.split(',').any(|v| v.trim() == etag(entry)) => Ok(()),
-        Some(_) => Err(DavError::new(412, "revisionConflict")),
-    }
-}
-
 fn condition(request: &Request, entry: &Entry) -> DavResult<()> {
-    condition_headers(&request.headers, entry)
+    check_if_match(&request.headers, Some(&etag(entry)))
 }
 
 /// Media types by extension (`mediaTypeOf` in `files/media-types.ts`).
@@ -382,7 +375,11 @@ pub(crate) async fn handle_put(
     Ok(with_dav_headers(respond_with_error(&request, response)))
 }
 
-fn auth_files_path(dav: &Dav, request: &Request, write: bool) -> DavResult<(Principal, String, String)> {
+fn auth_files_path(
+    dav: &Dav,
+    request: &Request,
+    write: bool,
+) -> DavResult<(Principal, String, String)> {
     let (username, digest) = request.credentials()?;
     let principal = dav
         .accounts
@@ -415,15 +412,10 @@ async fn serve_put(dav: &Dav, request: &Request, body: Body) -> DavResult<Respon
     let session = principal.session_id.as_str();
     let files = dav.files.as_ref();
     let target = files.prepare(session, &path)?;
-    if let Some(entry) = &target.entry {
-        if entry.kind != Kind::File {
-            return Err(DavError::new(405, "isDirectory"));
-        }
-        if request.header("if-none-match") == Some("*") {
-            return Err(DavError::new(412, "revisionConflict"));
-        }
-        condition(request, entry)?;
+    if target.entry.as_ref().is_some_and(|e| e.kind != Kind::File) {
+        return Err(DavError::new(405, "isDirectory"));
     }
+    check_write(&request.headers, target.entry.as_ref().map(etag).as_deref())?;
     // Finder streams uploads without Content-Length and states their size in X-Expected-Entity-Length.
     let length = request
         .header("content-length")
@@ -615,6 +607,7 @@ async fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
             if !path.is_empty() {
                 // Locking an unmapped URL creates an empty file (RFC 4918 §9.10.4).
                 let target = files.prepare(session, &path)?;
+                check_if_match(&request.headers, target.entry.as_ref().map(etag).as_deref())?;
                 if target.entry.is_none() {
                     files.store(session, &target, &[], media_type_of(&target.name), 0)?;
                     created = true;
@@ -694,7 +687,11 @@ async fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
                 Err(e) if e.code == "notFound" => false,
                 Err(e) => return Err(e),
             };
-            if exists || !files.mkcol(session, &path)? {
+            if exists {
+                return Err(DavError::new(405, "alreadyExists"));
+            }
+            check_if_match(&request.headers, None)?;
+            if !files.mkcol(session, &path)? {
                 return Err(DavError::new(405, "alreadyExists"));
             }
             Ok(status(201))
@@ -762,6 +759,7 @@ async fn serve(dav: &Dav, request: &Request) -> DavResult<Response> {
 }
 
 /// Streams GET or HEAD (zero body reads for HEAD, range slices for 206, 304 on ETag match).
+/// `If-Match` and `If-Range` keep a resumed download from joining two versions.
 async fn download_stream(
     request: &Request,
     files: &dyn FilesBackend,
@@ -770,12 +768,8 @@ async fn download_stream(
 ) -> DavResult<Response> {
     let total = files.content_length(session, entry).await?;
     let tag = etag(entry);
-    if request.header("if-none-match").is_some_and(|v| {
-        v.split(',').any(|part| {
-            let t = part.trim();
-            !t.is_empty() && (t == tag || t == "*")
-        })
-    }) {
+    condition(request, entry)?;
+    if covers(&request.headers, header::IF_NONE_MATCH, Some(&tag)) == Some(true) {
         return Ok((
             StatusCode::NOT_MODIFIED,
             [
@@ -785,22 +779,28 @@ async fn download_stream(
         )
             .into_response());
     }
-    let range = request
+    // Only the current ETag keeps the range (RFC 9110 §13.1.5). A date never does: clients set
+    // modified times, so two versions can share one.
+    let current = request
+        .headers
+        .get_all(header::IF_RANGE)
+        .iter()
+        .all(|v| v.as_bytes() == tag.as_bytes());
+    let requested = request
         .header("range")
+        .filter(|_| current)
         .and_then(|r| r.strip_prefix("bytes="))
-        .filter(|r| !r.contains(','))
-        .and_then(|r| {
-            let (a, b) = r.split_once('-')?;
-            let (start, end) = match (a.parse::<u64>().ok(), b.parse::<u64>().ok()) {
-                (Some(s), Some(e)) => (s, e.min(total.saturating_sub(1))),
-                (Some(s), None) if b.is_empty() => (s, total.saturating_sub(1)),
-                (None, Some(n)) if a.is_empty() => {
-                    (total.saturating_sub(n), total.saturating_sub(1))
-                }
-                _ => return None,
-            };
-            (start <= end && start < total).then_some((start, end))
-        });
+        .filter(|r| !r.contains(','));
+    let range = requested.and_then(|r| {
+        let (a, b) = r.split_once('-')?;
+        let (start, end) = match (a.parse::<u64>().ok(), b.parse::<u64>().ok()) {
+            (Some(s), Some(e)) => (s, e.min(total.saturating_sub(1))),
+            (Some(s), None) if b.is_empty() => (s, total.saturating_sub(1)),
+            (None, Some(n)) if a.is_empty() => (total.saturating_sub(n), total.saturating_sub(1)),
+            _ => return None,
+        };
+        (start <= end && start < total).then_some((start, end))
+    });
     let head = request.method == Method::HEAD;
     let mut headers = vec![
         (header::CONTENT_TYPE, entry.media_type.clone()),
@@ -816,12 +816,7 @@ async fn download_stream(
             ));
             (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
         }
-        None if request.header("range").is_some()
-            && total > 0
-            && request
-                .header("range")
-                .is_some_and(|r| r.starts_with("bytes=") && !r.contains(',')) =>
-        {
+        None if requested.is_some() && total > 0 => {
             return Ok((
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 [(header::CONTENT_RANGE, format!("bytes */{total}"))],

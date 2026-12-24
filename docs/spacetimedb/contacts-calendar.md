@@ -21,8 +21,11 @@ Delivered November 6, 2026 (layout A, Focused workspace). UI rules are in the
   occurrence or the whole series. Floating Quick-Peek and Quick-Create popovers; direct
   drag-move and bottom-edge resize with an Undo toast; single-key keyboard shortcuts.
   Read/write sharing, ICS import/export and in-app reminders.
-- Organizer/attendee data is preserved, but no invitations are sent (no mail
-  transport).
+- Adding attendees records their details without sending invitations.
+- To move a contact or an entire event series, send the item's current ETag in
+  `If-Match` and `targetCollectionId` in the item PUT. Both collections must be
+  writable and have the same owner. The move keeps the resource ID, UID and
+  original content and can include edits in the same transaction.
 - Subscriptions: a calendar can follow an iCalendar link (https://, http:// or
   webcal://, tried as HTTPS first). Dar fetches it every 15 minutes to daily
   (conditional requests, 8 MiB and 10,000 events at most), syncs events by UID and

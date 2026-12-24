@@ -1634,7 +1634,7 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
             return ok(json!({ "ok": true }));
         }
         if *method == Method::PUT {
-            let upload = db.read("service_upload", json!([session_id, id])).await?;
+            let upload = db.call("service_upload", json!([session_id, id])).await?;
             if upload["state"] == "complete" {
                 return ok(json!({ "id": upload["fileId"] }));
             }
@@ -1644,7 +1644,7 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
             let size = upload["size"].as_f64().unwrap_or(0.0) as u64;
             let digest = runtime
                 .blobs
-                .receive_named(body.into_data_stream(), size, Some(id))
+                .receive_named(body.into_data_stream(), size, Some((db, &session_id, id)))
                 .await?;
             db.call("service_finish_upload", json!([session_id, id, digest, 0]))
                 .await?;

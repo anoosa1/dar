@@ -17,12 +17,92 @@ pub const SUITE: Suite = Suite {
     name: "pim",
     cases: &[
         case!(contacts_crud_isolation_and_conflicts, 45),
+        case!(move_keeps_the_original_resource, 45),
         case!(dav_discovery_round_trip_and_scoping, 45),
         case!(calendar_recurrence_and_reminders, 45),
         case!(contacts_pagination_unicode, 45),
         case!(reminder_batches_advance_fairly, 45),
     ],
 };
+
+async fn move_keeps_the_original_resource(t: &Ctx) -> Result<()> {
+    let s = login(&t.fixture().await?.base).await?;
+    let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:move-card\r\nFN:Amira\r\nX-TEST:keep\r\nPHOTO;ENCODING=b;TYPE=JPEG:/9j/2Q==\r\nEND:VCARD\r\n";
+    let series = concat!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:move-event\r\nSUMMARY:Daily\r\n",
+        "DTSTART:20270401T090000Z\r\nDTEND:20270401T100000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:move-event\r\nRECURRENCE-ID:20270402T090000Z\r\nSUMMARY:Exception\r\n",
+        "DTSTART:20270402T120000Z\r\nDTEND:20270402T130000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    for (base, content, marker) in [
+        ("/api/v1/contacts/books", card, "X-TEST:keep"),
+        ("/api/v1/calendar/calendars", series, "SUMMARY:Exception"),
+    ] {
+        let source = s
+            .post(base, &json!({"name":"Source"}))
+            .await?
+            .expect(201)?
+            .json()?;
+        let target = s
+            .post(base, &json!({"name":"Target"}))
+            .await?
+            .expect(201)?
+            .json()?;
+        let source_items = format!("{base}/{}/items", source["id"].as_str().unwrap());
+        let target_items = format!("{base}/{}/items", target["id"].as_str().unwrap());
+        let item = s
+            .post(&source_items, &json!({"content":content}))
+            .await?
+            .expect(201)?
+            .json()?;
+        let href = item["href"].as_str().unwrap();
+        let path = format!("{source_items}/{href}");
+        let mut data = item["data"].clone();
+        if base.contains("contacts") {
+            data["displayName"] = json!("Edited Amira");
+        } else {
+            data["title"] = json!("Edited Daily");
+        }
+        let edit = json!({"targetCollectionId":target["id"], "data":data});
+        json_request(&s, &path, "PUT", Some(&edit), Some("\"stale:1\""), 412).await?;
+        let moved = json_request(&s, &path, "PUT", Some(&edit), Some(&etag(&item)), 200)
+            .await?
+            .json()?;
+        s.get(&path).await?.expect(404)?;
+        let new_path = format!("{target_items}/{href}");
+        let saved = s.get_json(&new_path).await?;
+        assert_eq!(saved["id"], item["id"]);
+        assert_eq!(saved["uid"], item["uid"]);
+        assert_eq!(saved["revision"], 2);
+        let text = saved["content"].as_str().unwrap();
+        assert!(text.contains(marker) && text.contains("Edited"), "{text}");
+        if base.contains("contacts") {
+            assert!(text.contains("/9j/2Q=="));
+        }
+        // A name collision must leave both records intact.
+        let duplicate = s
+            .post(&source_items, &json!({"content":content}))
+            .await?
+            .expect(201)?
+            .json()?;
+        let back = json!({"targetCollectionId":source["id"]});
+        json_request(&s, &new_path, "PUT", Some(&back), Some(&etag(&moved)), 409).await?;
+        assert_eq!(s.get_json(&new_path).await?["content"], saved["content"]);
+        let duplicate_path = format!("{source_items}/{}", duplicate["href"].as_str().unwrap());
+        json_request(
+            &s,
+            &duplicate_path,
+            "DELETE",
+            None,
+            Some(&etag(&duplicate)),
+            200,
+        )
+        .await?;
+        json_request(&s, &new_path, "PUT", Some(&back), Some(&etag(&moved)), 200).await?;
+        assert_eq!(s.get_json(&path).await?["content"], saved["content"]);
+    }
+    Ok(())
+}
 
 pub async fn contacts_crud_isolation_and_conflicts(t: &Ctx) -> Result<()> {
     let base = t.fixture().await?.base.clone();

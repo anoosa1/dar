@@ -286,6 +286,52 @@ pub async fn discovery_and_etag_sync_one_credential(t: &Ctx) -> Result<()> {
             412
         );
 
+        // One resource, by itself and in a multiget with one that is missing. A name no resource
+        // can have is absent too.
+        let single = dav_request(
+            "PROPFIND",
+            &format!("{base}{resource}"),
+            &[("authorization", &auth), ("depth", "0")],
+            None,
+        )
+        .await?;
+        assert_eq!(single.status, 207);
+        assert!(single.text().contains(&etag.replace('"', "&quot;")));
+        for name in ["missing.vcf", "missing.ics", "not a name"] {
+            let url = format!("{base}{href}{}", name.replace(' ', "%20"));
+            for method in ["GET", "PROPFIND"] {
+                let reply = dav_request(method, &url, &[("authorization", &auth)], None).await?;
+                assert_eq!(reply.status, 404, "{method} {url}: {}", reply.text());
+            }
+        }
+        let (ns, report, data) = if kind == "contacts" {
+            ("carddav", "addressbook-multiget", "address-data")
+        } else {
+            ("caldav", "calendar-multiget", "calendar-data")
+        };
+        for hrefs in [vec![&resource], vec![&resource, &href]] {
+            let asked: String = hrefs
+                .iter()
+                .map(|h| format!("<d:href>{h}</d:href>"))
+                .collect();
+            let body = format!(
+                "<x:{report} xmlns:x=\"urn:ietf:params:xml:ns:{ns}\" xmlns:d=\"DAV:\"><d:prop><d:getetag/><x:{data}/></d:prop>{asked}</x:{report}>"
+            );
+            let reply = dav_request(
+                "REPORT",
+                &format!("{base}{href}"),
+                &[("authorization", &auth)],
+                Some(body.into_bytes()),
+            )
+            .await?;
+            assert_eq!(reply.status, 207, "{}", reply.text());
+            assert!(reply.text().contains(&format!("UID:{uid}")));
+            assert_eq!(
+                reply.text().matches("404 Not Found").count(),
+                hrefs.len() - 1
+            );
+        }
+
         let read = app_password(&session, "Read only DAVx5", "pim:read").await?;
         let read_auth = basic_auth("admin", read["secret"].as_str().context("read secret")?);
         assert_eq!(
@@ -332,6 +378,14 @@ pub async fn discovery_and_etag_sync_one_credential(t: &Ctx) -> Result<()> {
             .status,
             404
         );
+        let stale = dav_request(
+            "PUT",
+            &format!("{base}{resource}"),
+            &[("authorization", &auth), ("if-match", &etag)],
+            Some(content.as_bytes().to_vec()),
+        )
+        .await?;
+        assert_eq!(stale.status, 412, "{}", stale.text());
     }
 
     let unrelated = dav_request(

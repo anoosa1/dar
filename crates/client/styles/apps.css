@@ -210,6 +210,11 @@
 .app-shell .file-card.is-selected>p{color:inherit;opacity:.82}
 .file-card>p .favorite-icon{width:12px;height:12px;fill:var(--warning);color:var(--warning)}
 .app-shell .drop-hint{font-size:12px;padding:20px 0}
+.files-main .files-phone-upload{display:none}
+@media(max-width:800px){
+  .files-main .files-phone-upload{display:inline-flex}
+  .files-main .drop-hint{display:none}
+}
 .app-shell .empty-state h2{font-size:17px}
 .app-shell .empty-state p{font-size:13px}
 .empty-state-actions{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap}

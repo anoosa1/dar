@@ -366,6 +366,10 @@ fn walk(
     out
 }
 
+fn note_row((e, parent, path, _): &(FileEntry, String, String, String)) -> Value {
+    json!({ "id": e.id, "parentId": parent, "name": e.name, "blobId": e.blob_id, "size": e.size, "revision": e.revision, "modifiedAt": e.modified_at, "favorite": e.favorite, "path": path })
+}
+
 #[allow(non_snake_case)]
 #[spacetimedb::procedure]
 pub fn service_notes(
@@ -407,6 +411,16 @@ pub fn service_notes(
                 .collect();
             return Ok(json!({ "rootId": root_id, "files": files, "truncated": found.truncated }));
         }
+        if operation == "search" {
+            // The notes alone, for the shared search: it reads, so it never creates the folder.
+            let Some(root_id) = notes_root(tx, &user.id, false)? else {
+                return Ok(json!({ "files": [], "truncated": false }));
+            };
+            // As many files as rows, so none is left out without `truncated`.
+            let found = walk(tx, &user.id, &root_id, 5000, 5000, &is_note_file, false);
+            let files: Vec<Value> = found.files.iter().map(note_row).collect();
+            return Ok(json!({ "files": files, "truncated": found.truncated }));
+        }
         if operation != "library" {
             return fail("invalidInput");
         }
@@ -421,11 +435,7 @@ pub fn service_notes(
                 json!({ "id": id, "parentId": parent, "name": name, "path": path, "modifiedAt": modified })
             })
             .collect();
-        let files: Vec<Value> = found
-            .files
-            .iter()
-            .map(|(e, parent, path, _)| json!({ "id": e.id, "parentId": parent, "name": e.name, "blobId": e.blob_id, "size": e.size, "revision": e.revision, "modifiedAt": e.modified_at, "favorite": e.favorite, "path": path }))
-            .collect();
+        let files: Vec<Value> = found.files.iter().map(note_row).collect();
         let mut legacy = 0;
         for c in tx.db.pim_collections().owner_id().filter(&user.id) {
             if c.kind == "notes" {

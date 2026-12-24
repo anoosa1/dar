@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 
 use super::model::{
-    BASE, QuickCreate, at, day, duration_short, event_when, format_hhmm, local, reminder_text, s,
-    split_location_url,
+    BASE, EventAction, QuickCreate, at, day, duration_short, event_when, format_hhmm, local,
+    reminder_text, s, split_location_url,
 };
 use crate::date_popover::add_days;
 use crate::icons::Icon;
@@ -22,15 +22,14 @@ use crate::ui::{Dialog, Select};
 #[component]
 pub fn EventPeekPopover(
     event: Value,
-    detail: Option<Item>,
+    detail: RwSignal<Option<Item>>,
+    pending: RwSignal<Option<EventAction>>,
     calendar: Option<Collection>,
     zone: String,
     time_format: String,
     can_edit: bool,
     on_close: Callback<()>,
-    on_edit: Callback<()>,
-    on_duplicate: Callback<()>,
-    on_delete: Callback<()>,
+    on_action: Callback<EventAction>,
 ) -> impl IntoView {
     let title = s(&event, "title");
     let color = calendar
@@ -63,31 +62,37 @@ pub fn EventPeekPopover(
     let status = s(&event, "status");
     let location = s(&event, "location");
     let description = s(&event, "description");
-    let recurrence = detail
-        .as_ref()
-        .map(|d| s(&d.data, "recurrence"))
-        .unwrap_or_else(|| s(&event, "recurrence"));
-    let recurring = event["recurring"] == json!(true) || !recurrence.is_empty();
-    let repeat_label = recurring.then(|| recurrence_label(&recurrence, recurring));
-    let reminder_mins = detail
-        .as_ref()
-        .and_then(|d| d.data["reminderMinutes"].as_i64())
-        .or_else(|| event["reminderMinutes"].as_i64());
-    let attendees: Vec<String> = detail
-        .as_ref()
-        .and_then(|d| d.data["attendees"].as_array())
-        .or_else(|| event["attendees"].as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    // The occurrence fills these rows at once; the full item completes them when it arrives.
+    let event = StoredValue::new(event);
+    let recurrence = Memo::new(move |_| {
+        detail
+            .with(|d| d.as_ref().map(|d| s(&d.data, "recurrence")))
+            .unwrap_or_else(|| event.with_value(|e| s(e, "recurrence")))
+    });
+    let repeats = event.with_value(|e| e["recurring"] == json!(true));
+    let reminder_mins = Memo::new(move |_| {
+        detail
+            .with(|d| d.as_ref().and_then(|d| d.data["reminderMinutes"].as_i64()))
+            .or_else(|| event.with_value(|e| e["reminderMinutes"].as_i64()))
+    });
+    let attendees = Memo::new(move |_| {
+        let names = |data: &Value| {
+            data["attendees"].as_array().map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+        };
+        detail
+            .with(|d| d.as_ref().and_then(|d| names(&d.data)))
+            .or_else(|| event.with_value(names))
+            .unwrap_or_default()
+    });
     let export_href = format!(
         "{BASE}/{}/items/{}/export",
-        s(&event, "collectionId"),
-        s(&event, "href")
+        event.with_value(|e| s(e, "collectionId")),
+        event.with_value(|e| s(e, "href"))
     );
 
     view! {
@@ -111,13 +116,13 @@ pub fn EventPeekPopover(
                     </span>
                     <div class="calendar-peek-actions">
                         {can_edit.then(|| view! {
-                            <button type="button" class="icon-button" aria-label="Edit event" title="Edit event" on:click=move |_| on_edit.run(())>
+                            <button type="button" class="icon-button" aria-label="Edit event" title="Edit event" on:click=move |_| on_action.run(EventAction::Edit)>
                                 <Icon name="pencil"/>
                             </button>
-                            <button type="button" class="icon-button" aria-label="Duplicate event" title="Duplicate event" on:click=move |_| on_duplicate.run(())>
+                            <button type="button" class="icon-button" aria-label="Duplicate event" title="Duplicate event" on:click=move |_| on_action.run(EventAction::Duplicate)>
                                 <Icon name="copy"/>
                             </button>
-                            <button type="button" class="icon-button danger" aria-label="Delete event" title="Delete event" on:click=move |_| on_delete.run(())>
+                            <button type="button" class="icon-button danger" aria-label="Delete event" title="Delete event" on:click=move |_| on_action.run(EventAction::Delete)>
                                 <Icon name="trash"/>
                             </button>
                         })}
@@ -168,22 +173,26 @@ pub fn EventPeekPopover(
                         }
                     })}
 
-                    {repeat_label.map(|label| view! {
-                        <div class="calendar-peek-row">
-                            <Icon name="repeat"/>
-                            <div class="calendar-peek-val">
-                                <span>{label}</span>
-                                {(!recurrence.is_empty()).then(|| view! {
-                                    <details class="calendar-peek-rrule">
-                                        <summary>"Rule"</summary>
-                                        <code>{recurrence}</code>
-                                    </details>
-                                })}
+                    {move || {
+                        let recurrence = recurrence.get();
+                        let recurring = repeats || !recurrence.is_empty();
+                        recurring.then(|| view! {
+                            <div class="calendar-peek-row">
+                                <Icon name="repeat"/>
+                                <div class="calendar-peek-val">
+                                    <span>{recurrence_label(&recurrence, recurring)}</span>
+                                    {(!recurrence.is_empty()).then(|| view! {
+                                        <details class="calendar-peek-rrule">
+                                            <summary>"Rule"</summary>
+                                            <code>{recurrence}</code>
+                                        </details>
+                                    })}
+                                </div>
                             </div>
-                        </div>
-                    })}
+                        })
+                    }}
 
-                    {reminder_mins.map(|mins| view! {
+                    {move || reminder_mins.get().map(|mins| view! {
                         <div class="calendar-peek-row">
                             <Icon name="bell"/>
                             <div class="calendar-peek-val">
@@ -192,17 +201,20 @@ pub fn EventPeekPopover(
                         </div>
                     })}
 
-                    {(!attendees.is_empty()).then(|| view! {
-                        <div class="calendar-peek-row">
-                            <Icon name="contacts"/>
-                            <div class="calendar-peek-val">
-                                <div class="calendar-peek-attendees">
-                                    {attendees.into_iter().map(|a| view! { <span class="calendar-attendee-chip">{a}</span> }).collect_view()}
+                    {move || {
+                        let attendees = attendees.get();
+                        (!attendees.is_empty()).then(|| view! {
+                            <div class="calendar-peek-row">
+                                <Icon name="contacts"/>
+                                <div class="calendar-peek-val">
+                                    <div class="calendar-peek-attendees">
+                                        {attendees.into_iter().map(|a| view! { <span class="calendar-attendee-chip">{a}</span> }).collect_view()}
+                                    </div>
+                                    <small class="muted">"Saved with event · invitations are not emailed"</small>
                                 </div>
-                                <small class="muted">"Saved with event · invitations are not emailed"</small>
                             </div>
-                        </div>
-                    })}
+                        })
+                    }}
 
                     {(!description.is_empty()).then(|| view! {
                         <div class="calendar-peek-row">
@@ -217,8 +229,9 @@ pub fn EventPeekPopover(
                         <Icon name="download"/>
                         <span>"Export event"</span>
                     </a>
+                    {move || pending.get().map(|_| view! { <span role="status" class="muted small">"Loading event…"</span> })}
                     {can_edit.then(|| view! {
-                        <button type="button" class="secondary-button" on:click=move |_| on_edit.run(())>
+                        <button type="button" class="secondary-button" on:click=move |_| on_action.run(EventAction::Edit)>
                             "Edit details"
                         </button>
                     })}

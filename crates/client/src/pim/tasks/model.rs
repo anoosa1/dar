@@ -4,9 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use wasm_bindgen::JsValue;
 
+use crate::api::RequestError;
 use crate::date_popover::add_days;
 use crate::pim::Collection;
 use crate::ui::window;
@@ -280,7 +281,10 @@ pub enum ConfirmAction {
         revision: u64,
     },
     BulkDelete {
-        rows: Vec<(String, u64)>,
+        rows: Vec<TaskItem>,
+    },
+    CompleteSeries {
+        rows: Vec<TaskItem>,
     },
 }
 
@@ -299,20 +303,225 @@ pub struct MoveState {
     pub copy: bool,
 }
 
+/// How to take back one saved change: the fields it changed with their earlier values, written
+/// only over the revision the change produced, so nothing saved after it is lost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UndoChange {
+    pub id: String,
+    pub title: String,
+    pub revision: u64,
+    pub fields: Map<String, Value>,
+}
+
+impl UndoChange {
+    /// `None` when the write changed nothing.
+    pub fn new(before: &TaskItem, after: &TaskItem) -> Option<Self> {
+        const SCHEDULE: [&str; 4] = ["start", "due", "timezone", "allDay"];
+        // The server derives these from the others.
+        const DERIVED: [&str; 3] = ["kind", "completedAt", "recurring"];
+        let old = fields(&before.data);
+        let new = fields(&after.data);
+        let differs = |key: &str| old.get(key) != new.get(key);
+        // Dates are only valid together with their timezone and date-only flag.
+        let schedule = SCHEDULE.iter().any(|key| differs(key));
+        let fields: Map<String, Value> = old
+            .iter()
+            .filter(|(key, _)| {
+                let key = key.as_str();
+                !DERIVED.contains(&key) && (differs(key) || (schedule && SCHEDULE.contains(&key)))
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        (!fields.is_empty()).then(|| Self {
+            id: after.id.clone(),
+            title: after.data.title.clone(),
+            revision: after.revision,
+            fields,
+        })
+    }
+}
+
+fn fields(data: &TaskData) -> Map<String, Value> {
+    match serde_json::to_value(data) {
+        Ok(Value::Object(map)) => map,
+        _ => Map::new(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum UndoSnapshot {
-    RestoreTask {
-        id: String,
-        collection_id: String,
-        data: TaskData,
-    },
-    RestoreMany {
-        items: Vec<(String, TaskData)>,
+    Restore {
+        changes: Vec<UndoChange>,
     },
     RecreateTask {
         collection_id: String,
         data: TaskData,
     },
+}
+
+impl UndoSnapshot {
+    /// `None` when there is nothing to take back.
+    pub fn restore(changes: impl IntoIterator<Item = UndoChange>) -> Option<Self> {
+        let changes: Vec<_> = changes.into_iter().collect();
+        (!changes.is_empty()).then_some(Self::Restore { changes })
+    }
+}
+
+/// Someone changed or removed the task since it was loaded.
+pub fn is_conflict(cause: &RequestError) -> bool {
+    matches!(cause.status, 404 | 410 | 412)
+        || matches!(cause.message.as_str(), "conflict" | "revisionConflict")
+}
+
+/// Whether the saved tasks may differ from the loaded ones after this failure: they changed
+/// elsewhere, or the answer to the write was lost.
+pub fn may_have_changed(cause: &RequestError) -> bool {
+    is_conflict(cause) || matches!(cause.status, 0 | 409) || cause.status >= 500
+}
+
+pub fn write_problem(title: &str, cause: &RequestError) -> String {
+    if is_conflict(cause) {
+        format!(
+            "\u{201c}{title}\u{201d} was changed or removed elsewhere, so nothing was overwritten. Check it and try again."
+        )
+    } else {
+        format!(
+            "\u{201c}{title}\u{201d} could not be changed: {}",
+            cause.message
+        )
+    }
+}
+
+/// The first problems of a bulk action and how many more there are.
+pub fn list_problems(problems: &[String]) -> String {
+    let mut out = problems
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if problems.len() > 3 {
+        out.push_str(&format!(
+            " {} more could not be changed.",
+            problems.len() - 3
+        ));
+    }
+    out
+}
+
+/// Which tasks Undo left alone because they changed after the action.
+pub fn undo_conflicts(titles: &[String], total: usize) -> String {
+    let names = titles
+        .iter()
+        .take(3)
+        .map(|t| format!("\u{201c}{t}\u{201d}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if total == 1 {
+        return format!("{names} was changed or removed after that action, so it was not undone.");
+    }
+    let more = if titles.len() > 3 {
+        format!(" and {} more", titles.len() - 3)
+    } else {
+        String::new()
+    };
+    format!(
+        "{} of {total} tasks were changed or removed after that action, so they were not undone: {names}{more}.",
+        titles.len()
+    )
+}
+
+/// `saved` as the server returned it from a write, with what only the list and item requests
+/// add (role, children, next occurrence) kept from the loaded task.
+pub fn merge_saved(old: &TaskItem, saved: TaskItem) -> TaskItem {
+    let closed = saved.is_done() || saved.is_cancelled();
+    let same_day = (old.data.due.as_str(), old.data.all_day, &old.data.timezone)
+        == (
+            saved.data.due.as_str(),
+            saved.data.all_day,
+            &saved.data.timezone,
+        );
+    TaskItem {
+        role: old.role.clone(),
+        collection_name: old.collection_name.clone(),
+        overdue: old.overdue.and_then(|overdue| {
+            if closed {
+                Some(false)
+            } else if same_day && !old.is_done() && !old.is_cancelled() {
+                Some(overdue)
+            } else {
+                None
+            }
+        }),
+        next_occurrence: old.next_occurrence.clone().filter(|_| saved.data.recurring),
+        editing_occurrence_id: None,
+        parent_id: old.parent_id.clone(),
+        children: old.children.clone(),
+        ..saved
+    }
+}
+
+/// Puts the tasks that writes returned into the loaded ones, so the page shows them before the
+/// list is read again.
+pub fn apply_saved(items: &mut Vec<TaskItem>, saved: Vec<TaskItem>, collections: &[Collection]) {
+    for row in saved {
+        let at = items.iter().position(|i| i.id == row.id);
+        if at.is_some_and(|at| items[at].revision > row.revision) {
+            continue;
+        }
+        let parent = (!row.data.parent_uid.is_empty())
+            .then(|| {
+                items.iter().position(|i| {
+                    i.collection_id == row.collection_id && i.uid == row.data.parent_uid
+                })
+            })
+            .flatten();
+        for (i, item) in items.iter_mut().enumerate() {
+            if Some(i) == parent {
+                let summary = TaskChild {
+                    id: row.id.clone(),
+                    uid: row.uid.clone(),
+                    title: row.data.title.clone(),
+                    status: row.data.status.clone(),
+                };
+                let children = item.children.get_or_insert_default();
+                match children.iter_mut().find(|c| c.id == row.id) {
+                    Some(child) => *child = summary,
+                    None => children.push(summary),
+                }
+            } else if let Some(children) = &mut item.children {
+                children.retain(|c| c.id != row.id);
+            }
+        }
+        let parent_id = parent.map(|p| items[p].id.clone());
+        match at {
+            Some(at) => {
+                items[at] = TaskItem {
+                    parent_id,
+                    ..merge_saved(&items[at], row)
+                }
+            }
+            None => {
+                let list = collections.iter().find(|c| c.id == row.collection_id);
+                items.push(TaskItem {
+                    role: list.map(|c| c.role.clone()).unwrap_or_default(),
+                    collection_name: list.map(|c| c.name.clone()),
+                    parent_id,
+                    ..row
+                });
+            }
+        }
+    }
+}
+
+/// Removes a deleted task from the loaded ones.
+pub fn remove_saved(items: &mut Vec<TaskItem>, id: &str) {
+    items.retain(|i| i.id != id);
+    for item in items {
+        if let Some(children) = &mut item.children {
+            children.retain(|c| c.id != id);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -746,24 +955,32 @@ pub fn build_display_rows(
 
     // Index all tasks by (collection_id, uid) so subtasks can be nested under visible parents.
     let mut all_by_uid: HashMap<(&str, &str), &TaskItem> = HashMap::new();
-    let mut kids_by_parent: HashMap<(&str, &str), Vec<TaskItem>> = HashMap::new();
-    for item in all_items {
-        if !item.uid.is_empty() {
-            all_by_uid.insert((item.collection_id.as_str(), item.uid.as_str()), item);
-        }
-        if !item.data.parent_uid.is_empty() {
-            kids_by_parent
-                .entry((item.collection_id.as_str(), item.data.parent_uid.as_str()))
-                .or_default()
-                .push(item.clone());
-        }
-    }
-
+    let mut kids_by_parent: HashMap<(String, String), Vec<TaskItem>> = HashMap::new();
     let visible_open_uids: HashSet<(String, String)> = open
         .iter()
         .filter(|t| !t.uid.is_empty())
         .map(|t| (t.collection_id.clone(), t.uid.clone()))
         .collect();
+    for item in all_items {
+        if !item.uid.is_empty() {
+            all_by_uid.insert((item.collection_id.as_str(), item.uid.as_str()), item);
+        }
+        if !item.data.parent_uid.is_empty() {
+            let parent = (item.collection_id.clone(), item.data.parent_uid.clone());
+            if visible_open_uids.contains(&parent) {
+                kids_by_parent.entry(parent).or_default().push(item.clone());
+            }
+        }
+    }
+
+    for children in kids_by_parent.values_mut() {
+        children.sort_by(|a, b| {
+            a.is_done()
+                .cmp(&b.is_done())
+                .then_with(|| a.data.sort_order.cmp(&b.data.sort_order))
+                .then_with(|| a.data.title.cmp(&b.data.title))
+        });
+    }
 
     // Hide subtasks from top-level open list ONLY when their parent is already visible in `open`.
     let mut top_open: Vec<TaskItem> = open
@@ -801,16 +1018,21 @@ pub fn build_display_rows(
             let sec_cnt = section
                 .and_then(|s| section_counts.get(s).copied())
                 .unwrap_or(0);
-            let mut subtasks = kids_by_parent
-                .get(&(item.collection_id.as_str(), item.uid.as_str()))
-                .cloned()
+            // A visible child also hides its own children from the top level. Include
+            // them in the same expandable group, in order, without recursing.
+            let mut pending = kids_by_parent
+                .remove(&(item.collection_id.clone(), item.uid.clone()))
                 .unwrap_or_default();
-            subtasks.sort_by(|a, b| {
-                a.is_done()
-                    .cmp(&b.is_done())
-                    .then_with(|| a.data.sort_order.cmp(&b.data.sort_order))
-                    .then_with(|| a.data.title.cmp(&b.data.title))
-            });
+            pending.reverse();
+            let mut subtasks = Vec::new();
+            while let Some(child) = pending.pop() {
+                if let Some(children) =
+                    kids_by_parent.remove(&(child.collection_id.clone(), child.uid.clone()))
+                {
+                    pending.extend(children.into_iter().rev());
+                }
+                subtasks.push(child);
+            }
             let parent_title = if !item.data.parent_uid.is_empty() {
                 all_by_uid
                     .get(&(item.collection_id.as_str(), item.data.parent_uid.as_str()))
@@ -834,49 +1056,58 @@ pub fn build_display_rows(
     (display, completed)
 }
 
-/// Generates a clean Markdown checklist export for a task list (compatible with Dar Notes).
+/// A list as a Markdown checklist (compatible with Dar Notes): every task once, subtasks
+/// indented below their parent at any depth.
 pub fn export_markdown(list_name: &str, items: &[TaskItem]) -> String {
-    let mut out = format!("# {list_name}\n\n");
-    let mut kids: BTreeMap<String, Vec<&TaskItem>> = BTreeMap::new();
-    let mut roots: Vec<&TaskItem> = Vec::new();
+    let mut out = format!("# {}\n\n", one_line(list_name));
     let uids: HashSet<&str> = items.iter().map(|i| i.uid.as_str()).collect();
-    for item in items {
-        if !item.data.parent_uid.is_empty() && uids.contains(item.data.parent_uid.as_str()) {
-            kids.entry(item.data.parent_uid.clone())
-                .or_default()
-                .push(item);
+    let mut kids: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let parent = item.data.parent_uid.as_str();
+        if !parent.is_empty() && uids.contains(parent) {
+            kids.entry(parent).or_default().push(i);
         } else {
-            roots.push(item);
+            roots.push(i);
         }
     }
-    let write_line = |buf: &mut String, indent: &str, t: &TaskItem| {
-        let box_ch = if t.is_done() { "x" } else { " " };
-        let title = if t.data.title.is_empty() {
-            "Untitled task"
-        } else {
-            &t.data.title
-        };
-        buf.push_str(&format!("{indent}- [{box_ch}] {title}"));
-        if !t.data.due.is_empty() {
-            buf.push_str(&format!(
-                " (due {})",
-                &t.data.due[..t.data.due.len().min(10)]
-            ));
-        }
-        for tag in &t.data.categories {
-            buf.push_str(&format!(" #{tag}"));
-        }
-        buf.push('\n');
-    };
-    for root in roots {
-        write_line(&mut out, "", root);
-        if let Some(sub) = kids.get(&root.uid) {
-            for s in sub {
-                write_line(&mut out, "  ", s);
+    let mut written = vec![false; items.len()];
+    // Tasks that no root leads to (parents in a cycle) follow as roots of their own.
+    for root in roots.into_iter().chain(0..items.len()) {
+        let mut stack = vec![(root, 0)];
+        while let Some((i, depth)) = stack.pop() {
+            if std::mem::replace(&mut written[i], true) {
+                continue;
+            }
+            write_checklist_line(&mut out, depth, &items[i]);
+            if let Some(children) = kids.get(items[i].uid.as_str()) {
+                stack.extend(children.iter().rev().map(|&child| (child, depth + 1)));
             }
         }
     }
     out
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn write_checklist_line(out: &mut String, depth: usize, task: &TaskItem) {
+    let mark = if task.is_done() { "x" } else { " " };
+    let title = one_line(&task.data.title);
+    let title = if title.is_empty() {
+        "Untitled task"
+    } else {
+        &title
+    };
+    out.push_str(&format!("{}- [{mark}] {title}", "  ".repeat(depth)));
+    if !task.data.due.is_empty() {
+        out.push_str(&format!(" (due {})", date_slice(&task.data.due, true)));
+    }
+    for tag in &task.data.categories {
+        out.push_str(&format!(" #{tag}"));
+    }
+    out.push('\n');
 }
 
 pub fn visible_url(raw: &str) -> Option<String> {
@@ -902,4 +1133,210 @@ pub fn collect_unique_tags(items: &[TaskItem]) -> Vec<String> {
         }
     }
     set.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn task(id: &str, parent: &str, data: Value) -> TaskItem {
+        let mut data = data;
+        data["title"] = data.get("title").cloned().unwrap_or(json!(id));
+        data["parentUid"] = json!(parent);
+        serde_json::from_value(json!({
+            "id": id, "uid": id, "collectionId": "list", "revision": 1, "role": "owner",
+            "collectionName": "List", "overdue": false, "data": data,
+        }))
+        .unwrap()
+    }
+
+    fn saved(before: &TaskItem, change: impl FnOnce(&mut TaskData)) -> TaskItem {
+        let mut after = before.clone();
+        change(&mut after.data);
+        after.revision += 1;
+        (after.role, after.collection_name, after.overdue) = (String::new(), None, None);
+        after
+    }
+
+    #[test]
+    fn undo_restores_only_what_the_action_changed() {
+        let before = task("a", "", json!({ "status": "IN-PROCESS", "progress": 40 }));
+        let after = saved(&before, |d| {
+            d.status = "COMPLETED".into();
+            d.progress = 100;
+            d.completed_at = "2026-01-01T00:00:00Z".into();
+        });
+        let undo = UndoChange::new(&before, &after).unwrap();
+        assert_eq!(undo.revision, 2);
+        assert_eq!(
+            Value::Object(undo.fields),
+            json!({ "status": "IN-PROCESS", "progress": 40 })
+        );
+        assert_eq!(UndoChange::new(&before, &saved(&before, |_| {})), None);
+    }
+
+    #[test]
+    fn undo_restores_dates_together_and_removed_reminders_as_null() {
+        let before = task(
+            "a",
+            "",
+            json!({ "due": "2026-01-01T10:00:00", "timezone": "Asia/Riyadh" }),
+        );
+        let after = saved(&before, |d| {
+            d.due = "2026-02-01".into();
+            d.all_day = true;
+            d.timezone = "floating".into();
+            d.reminder_minutes = Some(5);
+        });
+        assert_eq!(
+            Value::Object(UndoChange::new(&before, &after).unwrap().fields),
+            json!({
+                "start": "", "due": "2026-01-01T10:00:00", "timezone": "Asia/Riyadh",
+                "allDay": false, "reminderMinutes": null,
+            })
+        );
+    }
+
+    #[test]
+    fn conflicts_are_named() {
+        let error = |status, message: &str| RequestError {
+            status,
+            message: message.into(),
+        };
+        assert!(is_conflict(&error(412, "revisionConflict")));
+        assert!(is_conflict(&error(409, "conflict")));
+        assert!(!is_conflict(&error(
+            409,
+            "Choose whether to detach or delete subtasks."
+        )));
+        assert!(may_have_changed(&error(
+            0,
+            "The connection was interrupted."
+        )));
+        assert!(!may_have_changed(&error(400, "Invalid task.")));
+        let titles: Vec<String> = ["a", "b", "c", "d"].map(str::to_owned).to_vec();
+        assert!(undo_conflicts(&titles[..1], 1).starts_with("\u{201c}a\u{201d} was changed"));
+        let many = undo_conflicts(&titles, 9);
+        assert!(many.starts_with("4 of 9 tasks"), "{many}");
+        assert!(many.ends_with("and 1 more."), "{many}");
+    }
+
+    #[test]
+    fn saved_tasks_update_the_loaded_ones() {
+        let mut items = vec![task("a", "", json!({})), task("b", "a", json!({}))];
+        items[0].children = Some(vec![TaskChild {
+            id: "b".into(),
+            uid: "b".into(),
+            title: "b".into(),
+            status: "NEEDS-ACTION".into(),
+        }]);
+        let done = saved(&items[1], |d| d.status = "COMPLETED".into());
+        let mut added = task("c", "b", json!({}));
+        added.role = String::new();
+        let list: Collection = serde_json::from_value(json!({
+            "id": "list", "ownerId": "o", "kind": "calendar", "name": "List", "color": "#fff",
+            "revision": 1, "role": "write",
+        }))
+        .unwrap();
+        apply_saved(&mut items, vec![done, added], &[list]);
+        assert_eq!(items[0].children_slice()[0].status, "COMPLETED");
+        assert_eq!((items[1].revision, items[1].role.as_str()), (2, "owner"));
+        assert_eq!(items[1].parent_id.as_deref(), Some("a"));
+        assert_eq!(items[1].children_slice()[0].id, "c");
+        assert_eq!(items[2].role, "write");
+        assert_eq!(items[2].parent_id.as_deref(), Some("b"));
+
+        // An older answer never replaces a newer task.
+        let mut old = items[1].clone();
+        (old.revision, old.data.title) = (1, "old".into());
+        apply_saved(&mut items, vec![old], &[]);
+        assert_eq!(items[1].data.title, "b");
+
+        remove_saved(&mut items, "c");
+        assert_eq!(items.len(), 2);
+        assert!(items[1].children_slice().is_empty());
+    }
+
+    #[test]
+    fn overdue_is_kept_only_while_it_holds() {
+        let mut old = task("a", "", json!({ "due": "2026-01-01", "allDay": true }));
+        old.overdue = Some(true);
+        let star = saved(&old, |d| d.starred = true);
+        assert_eq!(merge_saved(&old, star).overdue, Some(true));
+        let done = saved(&old, |d| d.status = "COMPLETED".into());
+        assert_eq!(merge_saved(&old, done).overdue, Some(false));
+        let later = saved(&old, |d| d.due = "2026-03-01".into());
+        assert!(!merge_saved(&old, later).is_overdue("2026-02-01"));
+    }
+
+    #[test]
+    fn visible_subtasks_do_not_hide_their_children() {
+        let items = vec![
+            task("third", "second", json!({})),
+            task("second", "first", json!({})),
+            task("first", "", json!({})),
+        ];
+        let (rows, _) = build_display_rows(items.clone(), &items, "title", "", true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]
+                .subtasks
+                .iter()
+                .map(|t| t.uid.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "third"]
+        );
+        let (rows, _) = build_display_rows(
+            vec![items[0].clone(), items[2].clone()],
+            &items,
+            "title",
+            "",
+            true,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().flat_map(|r| &r.subtasks).count(), 1);
+    }
+
+    #[test]
+    fn markdown_holds_every_task_at_every_depth() {
+        let mut items: Vec<TaskItem> = (0..1205)
+            .map(|i| task(&format!("top {i}"), "", json!({})))
+            .collect();
+        // Children come before their parents here, as the server's order allows.
+        items.insert(
+            0,
+            task("grandchild", "child", json!({ "status": "COMPLETED" })),
+        );
+        items.insert(
+            1,
+            task("great", "grandchild", json!({ "title": "two\nlines" })),
+        );
+        items.insert(
+            2,
+            task(
+                "child",
+                "top 0",
+                json!({ "due": "2026-01-02T10:00:00", "categories": ["x"] }),
+            ),
+        );
+        let md = export_markdown("Work", &items);
+        assert!(md.starts_with(
+            "# Work\n\n- [ ] top 0\n  - [ ] child (due 2026-01-02) #x\n    - [x] grandchild\n      - [ ] two lines\n- [ ] top 1\n"
+        ));
+        assert_eq!(md.matches("- [").count(), items.len());
+    }
+
+    #[test]
+    fn markdown_keeps_tasks_whose_parents_form_a_cycle() {
+        let items = vec![
+            task("a", "b", json!({})),
+            task("b", "a", json!({})),
+            task("orphan", "gone", json!({})),
+        ];
+        assert_eq!(
+            export_markdown("L", &items),
+            "# L\n\n- [ ] orphan\n- [ ] a\n  - [ ] b\n"
+        );
+    }
 }

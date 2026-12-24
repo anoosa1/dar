@@ -20,6 +20,10 @@ use crate::error::{AppError, Result};
 
 const TEXT_INDEX_BYTES: u64 = 2 * 1024 * 1024;
 const TEXT_INDEX_CHARS: usize = 256 * 1024;
+/// Blobs listed per request (each reads every file entry; the module allows this many), and how
+/// many of them are read into memory at a time.
+const TEXT_INDEX_PAGE: usize = 10_000;
+const TEXT_INDEX_BATCH: usize = 50;
 
 /// Claims blobs no version or backup pin uses, then removes and acknowledges them.
 pub async fn reconcile_storage(db: &Database, blobs: &Blobs) -> Result<usize> {
@@ -212,53 +216,70 @@ pub fn text_index_worker(db: Database, blobs: Blobs) -> Worker {
         let (db, blobs) = (db.clone(), blobs.clone());
         async move {
             let mut after = String::new();
-            while !stopped.load(Ordering::Relaxed) {
+            loop {
                 let items = db
-                    .read("service_blobs_without_text", json!([after, 50]))
+                    .read(
+                        "service_blobs_without_text",
+                        json!([after, TEXT_INDEX_PAGE]),
+                    )
                     .await?;
-                let items = items.as_array().cloned().unwrap_or_default();
-                if items.is_empty() {
-                    return Ok(());
-                }
-                let mut texts = Vec::new();
-                for item in &items {
+                let ids: Vec<&str> = items
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i["id"].as_str())
+                    .collect();
+                for batch in ids.chunks(TEXT_INDEX_BATCH) {
+                    record_texts(&db, &blobs, batch, &stopped).await?;
                     if stopped.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    if let Some(value) =
-                        text_of(&blobs, item["id"].as_str().unwrap_or_default()).await?
-                    {
-                        texts.push(value);
-                    }
                 }
-                // Keep each call well under the request limit.
-                let mut start = 0;
-                while start < texts.len() && !stopped.load(Ordering::Relaxed) {
-                    let (mut size, mut end) = (0, start);
-                    while end < texts.len()
-                        && (end == start
-                            || size + texts[end]["text"].as_str().map_or(0, str::len)
-                                < 4 * 1024 * 1024)
-                    {
-                        size += texts[end]["text"].as_str().map_or(0, str::len);
-                        end += 1;
-                    }
-                    db.call(
-                        "service_record_texts",
-                        json!([Value::Array(texts[start..end].to_vec()).to_string()]),
-                    )
-                    .await?;
-                    start = end;
+                // A short page was the last one; content stored meanwhile nudges another pass.
+                if ids.len() < TEXT_INDEX_PAGE {
+                    return Ok(());
                 }
-                after = items
-                    .last()
-                    .and_then(|i| i["id"].as_str())
-                    .unwrap_or_default()
-                    .to_owned();
+                after = ids[ids.len() - 1].to_owned();
             }
-            Ok(())
         }
     })
+}
+
+/// Reads and records the text of a few blobs.
+async fn record_texts(
+    db: &Database,
+    blobs: &Blobs,
+    ids: &[&str],
+    stopped: &AtomicBool,
+) -> Result<()> {
+    let mut texts = Vec::new();
+    for id in ids {
+        if stopped.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if let Some(value) = text_of(blobs, id).await? {
+            texts.push(value);
+        }
+    }
+    // Keep each call well under the request limit.
+    let mut start = 0;
+    while start < texts.len() && !stopped.load(Ordering::Relaxed) {
+        let (mut size, mut end) = (0, start);
+        while end < texts.len()
+            && (end == start
+                || size + texts[end]["text"].as_str().map_or(0, str::len) < 4 * 1024 * 1024)
+        {
+            size += texts[end]["text"].as_str().map_or(0, str::len);
+            end += 1;
+        }
+        db.call(
+            "service_record_texts",
+            json!([Value::Array(texts[start..end].to_vec()).to_string()]),
+        )
+        .await?;
+        start = end;
+    }
+    Ok(())
 }
 
 fn epoch_of(value: &Value) -> i64 {

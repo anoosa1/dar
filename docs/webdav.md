@@ -6,9 +6,12 @@ Files paths; they never map to disk.
 
 ## Behaviour
 
-- **Writes:** `PUT`, `DELETE`, `MOVE`, `COPY` and `PROPPATCH` check `If-Match` when a client
-  sends it (stale → 412) and otherwise replace or delete the current item; a replaced file
-  keeps its earlier content as versions. `If-None-Match: *` refuses to replace.
+- **Conditional writes** check `If-Match` on `PUT`, `DELETE`, `MOVE`, `COPY` and `PROPPATCH`.
+  A stale tag returns 412. A `PUT` with `If-Match` also returns 412 if the file was deleted.
+  A replaced file keeps its earlier content as versions. `If-None-Match: *` refuses to replace.
+- **Resuming downloads** with `If-Range` requires the current strong ETag. A stale tag or a date
+  restarts the whole download with 200. Clients can set modified times, so a date can match
+  more than one version.
 - **Folders:** a missing parent answers 409 (clients create it and retry); `MKCOL` on an
   existing name answers 405.
 - **Listings:** `PROPFIND` takes `Depth` 0, 1 or `infinity` (also when absent); a tree of
@@ -26,7 +29,8 @@ Files paths; they never map to disk.
   `LOCK` always grants a token (at most an hour) and writes do not check it. Locking a new
   name creates an empty file.
 - **Uploads** need `Content-Length`, or `X-Expected-Entity-Length` with a chunked body
-  (Finder). A generic `application/octet-stream` type is replaced by the type of the name.
+  (Finder). Progress renews the one-hour reservation. A generic `application/octet-stream`
+  type is replaced by the type of the name.
 
 ## Clients
 

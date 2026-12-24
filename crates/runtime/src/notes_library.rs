@@ -1,9 +1,9 @@
 //! The Notes library over Files (`runtime/notes/library.ts`): the module lists the Notes folder;
-//! this reads each note version once from its immutable blob (cached by blob ID, so a cached
-//! entry is never stale) for titles, excerpts, tags, aliases and links, and answers searches,
-//! backlinks and unlinked mentions.
+//! this reads each note version once from its immutable blob (cached by blob ID, holding only what
+//! the content says, so a cached entry is never stale) for titles, excerpts, tags, aliases and
+//! links, and answers searches, backlinks and unlinked mentions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -15,10 +15,33 @@ use crate::error::{AppError, Result};
 
 const HEAD: u64 = 8192;
 const FULL_LIMIT: u64 = 1024 * 1024;
+const CACHED: usize = 20_000;
 
 #[derive(Default)]
 pub struct Library {
-    summaries: Mutex<(HashMap<String, Arc<Info>>, Vec<String>)>,
+    summaries: Mutex<Cache>,
+}
+
+/// Note versions by blob ID; the oldest leaves when it is full.
+#[derive(Default)]
+struct Cache {
+    infos: HashMap<String, Arc<Info>>,
+    order: VecDeque<String>,
+}
+
+impl Cache {
+    fn insert(&mut self, blob_id: String, info: Arc<Info>) {
+        // Two requests may have read the same content at once.
+        if self.infos.insert(blob_id.clone(), info).is_some() {
+            return;
+        }
+        self.order.push_back(blob_id);
+        if self.order.len() > CACHED
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.infos.remove(&oldest);
+        }
+    }
 }
 
 async fn read(blobs: &Blobs, blob_id: &str, bytes: u64) -> String {
@@ -131,8 +154,9 @@ fn heading_text(line: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// Title from front matter or the first heading, else the file name; the excerpt is the first prose as plain text.
-pub fn summarize(name: &str, text: &str) -> (String, String) {
+/// Title from front matter or the first heading ("" without one: see `note_title`); the excerpt is
+/// the first prose as plain text.
+fn summarize(text: &str) -> (String, String) {
     let mut body = text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
     let mut title = String::new();
     if let Some(rest) = body
@@ -193,26 +217,32 @@ pub fn summarize(name: &str, text: &str) -> (String, String) {
         .filter(|c| !"*_`~>#".contains(*c))
         .collect();
     let excerpt: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-    let fallback = name
+    (utf16_prefix(&title, 200), utf16_prefix(&excerpt, 240))
+}
+
+/// The title the content gives, else the file name's: the name can change, and other files can
+/// hold the same content, so this is never cached.
+fn note_title(content_title: &str, name: &str) -> String {
+    if !content_title.is_empty() {
+        return content_title.to_owned();
+    }
+    let stem = name
         .strip_suffix(".md")
         .or_else(|| name.strip_suffix(".markdown"))
         .or_else(|| name.strip_suffix(".MD"))
         .unwrap_or(name);
-    let title = if title.is_empty() {
-        fallback.to_owned()
-    } else {
-        title
-    };
-    (utf16_prefix(&title, 200), utf16_prefix(&excerpt, 240))
+    utf16_prefix(stem, 200)
 }
 
 fn utf16_prefix(value: &str, units: usize) -> String {
     String::from_utf16_lossy(&value.encode_utf16().take(units).collect::<Vec<_>>())
 }
 
-/// What the library keeps of one note version (by blob ID, so it is never stale).
-pub struct Info {
-    title: String,
+/// What the library keeps of one note version: by blob ID, so nothing here may come from the file
+/// that holds it.
+struct Info {
+    /// "" when only the file name gives one.
+    content_title: String,
     excerpt: String,
     tags: Vec<String>,
     aliases: Vec<String>,
@@ -242,8 +272,8 @@ fn context_line(line: &str) -> String {
     utf16_prefix(line.trim(), 400)
 }
 
-fn info(name: &str, text: &str) -> Info {
-    let (title, excerpt) = summarize(name, text);
+fn info(text: &str) -> Info {
+    let (content_title, excerpt) = summarize(text);
     let facts = dar_notes::facts(text);
     let lines = dar_notes::Lines::new(text);
     let links = facts
@@ -288,7 +318,7 @@ fn info(name: &str, text: &str) -> Info {
         })
         .collect();
     Info {
-        title,
+        content_title,
         excerpt,
         tags: facts.tags,
         aliases: facts.aliases,
@@ -300,27 +330,42 @@ fn info(name: &str, text: &str) -> Info {
 
 struct Note {
     row: Value,
+    title: String,
     path: String,
     info: Arc<Info>,
 }
 
 impl Note {
+    fn new(row: Value, info: Arc<Info>) -> Note {
+        let text = |key: &str| row[key].as_str().unwrap_or_default();
+        Note {
+            title: note_title(&info.content_title, text("name")),
+            path: text("path").to_owned(),
+            row,
+            info,
+        }
+    }
     fn id(&self) -> &str {
         self.row["id"].as_str().unwrap_or_default()
     }
     fn heading(&self) -> Value {
-        json!({ "id": self.row["id"], "title": self.info.title, "path": self.path, "revision": self.row["revision"] })
+        json!({ "id": self.row["id"], "title": self.title, "path": self.path, "revision": self.row["revision"] })
     }
 }
 
 impl Library {
     async fn info(&self, blobs: &Blobs, row: &Value) -> Arc<Info> {
         let blob_id = row["blobId"].as_str().unwrap_or_default().to_owned();
-        if let Some(cached) = self.summaries.lock().expect("summaries").0.get(&blob_id) {
+        if let Some(cached) = self
+            .summaries
+            .lock()
+            .expect("summaries")
+            .infos
+            .get(&blob_id)
+        {
             return cached.clone();
         }
         let size = row["size"].as_f64().unwrap_or(0.0) as u64;
-        let name = row["name"].as_str().unwrap_or_default();
         let text = read(
             blobs,
             &blob_id,
@@ -331,14 +376,11 @@ impl Library {
             },
         )
         .await;
-        let value = Arc::new(info(name, &text));
-        let mut cache = self.summaries.lock().expect("summaries");
-        if cache.0.len() >= 20_000 {
-            let oldest = cache.1.remove(0);
-            cache.0.remove(&oldest);
-        }
-        cache.0.insert(blob_id.clone(), value.clone());
-        cache.1.push(blob_id);
+        let value = Arc::new(info(&text));
+        self.summaries
+            .lock()
+            .expect("summaries")
+            .insert(blob_id, value.clone());
         value
     }
 
@@ -351,16 +393,18 @@ impl Library {
         let listing = db
             .call("service_notes", json!([session_id, "library"]))
             .await?;
+        let notes = self.read_notes(blobs, &listing).await;
+        Ok((listing, notes))
+    }
+
+    /// The listing's files with what their content says.
+    async fn read_notes(&self, blobs: &Blobs, listing: &Value) -> Vec<Note> {
         let mut notes = Vec::new();
         for row in listing["files"].as_array().into_iter().flatten() {
             let info = self.info(blobs, row).await;
-            notes.push(Note {
-                row: row.clone(),
-                path: row["path"].as_str().unwrap_or_default().to_owned(),
-                info,
-            });
+            notes.push(Note::new(row.clone(), info));
         }
-        Ok((listing, notes))
+        notes
     }
 
     pub async fn library(
@@ -380,7 +424,7 @@ impl Library {
             if !q.is_empty()
                 && !format!(
                     "{name}\n{}\n{path}\n{}",
-                    info.title,
+                    note.title,
                     info.aliases.join("\n")
                 )
                 .to_lowercase()
@@ -397,7 +441,7 @@ impl Library {
                     continue;
                 }
             }
-            notes.push(json!({ "id": row["id"], "parentId": row["parentId"], "name": name, "title": info.title, "excerpt": info.excerpt, "size": row["size"], "revision": row["revision"], "modifiedAt": row["modifiedAt"], "favorite": row["favorite"], "path": path, "tags": info.tags, "aliases": info.aliases, "properties": info.properties }));
+            notes.push(json!({ "id": row["id"], "parentId": row["parentId"], "name": name, "title": note.title, "excerpt": info.excerpt, "size": row["size"], "revision": row["revision"], "modifiedAt": row["modifiedAt"], "favorite": row["favorite"], "path": path, "tags": info.tags, "aliases": info.aliases, "properties": info.properties }));
         }
         notes.sort_by(|a, b| {
             b["modifiedAt"]
@@ -479,7 +523,7 @@ impl Library {
             .or_else(|| stem.strip_suffix(".markdown"))
             .unwrap_or(stem);
         let mut names: Vec<String> = Vec::new();
-        for name in std::iter::once(&notes[target].info.title)
+        for name in std::iter::once(&notes[target].title)
             .chain(std::iter::once(&stem.to_owned()))
             .chain(notes[target].info.aliases.iter())
         {
@@ -546,21 +590,26 @@ impl Library {
     }
 
     /// Global search rows for the notes a `#tag` query or an alias names, which only this cache
-    /// knows (the module's search matches file names and text).
+    /// knows (the module's search matches file names and text). Reads only: an account without a
+    /// Notes folder gets no rows and no folder.
     pub async fn search(
         &self,
         db: &Database,
         blobs: &Blobs,
         session_id: &str,
         query: &str,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<SearchHits> {
         let q = query.trim();
         let term = q.strip_prefix('#').unwrap_or(q).trim();
         if term.is_empty() || (!q.starts_with('#') && term.chars().count() < 2) {
-            return Ok(Vec::new());
+            return Ok(SearchHits::default());
         }
-        let (_, notes) = self.notes(db, blobs, session_id).await?;
-        Ok(search_hits(&notes, q))
+        let listing = db
+            .read("service_notes", json!([session_id, "search"]))
+            .await?;
+        let mut hits = search_hits(&self.read_notes(blobs, &listing).await, q);
+        hits.truncated |= listing["truncated"] == true;
+        Ok(hits)
     }
 
     /// Nodes and deduplicated resolved link edges across the whole Notes library.
@@ -634,7 +683,7 @@ fn build_cards(notes: &[Note], today: dar_notes::cards::Date) -> Value {
             if include {
                 let payload = json!({
                     "noteId": note.id(),
-                    "title": note.info.title,
+                    "title": note.title,
                     "path": note.path,
                     "revision": revision,
                     "cardIndex": card.index,
@@ -647,7 +696,7 @@ fn build_cards(notes: &[Note], today: dar_notes::cards::Date) -> Value {
                 });
                 items.push((
                     card.due,
-                    note.info.title.clone(),
+                    note.title.clone(),
                     note.path.clone(),
                     card.index,
                     payload,
@@ -687,9 +736,16 @@ fn build_cards(notes: &[Note], today: dar_notes::cards::Date) -> Value {
     })
 }
 
+/// Search rows from the notes cache, and whether there may be more.
+#[derive(Default)]
+pub struct SearchHits {
+    rows: Vec<Value>,
+    truncated: bool,
+}
+
 /// Notes with a tag starting with `#query`'s tag (nested tags included), or an alias containing
 /// `query`, as global search rows (Notes group, at most eight, by title).
-fn search_hits(notes: &[Note], query: &str) -> Vec<Value> {
+fn search_hits(notes: &[Note], query: &str) -> SearchHits {
     let q = query.trim().to_lowercase();
     let (by_tag, term) = match q.strip_prefix('#') {
         Some(tag) => (true, tag.trim().to_owned()),
@@ -723,22 +779,26 @@ fn search_hits(notes: &[Note], query: &str) -> Vec<Value> {
                 None => continue,
             }
         };
-        hits.push(json!({ "id": note.id(), "group": "Notes", "title": note.info.title, "detail": utf16_prefix(&detail, 240), "href": format!("/notes?note={}", note.id()) }));
+        hits.push(json!({ "id": note.id(), "group": "Notes", "title": note.title, "detail": utf16_prefix(&detail, 240), "href": format!("/notes?note={}", note.id()) }));
     }
     sort_by_title(&mut hits);
+    let truncated = hits.len() > 8;
     hits.truncate(8);
-    hits
+    SearchHits {
+        rows: hits,
+        truncated,
+    }
 }
 
 /// Adds `hits` to the module's search result after its own Notes rows, without duplicates and
-/// within the group's eight rows (more set `truncated`).
-pub fn merge_search(result: &mut Value, hits: Vec<Value>) {
+/// within the group's eight rows (more, or notes left unread, set `truncated`).
+pub fn merge_search(result: &mut Value, hits: SearchHits) {
     let Some(items) = result["items"].as_array_mut() else {
         return;
     };
     let mut count = items.iter().filter(|i| i["group"] == "Notes").count();
-    let mut truncated = false;
-    for hit in hits {
+    let mut truncated = hits.truncated;
+    for hit in hits.rows {
         if items
             .iter()
             .any(|i| i["group"] == "Notes" && i["id"] == hit["id"])
@@ -761,9 +821,7 @@ fn build_graph(notes: &[Note]) -> Value {
     let vault = dar_notes::Vault::new(notes.iter().map(|n| n.path.clone()));
     let mut nodes: Vec<Value> = notes
         .iter()
-        .map(
-            |n| json!({ "id": n.id(), "title": n.info.title, "path": n.path, "tags": n.info.tags }),
-        )
+        .map(|n| json!({ "id": n.id(), "title": n.title, "path": n.path, "tags": n.info.tags }))
         .collect();
     sort_by_title(&mut nodes);
     let mut seen = std::collections::HashSet::new();
@@ -808,6 +866,10 @@ mod tests {
 
     #[test]
     fn summaries() {
+        let summarize = |name: &str, text: &str| {
+            let (title, excerpt) = summarize(text);
+            (note_title(&title, name), excerpt)
+        };
         assert_eq!(
             summarize(
                 "Plan.md",
@@ -855,11 +917,10 @@ mod tests {
     fn graph_edges() {
         let make = |id: &str, path: &str, text: &str| {
             let name = path.rsplit('/').next().unwrap_or(path);
-            Note {
-                row: json!({ "id": id, "name": name }),
-                path: path.to_owned(),
-                info: Arc::new(info(name, text)),
-            }
+            Note::new(
+                json!({ "id": id, "name": name, "path": path }),
+                Arc::new(info(text)),
+            )
         };
         let notes = vec![
             make(
@@ -900,11 +961,10 @@ mod tests {
     fn cards_decks_and_due_filter() {
         let make = |id: &str, path: &str, revision: u64, text: &str| {
             let name = path.rsplit('/').next().unwrap_or(path);
-            Note {
-                row: json!({ "id": id, "name": name, "revision": revision }),
-                path: path.to_owned(),
-                info: Arc::new(info(name, text)),
-            }
+            Note::new(
+                json!({ "id": id, "name": name, "path": path, "revision": revision }),
+                Arc::new(info(text)),
+            )
         };
         let notes = vec![
             make(
@@ -973,10 +1033,11 @@ mod tests {
 
     #[test]
     fn tag_and_alias_search() {
-        let make = |id: &str, name: &str, text: &str| Note {
-            row: json!({ "id": id, "name": name }),
-            path: name.to_owned(),
-            info: Arc::new(info(name, text)),
+        let make = |id: &str, name: &str, text: &str| {
+            Note::new(
+                json!({ "id": id, "name": name, "path": name }),
+                Arc::new(info(text)),
+            )
         };
         let notes = vec![
             make(
@@ -987,20 +1048,24 @@ mod tests {
             make("b", "Emma.md", "# Emma\nA #book and #classic.\n"),
             make("c", "Plan.md", "# Plan\n#work\n"),
         ];
-        let ids = |hits: &Vec<Value>| {
-            hits.iter()
+        let ids = |rows: &[Value]| {
+            rows.iter()
                 .map(|h| h["id"].as_str().unwrap_or_default().to_owned())
                 .collect::<Vec<_>>()
         };
         let hits = search_hits(&notes, "#Book");
-        assert_eq!(ids(&hits), ["a", "b"]);
+        assert_eq!(ids(&hits.rows), ["a", "b"]);
+        assert!(!hits.truncated);
         assert_eq!(
-            hits[1],
+            hits.rows[1],
             json!({ "id": "b", "group": "Notes", "title": "Emma", "detail": "#book #classic", "href": "/notes?note=b" })
         );
-        assert_eq!(ids(&search_hits(&notes, "arrak")), ["a"]);
-        assert_eq!(search_hits(&notes, "arrak")[0]["detail"], "Alias: Arrakis");
-        assert!(search_hits(&notes, "#nothing").is_empty());
+        assert_eq!(ids(&search_hits(&notes, "arrak").rows), ["a"]);
+        assert_eq!(
+            search_hits(&notes, "arrak").rows[0]["detail"],
+            "Alias: Arrakis"
+        );
+        assert!(search_hits(&notes, "#nothing").rows.is_empty());
 
         let mut result = json!({ "items": [{ "id": "b", "group": "Notes" }, { "id": "f", "group": "Files" }], "truncated": false });
         merge_search(&mut result, search_hits(&notes, "#book"));
@@ -1010,5 +1075,83 @@ mod tests {
         merge_search(&mut full, search_hits(&notes, "#book"));
         assert_eq!(full["items"].as_array().unwrap().len(), 8);
         assert_eq!(full["truncated"], true);
+
+        // More matches than the group shows, or notes left unread, are never a complete answer.
+        let many: Vec<Note> = (0..9)
+            .map(|i| make(&i.to_string(), &format!("{i}.md"), "#book\n"))
+            .collect();
+        let mut result = json!({ "items": [], "truncated": false });
+        merge_search(&mut result, search_hits(&many, "#book"));
+        assert_eq!(result["items"].as_array().unwrap().len(), 8);
+        assert_eq!(result["truncated"], true);
+        let mut result = json!({ "items": [], "truncated": false });
+        let unread = SearchHits {
+            rows: Vec::new(),
+            truncated: true,
+        };
+        merge_search(&mut result, unread);
+        assert_eq!(result, json!({ "items": [], "truncated": true }));
+    }
+
+    #[tokio::test]
+    async fn titles_follow_renames_and_shared_content() {
+        let root = std::env::temp_dir().join(format!("dar-notes-library-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let blobs = Blobs::open(&root).expect("blobs");
+        let (plain, headed) = ("a".repeat(64), "b".repeat(64));
+        std::fs::write(blobs.path(&plain).unwrap(), "Only text. #tag\n").unwrap();
+        std::fs::write(blobs.path(&headed).unwrap(), "# Heading\n").unwrap();
+        let library = Library::default();
+        let titles = async |files: &[(&str, &str)]| {
+            let files: Vec<Value> = files
+                .iter()
+                .map(|(name, blob)| json!({ "id": name, "name": name, "path": name, "blobId": blob, "size": 16 }))
+                .collect();
+            library
+                .read_notes(&blobs, &json!({ "files": files }))
+                .await
+                .into_iter()
+                .map(|n| (n.title, n.info.tags.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles(&[("Alpha.md", &plain), ("Copy.md", &plain), ("H.md", &headed)]).await,
+            [
+                ("Alpha".into(), 1),
+                ("Copy".into(), 1),
+                ("Heading".into(), 0)
+            ]
+        );
+        // The content is cached now, so the renamed file's title cannot come from reading it again.
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            titles(&[
+                ("Beta.md", &plain),
+                ("Copy.md", &plain),
+                ("Other.md", &headed)
+            ])
+            .await,
+            [
+                ("Beta".into(), 1),
+                ("Copy".into(), 1),
+                ("Heading".into(), 0)
+            ]
+        );
+        assert_eq!(library.summaries.lock().unwrap().order.len(), 2);
+    }
+
+    #[test]
+    fn the_cache_counts_repeated_content_once() {
+        let mut cache = Cache::default();
+        let value = Arc::new(info("text"));
+        cache.insert("twice".into(), value.clone());
+        for i in 0..CACHED - 1 {
+            cache.insert(i.to_string(), value.clone());
+        }
+        cache.insert("twice".into(), value.clone());
+        assert_eq!((cache.infos.len(), cache.order.len()), (CACHED, CACHED));
+        cache.insert("new".into(), value);
+        assert_eq!((cache.infos.len(), cache.order.len()), (CACHED, CACHED));
+        assert!(!cache.infos.contains_key("twice") && cache.infos.contains_key("new"));
     }
 }

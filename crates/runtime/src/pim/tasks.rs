@@ -851,11 +851,11 @@ pub fn task_occurrences(
 /// Date-only tasks keep their calendar day; timed tasks use the viewer's day (`taskDue`).
 pub fn task_due(
     row: &Value,
+    data: &Value,
     viewer_zone: &str,
     occurrence: Option<&Value>,
 ) -> Result<(String, String)> {
-    let task = read_task(row["content"].as_str().unwrap_or_default())?;
-    let p = occurrence.unwrap_or(&task.data);
+    let p = occurrence.unwrap_or(data);
     let due = p["due"].as_str().unwrap_or_default();
     if due.is_empty() {
         return Ok((String::new(), "9999".into()));
@@ -869,6 +869,8 @@ pub fn task_due(
             .map(|d| d.timestamp_millis())
             .unwrap_or(0),
         None => {
+            // Only a timed master needs the original timezone parameters.
+            let task = read_task(row["content"].as_str().unwrap_or_default())?;
             let master = task
                 .root
                 .components("VTODO")
@@ -920,7 +922,7 @@ mod tests {
         assert!(!done.data["completedAt"].as_str().unwrap().is_empty());
         assert_eq!(duration_text(-604_800), "-P1W");
         assert_eq!(duration_text(0), "PT0S");
-        let (day, _) = task_due(&json!({ "content": made.content }), "UTC", None).unwrap();
+        let (day, _) = task_due(&json!({}), &made.data, "UTC", None).unwrap();
         assert_eq!(day, "2026-12-01");
     }
 

@@ -720,17 +720,20 @@ async fn list(
         let mut col_rows: Vec<(Value, Value)> = Vec::new();
         let mut scan = String::new();
         loop {
-            let page = r
+            let mut page = r
                 .pim
                 .call("page", json!({ "collectionId": c["id"], "cursor": scan }))
                 .await?;
             scan = page["nextCursor"].as_str().unwrap_or_default().to_owned();
-            for row in page["items"].as_array().into_iter().flatten() {
-                let data = projection(row);
+            let Value::Array(rows) = page["items"].take() else {
+                return Err(AppError::internal());
+            };
+            for row in rows {
+                let data = projection(&row);
                 if data["kind"] != "task" {
                     continue;
                 }
-                col_rows.push((row.clone(), data));
+                col_rows.push((row, data));
             }
             if scan.is_empty() {
                 break;
@@ -773,7 +776,7 @@ async fn list(
                 None
             };
             let d = next.as_ref().unwrap_or(&data);
-            let (day, due_sort) = tasks::task_due(&row, viewer_zone, next.as_ref())?;
+            let (day, due_sort) = tasks::task_due(&row, &data, viewer_zone, next.as_ref())?;
             let status = d["status"].as_str().unwrap_or_default();
             let done = status == "COMPLETED";
             let has_due = d["due"] != "";
@@ -836,10 +839,9 @@ async fn list(
             if position > 200 {
                 continue;
             }
-            let mut item = row.clone();
+            let mut item = row;
             item.as_object_mut().expect("row").remove("content");
             let state = data["status"].as_str().unwrap_or_default();
-            item["data"] = data.clone();
             item["role"] = c["role"].clone();
             item["collectionName"] = c["name"].clone();
             item["overdue"] = json!(
@@ -850,13 +852,14 @@ async fn list(
             {
                 item["parentId"] = json!(pid);
             }
-            if let Some(uid) = row["uid"].as_str()
+            if let Some(uid) = item["uid"].as_str()
                 && let Some(kids) = children_by_parent.get(uid)
             {
                 item["children"] = Value::Array(kids.clone());
             }
-            if let Some(next) = &next {
-                item["nextOccurrence"] = next.clone();
+            item["data"] = data;
+            if let Some(next) = next {
+                item["nextOccurrence"] = next;
             }
             results.insert(position, (key, item));
             if results.len() > 201 {
