@@ -65,8 +65,9 @@ only restrict what the host configuration enables.
 ## Agent
 
 Optional built-in app at `/agent` with its own account-scoped storage (not the SDK
-quota). Projects point at a credential-free Git URL or a Dar Files folder; runs use
-the server's existing Codex or Claude Code login. See [Codex setup](codex.md),
+quota). A project is a folder on one of your PCs ([Agents on your PCs](agent-runner.md)), a
+credential-free Git URL or a Dar Files folder; the last two run on the server with its
+existing Codex or Claude Code login. See [Codex setup](codex.md),
 [Claude Code setup](claude-code.md) and the
 [Agent workspace](spacetimedb/agent-workspace.md). Without a connected agent,
 messages can still be saved.

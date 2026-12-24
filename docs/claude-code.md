@@ -9,6 +9,7 @@ bound to one immutable Dar account ID. Tested with CLI 2.1.322.
 
 Claude Code shares the [Dar project workflow](codex.md#dar-projects) with
 Codex, including private native Git checkouts and explicit branch review.
+To use your own login and folders on a PC instead, see [Agents on your PCs](agent-runner.md).
 
 ## Connect
 

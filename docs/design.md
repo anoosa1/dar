@@ -476,6 +476,9 @@ Selected from [settings mock B](spacetimedb/settings-revamp-mock-b.html) over
   Saving a message is distinct from running it; never show simulated output.
   A Files project whose folder keeps history commits its changes to a branch from the
   review panel and merges them into the folder; diffs use the shared `Diff` (`diff.tsx`).
+  Threads on a [PC](agent-runner.md) use the same frame: approvals and questions sit above the
+  composer, each turn ends with its changed files (Review, Undo), and the review panel commits,
+  pushes and opens pull requests.
   See [Agent workspace](spacetimedb/agent-workspace.md), [Codex](codex.md) and
   [Claude Code](claude-code.md). With both connected, the model menu groups models
   by provider and labels follow the selected model's provider.

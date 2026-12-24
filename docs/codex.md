@@ -5,7 +5,8 @@ on the server. There is no API key flow. The login stays in the configured Codex
 home and is bound to exactly one immutable Dar account ID (shown in Agent
 settings), so renaming a user cannot transfer it. Tested with CLI 0.163.0 and
 0.166.0 (live model runs on 0.166.0); other versions need re-verification, and
-unsupported behavior fails closed.
+unsupported behavior fails closed. To use your own login and folders on a PC instead,
+see [Agents on your PCs](agent-runner.md).
 
 ## Connect
 

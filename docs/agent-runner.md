@@ -1,0 +1,50 @@
+# Agents on your PCs (`dar-runner`)
+
+Dar's Agent can work in the real folders of your PCs. `dar-runner` runs there as you, starts your own Claude Code
+or Codex with your sign-in, tools and settings, and connects to Dar. Dar keeps the conversation; the PC keeps the code.
+Threads on the server's isolated copies ([Claude Code](claude-code.md), [Codex](codex.md)) work as before.
+
+## Connect a PC
+
+1. Install the package `dar-runner` and enable its user service (`lib/systemd/user/dar-runner.service`).
+2. Run `dar-runner connect https://your.dar` and open the address it prints. Check the code and type your password.
+3. In Agent, add a project **On a PC** and choose its folder.
+
+`dar-runner status` shows the connection, the agents it found and the limits. Sign in to an agent with its own command
+(`claude`, `codex login`) in a terminal. `dar-runner disconnect` forgets the server; remove the PC in Agent settings too.
+A new version replaces the runner when the service restarts, which ends running turns.
+
+## What may happen on a PC
+
+- Everything that reaches a PC needs your password once per browser session (24 hours without use).
+- `~/.config/dar-runner/policy.json` sets limits that Dar cannot change. A mistake in the file allows nothing.
+
+  ```json
+  { "folders": ["~/code"], "highest": "workspace", "terminal": true }
+  ```
+
+- Permission modes: **Supervised** asks before every edit and command, **Auto-accept edits** before commands,
+  **Auto in workspace** (the default) works freely in the thread's folder and asks for anything outside it, **Full access**
+  never asks. Auto in workspace uses the agents' own sandboxes; for Claude Code the package brings bubblewrap and socat.
+- The PC opens the connection, so it needs no open port. Dar stores only a digest of its token.
+
+## How it works
+
+- `crates/agent-protocol`: the types that the module, runtime, runner and client share.
+- `crates/runner`: one actor per thread (`thread.rs`), one `Dialect` per agent (`claude.rs`, `codex.rs`), Git, files and
+  terminals. Agents run while a thread works and some minutes after.
+- `crates/runtime/src/agent/pc/`: connections of runners (`WS /api/v1/agent/runner`) and pages (`WS /api/v1/agent/live`).
+- `crates/module/src/agent_pc.rs`: tables `agent_runners`, `agent_pc_threads`, `agent_entries`.
+
+A runner sends whole entries and states with a version and repeats them until Dar has stored that version. A message
+stays in `sending` until the runner confirms its ID, and a runner acts on an ID once. So a lost connection, a restart of
+Dar or a message sent while the PC is off needs no special case. If the runner itself ends, its open turns become
+interrupted. Pages get text as it is written; the database gets it every 1.5 seconds.
+
+A thread works in the project's folder or in its own Git worktree under `~/.local/state/dar-runner/worktrees`.
+Before and after each turn the folder's state (without ignored files, with submodules) is saved in
+`refs/dar/turns/<thread>/<turn>/`, which shows what a turn changed and undoes it. Deleting a thread removes both.
+
+Tests: `cargo test -p dar-runner -p dar-agent-protocol`, `cargo test --lib -p dar-module` and
+`cargo xtask verify --only agent-pc`, which connects the real runner with a stand-in for Claude Code, through the API
+and in a browser. The pages are in `crates/client/src/agent/pc/`.
