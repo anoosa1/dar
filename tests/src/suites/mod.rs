@@ -6,6 +6,7 @@ use dar_acceptance::harness::Suite;
 use std::process::ExitCode;
 
 mod agent_git_support;
+mod agent_pc_support;
 mod comms_support;
 mod core_support;
 mod photos_books_apps_support;
@@ -13,6 +14,8 @@ mod pim_workspace_support;
 
 mod agent;
 mod agent_browser;
+mod agent_pc;
+mod agent_pc_browser;
 mod app_launcher_browser;
 mod appearance_scopes;
 mod appearance_scopes_browser;
@@ -113,6 +116,8 @@ pub const SUITES: &[Suite] = &[
     production_proxy::SUITE,
     pim_browser::SUITE,
     agent::SUITE,
+    agent_pc::SUITE,
+    agent_pc_browser::SUITE,
     claude::SUITE,
     mail::SUITE,
     photos::SUITE,
@@ -189,6 +194,7 @@ pub fn fixture(args: &[String]) -> ExitCode {
         Some("chat-bridge") => comms_support::chat_bridge_fixture(rest),
         Some("codex") => agent_git_support::codex_fixture(rest),
         Some("claude") => agent_git_support::claude_fixture(rest),
+        Some("pc-claude") => agent_pc_support::claude_fixture(rest),
         _ => {
             eprintln!("unknown fixture {args:?}");
             ExitCode::FAILURE

@@ -1,0 +1,337 @@
+//! Agents on the user's PCs in a real browser: connecting one, a whole thread, and a phone.
+
+use super::agent_git_support::sign_in_at;
+use super::agent_pc_support::Pc;
+use dar_acceptance::browser::{ContextOptions, State, contains, regex};
+use dar_acceptance::prelude::*;
+use std::fs;
+
+pub const SUITE: Suite = Suite {
+    name: "agent-pc-browser",
+    cases: &[
+        case!(a_pc_from_its_code_to_a_commit),
+        case!(a_phone_can_do_it_too),
+    ],
+};
+
+/// What the page looks like in both themes; nothing may be wider than the page.
+async fn look(t: &Ctx, page: &Page, name: &str) -> Result<()> {
+    for theme in ["dark", "light"] {
+        page.emulate_media(Some(theme), None, None).await?;
+        let still = "() => document.getAnimations().every(a => !(a instanceof CSSTransition))";
+        page.wait_for_function(still).await?;
+        page.screenshot(t.screenshot(&format!("agent-pc-{name}-{theme}.png")), false)
+            .await?;
+    }
+    let wide = "() => document.documentElement.scrollWidth > innerWidth";
+    ensure!(
+        page.evaluate(wide).await? == json!(false),
+        "{name} is wider than the page"
+    );
+    Ok(())
+}
+
+/// Opens the address the PC shows, gives the password and a name, and adds `work` as a project.
+async fn connect(t: &Ctx, page: &Page, base: &str, pc: &mut Pc, name: &str) -> Result<()> {
+    sign_in_at(page, base, "admin", PASSWORD).await?;
+    page.get_by_text("No files").wait_for().await?;
+    let (mut child, code) = pc.begin(base)?;
+    page.goto(&format!("{base}/agent?connect={code}")).await?;
+    let connect = page.get_by_role("dialog", "Connect a PC");
+    let shown = format!("{}-{}", &code[..4], &code[4..]);
+    connect
+        .get_by_text(contains(shown.as_str()))
+        .wait_for()
+        .await?;
+    ensure!(
+        !page.url().contains("connect="),
+        "the code stays in the address"
+    );
+    connect.get_by_label("Name").fill("Desk").await?;
+    look(t, page, &format!("{name}-connect")).await?;
+    connect.get_by_role("button", "Connect").click().await?;
+    // Nothing reaches a PC before the password.
+    let sheet = page.get_by_role("dialog", "Work on your PCs");
+    sheet
+        .get_by_label("Password")
+        .fill("wrong password")
+        .await?;
+    sheet.get_by_role("button", "Continue").click().await?;
+    sheet
+        .get_by_text("This password is not right.")
+        .wait_for()
+        .await?;
+    look(t, page, &format!("{name}-password")).await?;
+    sheet.get_by_label("Password").fill(PASSWORD).await?;
+    sheet.get_by_role("button", "Continue").click().await?;
+    let done = tokio::task::spawn_blocking(move || child.wait()).await??;
+    ensure!(done.success(), "dar-runner connect failed");
+    pc.start()?;
+
+    let editor = page.locator("[data-editor-pane]");
+    editor.get_by_role("button", regex("^work")).click().await?;
+    editor.get_by_text("Selected: work").wait_for().await?;
+    look(t, page, &format!("{name}-folder")).await?;
+    editor.get_by_role("button", "Add project").click().await?;
+    page.get_by_text("On Desk").wait_for().await?;
+    Ok(())
+}
+
+async fn send(page: &Page, text: &str) -> Result<()> {
+    page.get_by_label("Message").fill(text).await?;
+    page.get_by_role("button", regex("^(Send|Queue)"))
+        .last()
+        .click()
+        .await
+}
+
+/// Waits until `n` turns ended.
+async fn turns(page: &Page, n: usize) -> Result<()> {
+    page.wait_for_function_with(
+        "n => document.querySelectorAll('.pc-turn').length >= n && !document.querySelector('.pc-progress')?.textContent",
+        json!(n),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn a_pc_from_its_code_to_a_commit(t: &Ctx) -> Result<()> {
+    let instance = t.fixture().await?;
+    let browser = Browser::shared().await?;
+    let context = browser.new_context_sized(1440, 900).await?;
+    let page = context.new_page().await?;
+    let errors = page.collect_errors(|m| m.contains("Failed to load resource"));
+    let mut pc = Pc::new(t)?;
+    connect(t, &page, &instance.base, &mut pc, "desktop").await?;
+
+    // A new thread: the default lets the agent work freely in the folder.
+    page.get_by_role("button", "Permissions: Auto in workspace")
+        .wait_for()
+        .await?;
+    look(t, &page, "desktop-new").await?;
+    send(&page, "work please").await?;
+    page.get_by_text("I look at the project first.")
+        .wait_for()
+        .await?;
+    turns(&page, 1).await?;
+    page.get_by_text(contains("Done."))
+        .first()
+        .wait_for()
+        .await?;
+    look(t, &page, "desktop-turn").await?;
+    page.locator(".agent-work-toggle").last().click().await?;
+    page.get_by_role("button", contains("grep two"))
+        .click()
+        .await?;
+    page.locator(".agent-step")
+        .get_by_role("button", contains("Edited"))
+        .click()
+        .await?;
+    page.locator(".pc-diff")
+        .get_by_text("two")
+        .first()
+        .wait_for()
+        .await?;
+    look(t, &page, "desktop-steps").await?;
+
+    // An approval above the message field.
+    send(&page, "ask me").await?;
+    let card = page.get_by_role("form", "Approval");
+    card.get_by_text("touch run.txt").wait_for().await?;
+    page.locator(".agent-thread-list")
+        .get_by_text("Needs you")
+        .wait_for()
+        .await?;
+    look(t, &page, "desktop-approval").await?;
+    card.get_by_role("button", "Allow").click().await?;
+    turns(&page, 2).await?;
+    ensure!(pc.work.join("run.txt").exists());
+    ensure!(card.count().await? == 0);
+
+    // A question.
+    send(&page, "question for me").await?;
+    let card = page.get_by_role("form", "Question");
+    card.get_by_text("B").first().click().await?;
+    look(t, &page, "desktop-question").await?;
+    card.get_by_role("button", "Send answer").click().await?;
+    turns(&page, 3).await?;
+    page.get_by_text(contains("You chose")).wait_for().await?;
+
+    // A page that comes back in the middle of a turn sees the rest; a message can wait.
+    send(&page, "wait for it").await?;
+    page.get_by_text("Waiting for you.").wait_for().await?;
+    page.reload().await?;
+    page.get_by_text("Waiting for you.").wait_for().await?;
+    page.get_by_label("Message").fill("where are you").await?;
+    page.get_by_role("button", "Queue").click().await?;
+    page.get_by_role("group", "Queued messages")
+        .get_by_text("where are you")
+        .wait_for()
+        .await?;
+    look(t, &page, "desktop-queue").await?;
+    page.get_by_role("button", "Stop").click().await?;
+    turns(&page, 4).await?;
+    page.get_by_text(contains("last turn did not finish"))
+        .wait_for()
+        .await?;
+    page.get_by_role("button", "Continue").click().await?;
+    turns(&page, 5).await?;
+    page.get_by_text(contains("/work"))
+        .last()
+        .wait_for()
+        .await?;
+
+    // What changed, and Git.
+    page.locator(".pc-turn")
+        .first()
+        .get_by_role("button", "Review")
+        .click()
+        .await?;
+    let review = page.get_by_role("complementary", "Changes");
+    review
+        .get_by_role("region", "read.me")
+        .first()
+        .wait_for()
+        .await?;
+    look(t, &page, "desktop-review").await?;
+    review
+        .get_by_role("button", contains("Changes to show"))
+        .click()
+        .await?;
+    page.get_by_role("menuitemradio", contains("Uncommitted"))
+        .click()
+        .await?;
+    review
+        .get_by_role("region", "run.txt")
+        .first()
+        .wait_for()
+        .await?;
+    review.get_by_role("button", "Commit").click().await?;
+    review
+        .get_by_label("What changed")
+        .fill("Second line")
+        .await?;
+    look(t, &page, "desktop-commit").await?;
+    review
+        .get_by_role("form", "Commit")
+        .get_by_role("button", "Commit")
+        .click()
+        .await?;
+    review.get_by_text("Committed.").wait_for().await?;
+    review.get_by_text("No changes").wait_for().await?;
+    assert_eq!(pc.git(&["log", "-1", "--format=%s"])?, "Second line");
+
+    // Undo what the first turn did.
+    let turn = page.locator(".pc-turn").first();
+    turn.get_by_role("button", "Undo").click().await?;
+    turn.get_by_role("button", "Undo turn").click().await?;
+    turn.get_by_text("Undone.").wait_for().await?;
+    assert_eq!(fs::read_to_string(pc.work.join("read.me"))?, "one\n");
+
+    // The terminal is the PC's own shell in the thread's folder.
+    page.get_by_role("button", "Toggle command output")
+        .click()
+        .await?;
+    let terminal = page.locator(".agent-terminal");
+    terminal.wait_for_state(State::Visible).await?;
+    terminal
+        .get_by_role("button", "Open terminal")
+        .click()
+        .await?;
+    terminal
+        .get_by_text("Your shell on Desk")
+        .wait_for()
+        .await?;
+    let shell = terminal.get_by_role("log", "Terminal");
+    shell.press_sequentially("echo $((6*7))-here").await?;
+    shell.press("Enter").await?;
+    shell
+        .get_by_text(contains("42-here"))
+        .first()
+        .wait_for()
+        .await?;
+    look(t, &page, "desktop-terminal").await?;
+    page.get_by_role("button", "Close command output")
+        .click()
+        .await?;
+
+    // Files and settings.
+    review.get_by_role("tab", "Files").click().await?;
+    review.get_by_text("read.me").first().wait_for().await?;
+    look(t, &page, "desktop-files").await?;
+    page.get_by_role("button", "Close changes").click().await?;
+    page.get_by_role("button", "PCs").click().await?;
+    let settings = page.get_by_role("dialog", "Agent settings");
+    settings
+        .get_by_role("region", "Desk")
+        .get_by_text("Online")
+        .wait_for()
+        .await?;
+    look(t, &page, "desktop-pcs").await?;
+    settings
+        .get_by_role("button", "Close")
+        .last()
+        .click()
+        .await?;
+
+    // Off: the message waits for the PC.
+    pc.stop();
+    page.get_by_text(contains("Desk is offline."))
+        .wait_for()
+        .await?;
+    send(&page, "Are you there").await?;
+    page.get_by_text("Waiting for Desk").wait_for().await?;
+    // The page goes to what was sent, although it showed the first turn.
+    let shown = "() => [...document.querySelectorAll('.agent-message-user')].at(-1).getBoundingClientRect().bottom < innerHeight";
+    page.wait_for_function(shown).await?;
+    look(t, &page, "desktop-offline").await?;
+    pc.start()?;
+    turns(&page, 6).await?;
+    page.get_by_text("Are you there").last().wait_for().await?;
+
+    let errors = errors.lock().unwrap().clone();
+    ensure!(errors.is_empty(), "errors on the page: {errors:?}");
+    context.close().await?;
+    Ok(())
+}
+
+async fn a_phone_can_do_it_too(t: &Ctx) -> Result<()> {
+    let instance = t.fixture().await?;
+    let browser = Browser::shared().await?;
+    let context = browser.new_context(ContextOptions::phone(390, 844)).await?;
+    let page = context.new_page().await?;
+    let mut pc = Pc::new(t)?;
+    connect(t, &page, &instance.base, &mut pc, "phone").await?;
+    look(t, &page, "phone-new").await?;
+
+    send(&page, "work please").await?;
+    turns(&page, 1).await?;
+    look(t, &page, "phone-turn").await?;
+    send(&page, "ask me").await?;
+    let card = page.get_by_role("form", "Approval");
+    card.get_by_text("touch run.txt").wait_for().await?;
+    look(t, &page, "phone-approval").await?;
+    card.get_by_role("button", "Allow").click().await?;
+    turns(&page, 2).await?;
+
+    let views = page.locator(".agent-mobile-views");
+    for name in ["Changes", "Details", "Terminal"] {
+        views.get_by_role("button", name).click().await?;
+        if name == "Changes" {
+            page.get_by_role("region", "read.me")
+                .first()
+                .wait_for()
+                .await?;
+        }
+        look(t, &page, &format!("phone-{}", name.to_lowercase())).await?;
+    }
+    views
+        .get_by_role("button", "Back to threads")
+        .click()
+        .await?;
+    let there = "() => document.querySelector('.agent-sidebar').getBoundingClientRect().left >= 0";
+    page.wait_for_function(there).await?;
+    look(t, &page, "phone-threads").await?;
+    context.close().await?;
+    Ok(())
+}
