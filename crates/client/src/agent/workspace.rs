@@ -18,12 +18,18 @@ use crate::agent::pages::{
     AgentPage, AgentSettingsModal, AutomationsPage, PageLimitWindow, PageLimits, PageModelInfo,
     PageProjectInfo, PageProviderInfo, PageThreadInfo, PullRequestsPage, UsagePage,
 };
+use crate::agent::pc::{
+    AddPc, AgentCommand, Habits, Heard, PairSheet, PasswordSheet, PcDetails, PcDraft, PcFolder,
+    PcFolderPicker, PcReview, PcThread, Pcs, WorkTree, source,
+};
 use crate::agent::surfaces::{
     AgentScheduleEntry, ContextChip, FilesSurface, PreviewSurface, ProjectScript,
     ProjectScriptsCard, PromptStashEntry, PullRequestsSurface, SideChatSurface, SplitDiffView,
     SurfaceKind, scripts_patch,
 };
 use crate::agent::terminal::{MultiTerminalDrawer, ScriptLaunch};
+use dar_agent_protocol::{ChangeScope, PC_SOURCE, ThreadStatus};
+
 use crate::api::{self, BrowserSession, Req, RequestError};
 use crate::dates::{local_date_time, local_time};
 use crate::files::types::FileTile;
@@ -63,7 +69,7 @@ fn provider_display_name(provider: &str) -> &'static str {
     }
 }
 
-fn provider_name(model: &str) -> &'static str {
+pub(super) fn provider_name(model: &str) -> &'static str {
     provider_display_name(provider_of(model))
 }
 
@@ -71,7 +77,7 @@ fn active_agent_run(status: &str) -> bool {
     matches!(status, "queued" | "running" | "cancelling")
 }
 
-fn effort_label(value: &str) -> String {
+pub(super) fn effort_label(value: &str) -> String {
     if value == "xhigh" {
         return "Extra high".into();
     }
@@ -82,7 +88,7 @@ fn effort_label(value: &str) -> String {
     }
 }
 
-fn tokens(value: f64) -> String {
+pub(super) fn tokens(value: f64) -> String {
     if value >= 10000.0 {
         format!("{:.0}k", value / 1000.0)
     } else if value >= 1000.0 {
@@ -92,7 +98,7 @@ fn tokens(value: f64) -> String {
     }
 }
 
-fn duration(ms: f64) -> String {
+pub(super) fn duration(ms: f64) -> String {
     let seconds = (ms / 1000.0).round().max(1.0) as i64;
     if seconds < 60 {
         return format!("{seconds}s");
@@ -104,7 +110,7 @@ fn duration(ms: f64) -> String {
     format!("{}h {:02}m", minutes / 60, minutes % 60)
 }
 
-fn ago(time: f64, now: f64) -> String {
+pub(super) fn ago(time: f64, now: f64) -> String {
     let minutes = ((now - time) / 60000.0).floor() as i64;
     if minutes < 1 {
         return "now".into();
@@ -155,40 +161,44 @@ fn merge_messages(current: &[AgentMessage], incoming: &[AgentMessage]) -> Vec<Ag
     list
 }
 
-fn encode_uri(value: &str) -> String {
+pub(super) fn encode_uri(value: &str) -> String {
     js_sys::encode_uri_component(value)
         .as_string()
         .unwrap_or_default()
 }
 
-fn local_storage() -> Option<web_sys::Storage> {
+pub(super) fn local_storage() -> Option<web_sys::Storage> {
     window().local_storage().ok().flatten()
 }
 
-fn session_storage() -> Option<web_sys::Storage> {
+pub(super) fn session_storage() -> Option<web_sys::Storage> {
     window().session_storage().ok().flatten()
 }
 
-fn storage_get(storage: Option<web_sys::Storage>, key: &str) -> Option<String> {
+pub(super) fn storage_get(storage: Option<web_sys::Storage>, key: &str) -> Option<String> {
     storage.and_then(|s| s.get_item(key).ok().flatten())
 }
 
-fn storage_set(storage: Option<web_sys::Storage>, key: &str, value: &str) -> Result<(), ()> {
+pub(super) fn storage_set(
+    storage: Option<web_sys::Storage>,
+    key: &str,
+    value: &str,
+) -> Result<(), ()> {
     storage.ok_or(())?.set_item(key, value).map_err(|_| ())
 }
 
-fn storage_remove(storage: Option<web_sys::Storage>, key: &str) {
+pub(super) fn storage_remove(storage: Option<web_sys::Storage>, key: &str) {
     if let Some(s) = storage {
         let _ = s.remove_item(key);
     }
 }
 
-fn request_animation_frame(f: impl FnOnce() + 'static) {
+pub(super) fn request_animation_frame(f: impl FnOnce() + 'static) {
     let cb = Closure::once_into_js(f);
     let _ = window().request_animation_frame(cb.as_ref().unchecked_ref());
 }
 
-fn focus_prevent_scroll(el: &web_sys::HtmlElement) {
+pub(super) fn focus_prevent_scroll(el: &web_sys::HtmlElement) {
     let opts = web_sys::FocusOptions::new();
     opts.set_prevent_scroll(true);
     let _ = el.focus_with_options(&opts);
@@ -208,7 +218,7 @@ fn is_narrow() -> bool {
         .is_some_and(|m| m.matches())
 }
 
-fn iso_string(ms: f64) -> String {
+pub(super) fn iso_string(ms: f64) -> String {
     js_sys::Date::new(&JsValue::from_f64(ms))
         .to_iso_string()
         .as_string()
@@ -229,7 +239,7 @@ fn locale_string(ms: f64) -> String {
         .unwrap_or_else(|| iso_string(ms))
 }
 
-async fn write_clipboard(text: &str) -> Result<(), ()> {
+pub(super) async fn write_clipboard(text: &str) -> Result<(), ()> {
     let promise = window().navigator().clipboard().write_text(text);
     JsFuture::from(promise).await.map(|_| ()).map_err(|_| ())
 }
@@ -326,7 +336,10 @@ fn data_transfer_has_image(event: &web_sys::DragEvent) -> bool {
     false
 }
 
-fn files_from_list(list: Option<web_sys::FileList>, images_only: bool) -> Vec<web_sys::File> {
+pub(super) fn files_from_list(
+    list: Option<web_sys::FileList>,
+    images_only: bool,
+) -> Vec<web_sys::File> {
     let Some(list) = list else { return Vec::new() };
     let mut out = Vec::new();
     for i in 0..list.length() {
@@ -339,7 +352,7 @@ fn files_from_list(list: Option<web_sys::FileList>, images_only: bool) -> Vec<we
     out
 }
 
-fn use_now(active: Signal<bool>, interval_ms: u32) -> RwSignal<f64> {
+pub(super) fn use_now(active: Signal<bool>, interval_ms: u32) -> RwSignal<f64> {
     let now = RwSignal::new(js_sys::Date::now());
     Effect::new(move |_| {
         if !active.get() {
@@ -513,27 +526,30 @@ fn markdown_thread(thread: &AgentThread, project: &str, items: &[AgentMessage]) 
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AgentProject {
-    id: String,
-    owner_id: String,
-    name: String,
-    created_at: f64,
-    source_type: String,
-    source_ref: String,
+pub struct AgentProject {
+    pub(super) id: String,
+    pub(super) owner_id: String,
+    pub(super) name: String,
+    pub(super) created_at: f64,
+    pub(super) source_type: String,
+    pub(super) source_ref: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AgentThread {
-    id: String,
-    owner_id: String,
-    project_id: String,
-    title: String,
-    revision: u64,
-    created_at: f64,
-    modified_at: f64,
+pub struct AgentThread {
+    pub(super) id: String,
+    pub(super) owner_id: String,
+    pub(super) project_id: String,
+    pub(super) title: String,
+    pub(super) revision: u64,
+    pub(super) created_at: f64,
+    pub(super) modified_at: f64,
     #[serde(default)]
-    run_status: Option<String>,
+    pub(super) run_status: Option<String>,
+    /// The agent waits for the user.
+    #[serde(default)]
+    pub(super) waiting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -712,17 +728,17 @@ struct AgentRun {
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AgentModel {
-    id: String,
-    name: String,
+pub struct AgentModel {
+    pub(super) id: String,
+    pub(super) name: String,
     #[serde(default)]
-    is_default: bool,
+    pub(super) is_default: bool,
     #[serde(default)]
-    efforts: Option<Vec<String>>,
+    pub(super) efforts: Option<Vec<String>>,
     #[serde(default)]
-    default_effort: Option<String>,
+    pub(super) default_effort: Option<String>,
     #[serde(default)]
-    provider: Option<String>,
+    pub(super) provider: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -1057,11 +1073,11 @@ fn pref_schedules(prefs: &Option<Preferences>) -> Vec<AgentScheduleEntry> {
 }
 
 #[derive(Clone)]
-struct SlashCommand {
-    name: String,
-    hint: String,
-    argument: Option<Vec<String>>,
-    run: Callback<String>,
+pub struct SlashCommand {
+    pub(super) name: String,
+    pub(super) hint: String,
+    pub(super) argument: Option<Vec<String>>,
+    pub(super) run: Callback<String>,
 }
 
 struct SlashControls {
@@ -1074,7 +1090,7 @@ struct SlashControls {
 // ---------------------------------------------------------------------------
 
 #[component]
-fn ProjectMark(#[prop(into)] name: String) -> impl IntoView {
+pub(super) fn ProjectMark(#[prop(into)] name: String) -> impl IntoView {
     let mut hash: u32 = 0;
     for ch in name.chars() {
         hash = hash.wrapping_mul(31).wrapping_add(ch as u32);
@@ -1335,10 +1351,19 @@ fn AgentFolderPicker(
 #[component]
 fn ProjectEditor(
     session: BrowserSession,
+    pcs: Pcs,
+    on_pair: Callback<String>,
     on_created: Callback<AgentProject>,
     on_close: Callback<()>,
 ) -> impl IntoView {
-    let kind = RwSignal::new("files".to_owned());
+    // A connected PC is where most projects are.
+    let has_pc = pcs
+        .runners
+        .with_untracked(|l| l.as_ref().is_some_and(|l| !l.is_empty()));
+    // A memo, so that news about a PC does not start the folder picker anew.
+    let no_pc = Memo::new(move |_| pcs.runners.with(|l| l.as_ref().is_some_and(Vec::is_empty)));
+    let kind = RwSignal::new(if has_pc { PC_SOURCE } else { "files" }.to_owned());
+    let pc_folder: RwSignal<Option<PcFolder>> = RwSignal::new(None);
     let repository = RwSignal::new(String::new());
     let folder: RwSignal<Option<PickerSelection>> = RwSignal::new(None);
     let busy = RwSignal::new(false);
@@ -1350,7 +1375,9 @@ fn ProjectEditor(
     on_cleanup(move || controller.with_value(|c| c.abort()));
 
     let name = Memo::new(move |_| {
-        if kind.get() == "files" {
+        if kind.get() == PC_SOURCE {
+            pc_folder.get().map(|f| f.name()).unwrap_or_default()
+        } else if kind.get() == "files" {
             folder.get().map(|f| f.name).unwrap_or_default()
         } else {
             let trimmed = repository.get();
@@ -1368,6 +1395,25 @@ fn ProjectEditor(
         error.set(String::new());
         let k = kind.get_untracked();
         let n = name.get_untracked();
+        if k == PC_SOURCE {
+            let Some(chosen) = pc_folder.get_untracked() else {
+                return busy.set(false);
+            };
+            let id = id.get_value();
+            spawn_local(async move {
+                let made = pcs.create_project(&id, &n, &chosen.runner, &chosen.path);
+                match made.await {
+                    Ok(project) => {
+                        on_created.try_run(project);
+                    }
+                    Err(e) => {
+                        error.try_set(e.message);
+                    }
+                }
+                busy.try_set(false);
+            });
+            return;
+        }
         let source_ref = if k == "git" {
             repository.get_untracked()
         } else {
@@ -1415,11 +1461,17 @@ fn ProjectEditor(
                 <label>
                     "Project source"
                     <Select
-                        options=vec![("git".into(), "Git repository".into()), ("files".into(), "Dar Files folder".into())]
+                        options=vec![(PC_SOURCE.into(), "Folder on a PC".into()), ("files".into(), "Dar Files folder".into()), ("git".into(), "Git repository".into())]
                         value=kind
                     />
                 </label>
-                {move || if kind.get() == "git" {
+                {move || if kind.get() == PC_SOURCE {
+                    if no_pc.get() {
+                        view! { <AddPc on_code=on_pair/> }.into_any()
+                    } else {
+                        view! { <PcFolderPicker pcs=pcs disabled=busy chosen=pc_folder/> }.into_any()
+                    }
+                } else if kind.get() == "git" {
                     view! {
                         <label>
                             "Repository URL"
@@ -1480,7 +1532,12 @@ fn ThreadChooser(
                 <input id="agent-project-search" type="search" placeholder="Find a project\u{2026}" prop:value=move || query.get() on:input=move |e| query.set(event_target_value(&e))/>
                 <h3>"Projects"</h3>
                 {move || matches.get().into_iter().map(|project| {
-                    let kind_label = if project.source_type == "files" { "Dar Files" } else { "Git repository" };
+                    let kind_label = match project.source_type.as_str() {
+                        "files" => "Dar Files",
+                        "scratch" => "Scratch",
+                        PC_SOURCE => "On a PC",
+                        _ => "Git repository",
+                    };
                     let aria = format!("{} {kind_label}", project.name);
                     let chosen = project.clone();
                     view! {
@@ -1509,7 +1566,7 @@ fn ThreadChooser(
 // ---------------------------------------------------------------------------
 
 #[component]
-fn ModelPicker(
+pub(super) fn ModelPicker(
     #[prop(into)] models: Signal<Vec<AgentModel>>,
     #[prop(into)] value: Signal<String>,
     on_change: Callback<String>,
@@ -2420,14 +2477,22 @@ fn PictureTray(pictures: PicturesState) -> impl IntoView {
 }
 
 #[component]
-fn AttachButton(
+pub(super) fn AttachButton(
     on_files: Callback<Vec<web_sys::File>>,
     #[prop(into)] disabled: Signal<bool>,
+    /// Any file, not only images.
+    #[prop(optional)]
+    any_file: bool,
 ) -> impl IntoView {
     let input = NodeRef::<html::Input>::new();
-    let accept = AGENT_IMAGE_TYPES.join(",");
+    let accept = (!any_file).then(|| AGENT_IMAGE_TYPES.join(","));
+    let label = if any_file {
+        "Attach files"
+    } else {
+        "Attach images"
+    };
     view! {
-        <button type="button" class="icon-button agent-attach" aria-label="Attach images" title="Attach images" disabled=move || disabled.get()
+        <button type="button" class="icon-button agent-attach" aria-label=label title=label disabled=move || disabled.get()
             on:click=move |_| if let Some(el) = input.get_untracked() { el.click(); }>
             <Icon name="plus"/>
         </button>
@@ -2446,7 +2511,7 @@ fn AttachButton(
 // ---------------------------------------------------------------------------
 
 #[component]
-fn ContextMeter(
+pub(super) fn ContextMeter(
     #[prop(into)] used: Signal<Option<f64>>,
     #[prop(into)] window_size: Signal<Option<f64>>,
 ) -> impl IntoView {
@@ -2771,16 +2836,19 @@ fn Minimap(
 // PromptInput
 // ---------------------------------------------------------------------------
 
+/// An agent's own commands may carry the name of a plugin: `/tools:check_2`.
+fn command_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-_:.".contains(&b)
+}
+
 fn parse_slash(value: &str) -> Option<(String, Option<String>)> {
     let rest = value.strip_prefix('/')?;
     if let Some((cmd, arg)) = rest.split_once(' ') {
-        if cmd.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-            && arg.bytes().all(|b| b.is_ascii_lowercase())
-        {
+        if cmd.bytes().all(command_byte) && arg.bytes().all(|b| b.is_ascii_lowercase()) {
             return Some((cmd.to_owned(), Some(arg.to_owned())));
         }
         None
-    } else if rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+    } else if rest.bytes().all(command_byte) {
         Some((rest.to_owned(), None))
     } else {
         None
@@ -2827,7 +2895,7 @@ struct ThreadFilesResult {
 }
 
 #[component]
-fn PromptInput(
+pub(super) fn PromptInput(
     input_ref: NodeRef<html::Textarea>,
     #[prop(into)] value: Signal<String>,
     on_change: Callback<String>,
@@ -2839,6 +2907,12 @@ fn PromptInput(
     #[prop(into)] prompts: Signal<Vec<String>>,
     #[prop(into)] commands: Signal<Vec<SlashCommand>>,
     #[prop(optional)] on_files: Option<Callback<Vec<web_sys::File>>>,
+    /// The agent's own commands. They go into the message instead of running here.
+    #[prop(optional, into)]
+    agent_commands: Option<Signal<Vec<AgentCommand>>>,
+    /// Paste any file, not only images.
+    #[prop(optional)]
+    any_file: bool,
 ) -> impl IntoView {
     let caret = RwSignal::new(0usize);
     let active = RwSignal::new(0usize);
@@ -2926,8 +3000,9 @@ fn PromptInput(
                         }),
                     });
                 }
-            } else {
+            } else if arg_opt.is_none() {
                 heading = "Commands".into();
+                let own: HashSet<String> = cmds.iter().map(|c| c.name.clone()).collect();
                 for item in cmds
                     .into_iter()
                     .filter(|c| c.name.starts_with(cmd_name.as_str()))
@@ -2952,6 +3027,20 @@ fn PromptInput(
                                     on_change.try_run(String::new());
                                 };
                             }
+                        }),
+                    });
+                }
+                for item in agent_commands.map(|c| c.get()).unwrap_or_default() {
+                    if own.contains(&item.name) || !item.name.starts_with(cmd_name.as_str()) {
+                        continue;
+                    }
+                    let next = format!("{} ", item.insert);
+                    suggestions.push(Suggestion {
+                        label: format!("/{}", item.name),
+                        detail: Some(item.description).filter(|d| !d.is_empty()),
+                        apply: Callback::new(move |_| {
+                            on_change.try_run(next.clone());
+                            caret.set(next.encode_utf16().count());
                         }),
                     });
                 }
@@ -3181,7 +3270,7 @@ fn PromptInput(
                     if let Some(cb) = on_files
                         && let Some(dt) = e.clipboard_data()
                     {
-                        let pasted = files_from_list(dt.files(), true);
+                        let pasted = files_from_list(dt.files(), !any_file);
                         if !pasted.is_empty() {
                             e.prevent_default();
                             cb.run(pasted);
@@ -6495,6 +6584,44 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         })
     });
 
+    // The PC and folder of a project that is on one. Its threads have their own views (`pc/`).
+    let pcs = Pcs::new(&session);
+    let pc = Memo::new(move |_| {
+        project.with(|p| {
+            let p = p.as_ref().filter(|p| p.source_type == PC_SOURCE)?;
+            source(&p.source_ref).map(|(id, folder)| (id.to_owned(), folder.to_owned()))
+        })
+    });
+    let is_pc = Memo::new(move |_| pc.with(Option::is_some));
+    let pc_runner = Memo::new(move |_| pc.with(|p| pcs.runner(&p.as_ref()?.0)));
+    let pc_online =
+        Signal::derive(move || pc_runner.with(|r| r.as_ref().is_some_and(|r| r.online)));
+    let pc_thread = Memo::new(move |_| {
+        thread
+            .with(|t| t.as_ref().map(|t| t.id.clone()))
+            .filter(|_| is_pc.get())
+    });
+    Effect::new(move |_| pcs.watch(pc_thread.get()));
+    let tree = WorkTree::new(pcs, pc_online);
+    let pc_scope = RwSignal::new(ChangeScope::Uncommitted);
+    Effect::new(move |_| {
+        pc_thread.track();
+        pc_scope.set(ChangeScope::Uncommitted);
+    });
+    let on_pc = move |project_id: &str| {
+        projects.with_untracked(|list| {
+            list.iter()
+                .flatten()
+                .any(|p| p.id == project_id && p.source_type == PC_SOURCE)
+        })
+    };
+    let pairing: RwSignal<Option<String>> = RwSignal::new(
+        initial_params
+            .as_ref()
+            .and_then(|p| p.get("connect"))
+            .filter(|c| !c.is_empty()),
+    );
+
     let run = Memo::new(move |_| {
         let tid = thread_id.get();
         stored_run.with(|r| r.as_ref().filter(|r| r.thread_id == tid).cloned())
@@ -6586,7 +6713,10 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         } else if key == "b" && !ke.shift_key() {
             ke.prevent_default();
             nav.update(|v| *v = !*v);
-        } else if key == "f" && !thread_id.with_untracked(String::is_empty) {
+        } else if key == "f"
+            && !is_pc.get_untracked()
+            && !thread_id.with_untracked(String::is_empty)
+        {
             ke.prevent_default();
             view.set(View::Conversation);
             find_open.set(true);
@@ -6927,6 +7057,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
             } else {
                 sp.delete("thread");
             }
+            sp.delete("connect");
             if let Ok(hist) = window().history() {
                 let _ = hist.replace_state_with_url(&JsValue::NULL, "", Some(&url.href()));
             }
@@ -7313,7 +7444,9 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     enum ChatSlot {
         Shared(String),
         Thread(String),
+        Pc(String),
         Draft(String),
+        PcDraft(String),
         Empty(bool),
     }
 
@@ -7328,13 +7461,24 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     });
     let chat_slot = Memo::new(move |_| {
         if let Some(t) = thread.get() {
-            return ChatSlot::Thread(t.id);
+            // Until the projects are known, so is not where it runs.
+            return if projects.with(Option::is_none) {
+                ChatSlot::Empty(true)
+            } else if is_pc.get() {
+                ChatSlot::Pc(t.id)
+            } else {
+                ChatSlot::Thread(t.id)
+            };
         }
         if let Some(s) = shared_item.get() {
             return ChatSlot::Shared(s.thread.id);
         }
         if let Some(p) = project.get() {
-            return ChatSlot::Draft(p.id);
+            return if is_pc.get() {
+                ChatSlot::PcDraft(p.id)
+            } else {
+                ChatSlot::Draft(p.id)
+            };
         }
         ChatSlot::Empty(projects.with(Option::is_none))
     });
@@ -7457,16 +7601,24 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         let Some(list) = threads.get() else { return };
         let cur_selected = thread_id.get_untracked();
         for row in list {
-            let after = row.run_status.clone().unwrap_or_default();
+            let after = if row.waiting {
+                "waiting".into()
+            } else {
+                row.run_status.clone().unwrap_or_default()
+            };
             let before =
                 statuses.with_value(|m| m.borrow_mut().insert(row.id.clone(), after.clone()));
+            let busy = |s: &str| s == "waiting" || active_agent_run(s);
             if let Some(prev) = before
-                && active_agent_run(&prev)
-                && !active_agent_run(&after)
+                && prev != after
+                && busy(&prev)
+                && (row.waiting || !busy(&after))
                 && notify
                 && (document().hidden() || row.id != cur_selected)
             {
-                let title = if after == "completed" {
+                let title = if row.waiting {
+                    "Agent needs you".into()
+                } else if after == "completed" {
                     "Agent finished".into()
                 } else {
                     format!("Agent {after}")
@@ -7486,6 +7638,33 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
             }
         }
     });
+
+    // Threads on PCs say at once what happens to them.
+    pcs.on_heard(Callback::new(move |heard: Heard| {
+        let known = threads.with_untracked(|l| l.iter().flatten().any(|t| t.id == heard.thread_id));
+        if !known {
+            // Started on another device.
+            if threads.with_untracked(Option::is_some) && !pcs.starting(&heard.thread_id) {
+                reload.update(|n| *n += 1);
+            }
+            return;
+        }
+        let status = match heard.state.status {
+            ThreadStatus::Idle => heard.state.outcome.map(|o| o.id()).unwrap_or_default(),
+            ThreadStatus::Waiting => "running",
+            other => other.id(),
+        };
+        threads.update(|list| {
+            let mut rows = list.iter_mut().flatten();
+            if let Some(row) = rows.find(|t| t.id == heard.thread_id) {
+                row.title = heard.title;
+                row.revision = u64::from(heard.revision);
+                row.modified_at = heard.modified_at;
+                row.run_status = Some(status.to_owned());
+                row.waiting = heard.state.status == ThreadStatus::Waiting;
+            }
+        });
+    }));
 
     let changed = Callback::new(move |row: AgentThread| {
         threads.update(|cur| {
@@ -7651,6 +7830,18 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         active_surface.set(SurfaceKind::Diff);
         review.set(true);
         view.set(View::Changes);
+    });
+
+    // Commands of a thread on a PC show their output in the conversation.
+    Effect::new(move |_| {
+        if is_pc.get() && drawer_tab.get() == "output" {
+            drawer_tab.set("shell");
+        }
+    });
+
+    let review_turn = Callback::new(move |turn_id: String| {
+        pc_scope.set(ChangeScope::Turn { turn_id });
+        open_review.run(());
     });
 
     let open_surface = Callback::new(move |kind: SurfaceKind| {
@@ -7894,6 +8085,29 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         list
     });
 
+    let habits = Habits {
+        send_key: Signal::derive(move || send_key.get()),
+        follow_up: Signal::derive(move || follow_up_mode.get()),
+        starred: Signal::derive(move || starred_models.get()),
+        on_star: toggle_star_model,
+    };
+    // What the page itself can do for a thread on a PC; the agent there adds its own commands.
+    let pc_commands = Signal::derive(move || {
+        const NAMES: [&str; 9] = [
+            "new", "model", "changes", "files", "shell", "rename", "settle", "settings", "usage",
+        ];
+        let mut list = slash_commands.run(SlashControls {
+            set_effort: Callback::new(|_| {}),
+            efforts: Vec::new(),
+        });
+        list.retain(|c| NAMES.contains(&c.name.as_str()));
+        list
+    });
+    let show_pcs = Callback::new(move |()| {
+        settings_section.set("PCs");
+        settings.set(true);
+    });
+
     // Helper to render a list of thread rows.
     let active_run_created = Memo::new(move |_| run.with(|r| r.as_ref().map(|r| r.created_at)));
     let render_rows = move |items: Vec<AgentThread>| {
@@ -7989,7 +8203,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                             MenuAction::new(if settled_now { "Restore thread" } else { "Settle thread" }, "check").disabled(settling.get_untracked() || !loaded_now || working_now).run(move || settle.run(row_set.clone())),
                             MenuAction::new("Copy thread link", "share").run(move || copy_thread.run(row_copy.clone())),
                             snooze_action,
-                            MenuAction::new("Export as Markdown", "download").run(move || export_thread.run((row_exp.clone(), "download"))),
+                            MenuAction::new("Export as Markdown", "download").disabled(on_pc(&row_exp.project_id)).run(move || export_thread.run((row_exp.clone(), "download"))),
                             MenuAction::new(if archived_now { "Unarchive thread" } else { "Archive thread" }, "archive").disabled(!loaded_now || working_now).run(move || toggle_archive.run(id_arch.clone())),
                             MenuAction::new("Delete thread", "trash").disabled(working_now).run(move || { delete_error.set(String::new()); deleting.set(Some(row_del.clone())); }),
                         ]
@@ -8001,7 +8215,10 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                     let row_f2 = item.clone();
                     let id_woke = item.id.clone();
                     let row_settle_btn = item.clone();
-                    let working_label = if selected_row && let Some(created_at) = cur_run_created {
+                    let needs_you = item.waiting;
+                    let working_label = if needs_you {
+                        "Needs you".into()
+                    } else if selected_row && let Some(created_at) = cur_run_created {
                         duration(js_sys::Date::now() - created_at)
                     } else {
                         "Working".into()
@@ -8035,7 +8252,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                 {is_pinned.then(|| view! { <Icon name="pin" class="agent-pin-mark"/> })}
                                 {fresh.then(|| view! { <span class="agent-unread" role="img" aria-label="Unread"/> })}
                             </button>
-                            <span class="agent-thread-meta">
+                            <span class="agent-thread-meta" class:is-working=working>
                                 {if woke_row {
                                     view! {
                                         <button class="agent-woke" aria-label=format!("Dismiss Woke for {}", item.title) on:click=move |_| snooze_thread.run((id_woke.clone(), None))>
@@ -8050,7 +8267,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                     }.into_any()
                                 } else if working {
                                     view! {
-                                        <span class="agent-thread-status"><span class="agent-pulse" aria-hidden="true"/>{working_label}</span>
+                                        <span class="agent-thread-status" class:is-waiting=needs_you><span class="agent-pulse" aria-hidden="true"/>{working_label}</span>
                                     }.into_any()
                                 } else {
                                     view! {
@@ -8361,6 +8578,16 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                     let row_link = row.clone();
                                     let id_arch = row.id.clone();
                                     let row_del = row.clone();
+                                    if on_pc(&row.project_id) {
+                                        return vec![
+                                            MenuAction::new("Rename thread", "pencil").run(move || { nav.set(true); start_rename.run(row_ren.clone()); }),
+                                            MenuAction::new(if pinned_now { "Unpin thread" } else { "Pin thread" }, "pin").disabled(!loaded_now).run(move || toggle_pin.run(id_pin.clone())),
+                                            MenuAction::new(if settled_now { "Restore thread" } else { "Settle thread" }, "check").disabled(settling.get_untracked() || !loaded_now || working_now).run(move || settle.run(row_set.clone())),
+                                            MenuAction::new("Copy thread link", "share").run(move || copy_thread.run(row_link.clone())),
+                                            MenuAction::new("Archive thread", "archive").disabled(!loaded_now || working_now).run(move || toggle_archive.run(id_arch.clone())),
+                                            MenuAction::new("Delete thread", "trash").disabled(working_now).run(move || { delete_error.set(String::new()); deleting.set(Some(row_del.clone())); }),
+                                        ];
+                                    }
                                     vec![
                                         MenuAction::new("Find in thread", "search").run(move || find_open.set(true)),
                                         MenuAction::new("Rename thread", "pencil").run(move || { nav.set(true); start_rename.run(row_ren.clone()); }),
@@ -8378,6 +8605,13 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                 })><Icon name="more"/></ActionMenu>
                                 <div class="agent-panel-controls">
                                     <ActionMenu label="Open surface" actions=Callback::new(move |_| {
+                                        if is_pc.get_untracked() {
+                                            return vec![
+                                                MenuAction::new("Changes", "diff").run(move || open_surface.run(SurfaceKind::Diff)),
+                                                MenuAction::new("Files", "folder").run(move || open_surface.run(SurfaceKind::Files)),
+                                                MenuAction::new("Terminal", "terminal").run(move || terminal.set(true)),
+                                            ];
+                                        }
                                         vec![
                                             MenuAction::new("Changes (Diff)", "diff").run(move || open_surface.run(SurfaceKind::Diff)),
                                             MenuAction::new("Workspace files", "folder").run(move || open_surface.run(SurfaceKind::Files)),
@@ -8592,6 +8826,40 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                         />
                                     }.into_any()
                                 }
+                                ChatSlot::Pc(tid) => view! {
+                                    <PcThread
+                                        pcs=pcs
+                                        runner=pc_runner
+                                        project_name=Signal::derive(move || project.with(|p| p.as_ref().map(|p| p.name.clone()).unwrap_or_default()))
+                                        draft_key=format!("dar.agent.draft.{}.{tid}", user_id_sv.get_value())
+                                        habits=habits
+                                        own_commands=pc_commands
+                                        incoming=incoming_draft
+                                        chips=context_chips
+                                        review=review_turn
+                                    />
+                                }.into_any(),
+                                ChatSlot::PcDraft(pid) => {
+                                    let Some(p) = project.get_untracked().filter(|p| p.id == pid) else {
+                                        return ().into_any();
+                                    };
+                                    let folder = pc.with_untracked(|p| p.as_ref().map(|p| p.1.clone()).unwrap_or_default());
+                                    view! {
+                                        <PcDraft
+                                            pcs=pcs
+                                            runner=pc_runner
+                                            project=p
+                                            folder=folder
+                                            draft_key=format!("dar.agent.draft.{}.pc", user_id_sv.get_value())
+                                            habits=habits
+                                            own_commands=pc_commands
+                                            incoming=prefill_draft
+                                            chips=context_chips
+                                            on_choose_project=Callback::new(move |()| editor.set(Some("thread")))
+                                            on_created=Callback::new(move |row: AgentThread| started.run((row, true, Vec::new())))
+                                        />
+                                    }.into_any()
+                                }
                                 ChatSlot::Draft(pid_key) => {
                                     let Some(p) = project.get_untracked().filter(|p| p.id == pid_key) else {
                                         return ().into_any();
@@ -8621,7 +8889,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                         } else {
                                             view! {
                                                 <h2>"Add a project to start"</h2>
-                                                <p>"Work in a Git repository, a folder in Dar Files, or an instant scratch workspace."</p>
+                                                <p>"Work in a folder on one of your PCs, in Dar Files, in a Git repository, or in an empty workspace."</p>
                                                 <div class="agent-empty-actions">
                                                     <button class="primary-button" on:click=move |_| editor.set(Some("project"))><Icon name="plus"/>"Add project"</button>
                                                     <button type="button" class="secondary-button" on:click=move |_| start_scratch.run(())>"Start without a project"</button>
@@ -8648,18 +8916,18 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                                 <div class="agent-context-project">
                                                     <ProjectMark name=pname.clone()/>
                                                     <strong>{pname}</strong>
-                                                    <span>{if is_files { "Dar Files" } else { "Git" }}</span>
+                                                    <span>{if is_files { "Dar Files" } else if is_pc.get() { "On a PC" } else { "Git" }}</span>
                                                 </div>
                                                 {if is_files {
                                                     view! { <a href=format!("/?folder={source_ref}")><Icon name="folder"/>"Open folder in Files"<Icon name="chevron"/></a> }.into_any()
-                                                } else if has_project {
+                                                } else if has_project && !is_pc.get() {
                                                     view! { <div class="agent-source-ref"><Icon name="share"/><code>{source_ref}</code></div> }.into_any()
                                                 } else {
                                                     ().into_any()
                                                 }}
                                             }
                                         }}
-                                        <div class="agent-workspace-label"><Icon name="lock"/>"Isolated working copy"</div>
+                                        {move || (!is_pc.get()).then(|| view! { <div class="agent-workspace-label"><Icon name="lock"/>"Isolated working copy"</div> })}
                                         <ProjectScriptsCard
                                             project_id=Signal::derive(move || project.with(|p| p.as_ref().map(|p| p.id.clone()).unwrap_or_default()))
                                             scripts=Signal::derive(move || {
@@ -8693,6 +8961,12 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                                 }
                                             })
                                         />
+                                        {move || if is_pc.get() {
+                                            view! {
+                                                <PcDetails pcs=pcs runner=pc_runner folder=Signal::derive(move || pc.with(|p| p.as_ref().map(|p| p.1.clone()).unwrap_or_default()))
+                                                    tree=tree on_changes=open_review on_pcs=show_pcs/>
+                                            }.into_any()
+                                        } else { view! {
                                         <GitCard thread_id=tid_git session=session_sv.get_value() epoch=history_epoch/>
                                         <button on:click=move |_| open_review.run(())>
                                             <Icon name="file"/>"Changes"
@@ -8752,6 +9026,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                             }}
                                             <button class="icon-button" aria-label="Connection settings" on:click=move |_| settings.set(true)><Icon name="settings"/></button>
                                         </div>
+                                        }.into_any() }}
                                     </div>
                                 </aside>
                             }
@@ -8760,7 +9035,9 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                     <section class=move || if terminal.get() { "agent-terminal is-open" } else { "agent-terminal" } data-agent-panel="terminal" tabindex="-1" aria-label="Terminal output">
                         <div class="agent-output-heading">
                             <div role="tablist" aria-label="Output" class="agent-drawer-tabs">
-                                <button role="tab" aria-selected=move || (drawer_tab.get() == "output").to_string() on:click=move |_| drawer_tab.set("output")>"Agent output"</button>
+                                {move || (!is_pc.get()).then(|| view! {
+                                    <button role="tab" aria-selected=move || (drawer_tab.get() == "output").to_string() on:click=move |_| drawer_tab.set("output")>"Agent output"</button>
+                                })}
                                 <button role="tab" aria-selected=move || (drawer_tab.get() == "shell").to_string() disabled=move || thread.with(Option::is_none) on:click=move |_| drawer_tab.set("shell")>"Terminal"</button>
                             </div>
                             {move || (drawer_tab.get() == "output").then(|| view! { <span class="muted">"Read only"</span> })}
@@ -8773,6 +9050,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                 <div class="agent-drawer-panel" hidden=move || drawer_tab.get() != "shell">
                                     <MultiTerminalDrawer
                                         thread_id=tid_sig
+                                        pc=Signal::derive(move || pc_runner.get().map(|r| r.name))
                                         session=session_sv.get_value()
                                         visible=vis_sig
                                         script_launch=script_launch
@@ -8846,7 +9124,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         <div class="agent-surface-tabs" role="tablist" aria-label="Workspace surfaces">
                             {SurfaceKind::all().into_iter().map(|surf| {
                                 view! {
-                                    <button type="button" role="tab"
+                                    <button type="button" role="tab" hidden=move || is_pc.get() && !matches!(surf, SurfaceKind::Diff | SurfaceKind::Files)
                                         class=move || if active_surface.get() == surf { "agent-surface-tab is-active" } else { "agent-surface-tab" }
                                         aria-selected=move || (active_surface.get() == surf).to_string()
                                         on:click=move |_| active_surface.set(surf)>
@@ -8861,6 +9139,16 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                     </header>
                     <div class="agent-review-content">
                         {move || match active_surface.get() {
+                            SurfaceKind::Diff if is_pc.get() => view! {
+                                <PcReview
+                                    pcs=pcs
+                                    tree=tree
+                                    scope=pc_scope
+                                    visible=Signal::derive(move || if is_narrow() { view.get() == View::Changes } else { review.get() })
+                                    default_view=diff_view
+                                    on_comment=attach_chip
+                                />
+                            }.into_any(),
                             SurfaceKind::Diff => {
                                 review_run_id.track();
                                 view! {
@@ -8907,9 +9195,22 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                 </aside>
             </div>
 
+            {move || pairing.get().map(|code| view! {
+                <PairSheet pcs=pcs code=code on_close=Callback::new(move |paired: Option<_>| {
+                    pairing.set(None);
+                    if paired.is_some() {
+                        settings.set(false);
+                        editor.set(Some("project"));
+                    }
+                })/>
+            })}
+            <PasswordSheet pcs=pcs/>
+
             {move || (editor.get() == Some("project")).then(|| view! {
                 <ProjectEditor
                     session=session_sv.get_value()
+                    pcs=pcs
+                    on_pair=Callback::new(move |code| pairing.set(Some(code)))
                     on_close=Callback::new(move |_| {
                         let has_projs = projects.with_untracked(|p| p.as_ref().is_some_and(|v| !v.is_empty()));
                         editor.set(if has_projs { Some("thread") } else { None });
@@ -9033,6 +9334,8 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                 });
                 view! {
                     <AgentSettingsModal
+                        pcs=pcs
+                        on_pair=Callback::new(move |code| pairing.set(Some(code)))
                         section=settings_section
                         notice=Signal::from(settings_notice)
                         providers=provs_sig

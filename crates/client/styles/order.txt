@@ -20,6 +20,7 @@ diff.css
 history.css
 agent/workspace.css
 agent/t3-parity.css
+agent/pc.css
 photos/photos.css
 frame.css
 settings-sheet.css

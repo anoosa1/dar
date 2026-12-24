@@ -1,0 +1,132 @@
+/* Agent threads on the user's PCs (`crates/client/src/agent/pc/`): only what the shared Agent styles lack. */
+
+/* Conversation */
+.pc-notice{margin:4px 0 14px;color:var(--muted);font-size:12.5px;text-align:center;white-space:pre-wrap}
+.pc-progress{display:flex;align-items:center;gap:8px;min-height:24px;margin:2px 0 0;color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+.pc-progress:empty{display:none}
+.pc-reconnecting{position:absolute;top:10px;left:50%;z-index:3;margin:0;padding:4px 12px;transform:translateX(-50%);border:1px solid var(--border);border-radius:999px;background:var(--raised);color:var(--muted);font-size:12px;opacity:0;animation:pc-late .2s 2s forwards}
+@keyframes pc-late{to{opacity:1}}
+.pc-turn{margin:0 0 22px;color:var(--muted);font-size:12.5px}
+.pc-turn-line{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-height:28px;font-variant-numeric:tabular-nums}
+.pc-turn-line .agent-message-meta{opacity:1}
+.agent-surface-tab[hidden]{display:none}
+.agent-context-card>.agent-context-git>span:last-child{padding-right:6px}
+.pc-turn .text-button{min-height:26px;padding:2px 8px;font-size:12.5px}
+.pc-turn .error{margin:4px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.pc-confirm{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:6px 0;padding:10px 12px;border:1px solid var(--border);border-radius:12px;background:var(--surface-soft);color:var(--text);font-size:13px}
+.pc-confirm>span{flex:1 1 260px;line-height:1.5}
+.pc-confirm button{min-height:32px;padding:4px 14px;font-size:12.5px}
+.pc-answers{margin:0 0 14px;padding:10px 14px;border:1px solid var(--border);border-radius:12px;font-size:13px}
+.pc-answers dt{color:var(--muted)}
+.pc-answers dd{margin:2px 0 8px;color:var(--text);overflow-wrap:anywhere}
+.pc-answers dd:last-child{margin-bottom:0}
+.pc-plan{margin:4px 0 18px;border:1px solid color-mix(in srgb,var(--blue) 35%,var(--border));border-radius:14px;background:color-mix(in srgb,var(--blue) 5%,var(--panel));overflow:hidden}
+.pc-plan>header{display:flex;align-items:center;gap:8px;padding:10px 14px 0;font-size:13px}
+.pc-plan>header .icon{width:15px;height:15px;color:var(--blue)}
+.pc-plan>.agent-message{margin:0;padding:6px 14px 2px}
+.pc-plan>footer{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 14px;border-top:1px solid var(--border);color:var(--muted);font-size:12.5px}
+.pc-plan>footer .primary-button{margin-left:auto;min-height:34px;padding:6px 14px;font-size:12.5px}
+.pc-file-chip{display:inline-flex;align-items:center;gap:7px;max-width:260px;padding:6px 10px;border:1px solid var(--border);border-radius:10px;background:var(--surface-soft);color:var(--text);font-size:12.5px;text-decoration:none}
+.pc-file-chip:hover{background:var(--hover)}
+.pc-file-chip .icon{width:14px;height:14px;flex:none;color:var(--muted)}
+.pc-file-chip span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* Steps */
+.agent-work-entries .agent-step>span{flex:1;min-width:0}
+.agent-work-entries .agent-step-command{line-height:1.6}
+.agent-step-reasoning .agent-step-command em{-webkit-line-clamp:1}
+.agent-step-reasoning.is-open .agent-step-command em{-webkit-line-clamp:unset;display:block}
+.agent-step .agent-pulse{align-self:center}
+.pc-command{max-height:320px;color:var(--text)}
+.pc-prompt{color:var(--muted)}
+.pc-files{display:flex;flex-direction:column;align-items:flex-start}
+.pc-diff{width:100%;max-height:420px;margin:6px 0;overflow:auto;border:1px solid var(--border);border-radius:10px}
+.agent-plan li[data-active]{color:var(--text);font-weight:550}
+.pc-subagent{margin:6px 0 4px;padding-left:12px;border-left:2px solid var(--border)}
+.pc-subagent .agent-message{margin:0 0 6px}
+.pc-subagent>p{margin:0 0 6px;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
+
+/* What waits for the user */
+.pc-waiting{max-height:55%;overflow:auto}
+.pc-approval>p{margin:0 0 8px;font-size:13px;line-height:1.55}
+.pc-approval .agent-step-output{margin:0 0 10px;max-height:200px;color:var(--text);font-size:12px}
+.pc-approval .agent-question-actions{align-items:center;flex-wrap:wrap;gap:8px}
+.pc-approval .agent-question-actions input{flex:1 1 180px;min-width:0;min-height:34px;padding:6px 10px;font-size:13px}
+.pc-approval .agent-question-actions button,.pc-waiting .agent-question-actions button{min-height:34px;padding:6px 14px;font-size:12.5px}
+.pc-always{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pc-always>span{font-family:ui-monospace,monospace;font-size:11.5px}
+.pc-choice{width:16px;height:16px;flex:none;margin:3px 0 0;accent-color:var(--accent)}
+.agent-thread-status.is-waiting{color:var(--warning)}
+.agent-thread-status.is-waiting .agent-pulse{background:var(--warning)}
+
+/* Touch screens show a row's actions instead of its age, but never instead of what it is doing. */
+@media(hover:none){.agent-thread-row .agent-thread-meta.is-working{display:flex;padding-right:2px}}
+
+/* Message field */
+.pc-composer .agent-composer-controls{flex-wrap:nowrap}
+.pc-composer .agent-composer-controls>.ui-menu{margin-left:0}
+.pc-composer .agent-composer-controls>.agent-send,.pc-composer .agent-composer-controls>.agent-queue-button{margin-left:0}
+.pc-space{flex:1;min-width:0}
+.pc-permission .ui-menu-trigger{gap:6px;min-height:28px;padding:3px 8px;border-radius:8px;color:var(--muted);font-size:12px;font-weight:500;white-space:nowrap}
+.pc-permission .ui-menu-trigger:hover,.pc-permission .ui-menu-trigger[aria-expanded=true]{background:var(--hover);color:var(--text)}
+.pc-permission .ui-menu-trigger>.icon{width:14px;height:14px}
+.ui-menu-item small{display:block;color:var(--muted);font-size:11.5px;font-weight:400;line-height:1.35;white-space:normal}
+.pc-file{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:4px;padding:6px}
+.agent-pictures .pc-file{width:110px}
+.pc-file>span{max-width:100%;overflow:hidden;color:var(--muted);font-size:11px;text-overflow:ellipsis;white-space:nowrap}
+.pc-file>.icon{width:18px;height:18px;color:var(--muted)}
+.pc-up .icon{transform:rotate(-90deg)}
+.pc-held>span{white-space:normal}
+.pc-where{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;margin:8px 6px 0;color:var(--muted);font-size:12px}
+.pc-where>span{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%}
+.pc-where code{min-width:0;overflow:hidden;font-size:11.5px;text-overflow:ellipsis;white-space:nowrap}
+.pc-where .icon{width:13px;height:13px;flex:none}
+.pc-where .ui-menu-trigger{gap:5px;min-height:26px;padding:2px 8px;border-radius:8px;color:var(--muted);font-size:12px}
+.pc-where .ui-menu-trigger:hover{background:var(--hover);color:var(--text)}
+.pc-where .ui-menu-trigger>.icon:last-child{width:10px;height:10px;transform:rotate(90deg)}
+
+/* Changes and Git */
+.pc-review-note{margin:0;padding:10px 14px;font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere}
+.agent-review-scope .ui-menu-trigger{gap:5px;min-height:28px;padding:2px 8px;border-radius:7px;font-size:12px}
+.agent-review-scope .ui-menu-trigger:hover{background:var(--hover)}
+.agent-review-scope .ui-menu-trigger>.icon{width:10px;height:10px;transform:rotate(90deg)}
+.pc-git{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 10px;border-bottom:1px solid var(--border)}
+.pc-git>button{min-height:30px;padding:3px 12px;font-size:12px}
+.pc-git .ui-menu{min-width:0}
+.pc-git .ui-menu-trigger{gap:6px;min-width:0;max-width:220px;min-height:30px;padding:3px 8px;border-radius:8px;color:var(--text);font-size:12px}
+.pc-git .ui-menu-trigger:hover{background:var(--hover)}
+.pc-git .ui-menu-trigger>.icon{width:13px;height:13px;flex:none;color:var(--muted)}
+.pc-git .ui-menu-trigger>.icon:last-child{width:10px;height:10px;transform:rotate(90deg)}
+.pc-git-form{padding:14px;border-bottom:1px solid var(--border);color:var(--text)}
+.pc-git-form textarea,.pc-git-form input:not([type=checkbox]){width:100%;font-size:13px}
+.pc-git-form textarea{min-height:64px;padding:10px;border:1px solid var(--control-border);border-radius:9px;background:var(--raised);color:var(--ink);font-family:inherit;resize:vertical}
+.agent-git-form .pc-check{flex-direction:row;align-items:center;gap:8px}
+.pc-check input,.pc-pick{width:16px;height:16px;flex:none;margin:0;accent-color:var(--accent)}
+.pc-pick{margin-left:6px}
+
+/* PCs */
+.pc-sheet{max-width:440px;line-height:1.6}
+.pc-sheet .pc-code{margin:0;font:600 26px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;text-align:center}
+.pc-add{display:flex;flex-direction:column;gap:10px;font-size:13px}
+.pc-add p{margin:0;line-height:1.55}
+.pc-shell{display:flex;align-items:center;gap:8px;padding:4px 4px 4px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-soft)}
+.pc-shell code{flex:1;min-width:0;overflow:auto;font-size:12px;white-space:nowrap}
+.pc-code-row{display:flex;gap:8px}
+.pc-code-row input{flex:1;min-width:0;font-family:ui-monospace,monospace;letter-spacing:.06em;text-transform:uppercase}
+.pc-code-row input::placeholder{letter-spacing:.06em}
+.pc-rename{display:flex;flex:1;gap:8px;min-width:0}
+.pc-rename input{flex:1;min-width:0}
+.pc-card>p{margin:0;overflow-wrap:anywhere}
+.pc-path{flex:1;min-width:0;overflow:hidden;font-size:12px;text-overflow:ellipsis;white-space:nowrap}
+
+@media(max-width:800px){
+  .pc-composer .agent-composer-controls{flex-wrap:wrap;row-gap:4px}
+  .pc-permission .ui-menu-trigger,.pc-composer .agent-plan-toggle,.pc-composer .agent-model-trigger{min-height:36px}
+  .pc-composer .agent-model-trigger{max-width:150px}
+  .pc-waiting .agent-question-actions button{min-height:42px}
+  .pc-approval .agent-question-actions input{flex-basis:100%;font-size:16px}
+  .pc-turn .text-button,.pc-where .ui-menu-trigger{min-height:36px}
+  .pc-git>button,.pc-git .ui-menu-trigger{min-height:38px}
+  .pc-git-form textarea,.pc-git-form input:not([type=checkbox]),.pc-code-row input{font-size:16px}
+}
+@media(prefers-reduced-motion:reduce){.pc-reconnecting{animation-duration:0s}}

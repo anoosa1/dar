@@ -291,6 +291,8 @@ pub struct MenuAction {
     pub items: Option<Vec<MenuAction>>,
     pub shortcut: Option<String>,
     pub section: Option<String>,
+    /// One line below the label.
+    pub hint: Option<&'static str>,
     pub download: bool,
 }
 
@@ -334,6 +336,10 @@ impl MenuAction {
     }
     pub fn section(mut self, section: impl Into<String>) -> Self {
         self.section = Some(section.into());
+        self
+    }
+    pub fn hint(mut self, hint: &'static str) -> Self {
+        self.hint = Some(hint);
         self
     }
     pub fn current(mut self, current: bool) -> Self {
@@ -498,6 +504,7 @@ fn menu_row(
         items,
         shortcut,
         section,
+        hint,
         download,
     } = action;
     let class = format!("ui-menu-item {}", if danger { "danger" } else { "" });
@@ -521,7 +528,7 @@ fn menu_row(
                     close();
                     if let Some(run) = &run { run(); }
                 }>
-                {icon.map(|i| view! { <Icon name=i/> })}<span>{label}</span>
+                {icon.map(|i| view! { <Icon name=i/> })}<span>{label}{hint.map(|h| view! { <small>{h}</small> })}</span>
                 {shortcut.map(|s| view! { <kbd class="ui-menu-shortcut" aria-hidden="true">{s}</kbd> })}
                 {current.filter(|c| *c).map(|_| view! { <Icon name="check" class="ui-menu-current"/> })}
                 {has_items.then(|| view! { <Icon name="chevron" class="ui-menu-submenu"/> })}

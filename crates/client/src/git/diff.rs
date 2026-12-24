@@ -363,10 +363,12 @@ pub fn parse_split_rows(source: &str) -> Vec<SplitRow> {
     out
 }
 
+/// A hunk without a position (`@@ @@`) has no line numbers.
 fn parse_unified_rows(source: &str) -> Vec<(String, String, String, String)> {
     let mut old_line = 1usize;
     let mut new_line = 1usize;
     let mut in_hunk = false;
+    let mut numbered = true;
     source
         .split('\n')
         .filter(|line| !line.starts_with("--- ") && !line.starts_with("+++ "))
@@ -375,6 +377,7 @@ fn parse_unified_rows(source: &str) -> Vec<(String, String, String, String)> {
             let mut new_number = String::new();
             let mut kind = "";
             if line.starts_with("@@") {
+                numbered = line != "@@ @@";
                 let (o, n) = parse_hunk_header(line).unwrap_or((1, 1));
                 old_line = o;
                 new_line = n;
@@ -395,6 +398,10 @@ fn parse_unified_rows(source: &str) -> Vec<(String, String, String, String)> {
                     old_line += 1;
                     new_line += 1;
                 }
+            }
+            if !numbered {
+                old_number.clear();
+                new_number.clear();
             }
             let body = if kind == "hunk" || !in_hunk {
                 line

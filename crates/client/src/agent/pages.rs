@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use wasm_bindgen::JsCast;
 
+use crate::agent::pc::{PcSettings, Pcs};
 use crate::api::{self, Req};
 use crate::dates::local_date_time;
 use crate::git::parts::{API as GIT_API, GitIssueList, GitIssueSummary, GitRepository, repo_api};
@@ -608,6 +609,13 @@ const SETTINGS_SECTIONS: &[SettingsSectionMeta] = &[
         keywords: "codex claude provider connection limits usage models account",
     },
     SettingsSectionMeta {
+        id: "PCs",
+        label: "PCs",
+        icon: "keyboard",
+        hint: "Computers whose folders agents can work in",
+        keywords: "pc computer runner connect pair code folders claude codex usage",
+    },
+    SettingsSectionMeta {
         id: "Chat",
         label: "Chat",
         icon: "chat",
@@ -642,6 +650,8 @@ const SETTINGS_SECTIONS: &[SettingsSectionMeta] = &[
 /// Mobile (<= 800px): native full-width Settings Hub -> Section drill-down (never cramped!).
 #[component]
 pub fn AgentSettingsModal(
+    pcs: Pcs,
+    on_pair: Callback<String>,
     section: RwSignal<&'static str>,
     notice: Signal<Option<Notice>>,
     #[prop(into)] providers: Signal<Vec<PageProviderInfo>>,
@@ -850,6 +860,7 @@ pub fn AgentSettingsModal(
                                     </div>
                                 }.into_any()
                             }
+                            "PCs" => view! { <PcSettings pcs=pcs on_code=on_pair/> }.into_any(),
                             "Chat" => {
                                 let sk = send_key.get();
                                 let fum = follow_up_mode.get();

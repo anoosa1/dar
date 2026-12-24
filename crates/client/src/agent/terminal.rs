@@ -439,6 +439,9 @@ pub fn ThreadTerminal(
     #[prop(optional, into)] tab_id: Option<Signal<String>>,
     #[prop(optional)] initial_command: Option<String>,
     #[prop(optional)] on_send_to_composer: Option<Callback<String>>,
+    /// The PC whose own shell this is, not one on the server.
+    #[prop(optional, into)]
+    pc: MaybeProp<String>,
 ) -> impl IntoView {
     let tab_sig = tab_id.unwrap_or_else(|| Signal::derive(|| "main".to_owned()));
     let initial_cmd_sv = StoredValue::new(initial_command);
@@ -864,7 +867,13 @@ pub fn ThreadTerminal(
                 if !show_screen.get() {
                     view! {
                         <div class="agent-shell-start">
-                            <p>{move || if state.get() == TerminalState::Closed { "The terminal session ended." } else { "A shell in this thread\u{2019}s working copy. It runs in the same sandbox as Codex: no network, workspace writes only." }}</p>
+                            <p>{move || if state.get() == TerminalState::Closed {
+                                "The terminal session ended.".to_owned()
+                            } else if let Some(pc) = pc.get() {
+                                format!("Your own shell on {pc}, in this thread\u{2019}s folder.")
+                            } else {
+                                "A shell in this thread\u{2019}s working copy. It runs in the same sandbox as Codex: no network, workspace writes only.".to_owned()
+                            }}</p>
                             {move || { let err = error.get(); (!err.is_empty()).then(|| view! { <p role="alert" class="error">{err}</p> }) }}
                             <button type="button" class="secondary-button" on:click=move |_| open_terminal()>
                                 <Icon name="terminal"/>
@@ -922,9 +931,12 @@ pub fn ThreadTerminal(
                         </div>
                         <div class="agent-shell-status">
                             <span>{move || match state.get() {
-                                TerminalState::Opening => "Starting\u{2026}",
-                                TerminalState::Open => "Sandboxed shell \u{00b7} no network",
-                                _ => "Session ended",
+                                TerminalState::Opening => "Starting\u{2026}".to_owned(),
+                                TerminalState::Open => pc.get().map_or_else(
+                                    || "Sandboxed shell \u{00b7} no network".to_owned(),
+                                    |pc| format!("Your shell on {pc}"),
+                                ),
+                                _ => "Session ended".to_owned(),
                             }}</span>
                             {move || { let err = error.get(); (!err.is_empty()).then(|| view! { <span role="alert" class="error">{err}</span> }) }}
                             {on_send_to_composer.map(|cb| view! {
@@ -956,6 +968,7 @@ pub fn MultiTerminalDrawer(
     #[prop(into)] visible: Signal<bool>,
     #[prop(into)] script_launch: Signal<Option<ScriptLaunch>>,
     on_send_to_composer: Callback<String>,
+    #[prop(into)] pc: MaybeProp<String>,
 ) -> impl IntoView {
     let tabs = RwSignal::new(vec![TerminalTab {
         id: "main".into(),
@@ -1136,6 +1149,7 @@ pub fn MultiTerminalDrawer(
                                     tab_id=tid_sig
                                     initial_command=tab.command.clone().unwrap_or_default()
                                     on_send_to_composer=on_send_to_composer
+                                    pc=pc
                                 />
                             </div>
                         }
