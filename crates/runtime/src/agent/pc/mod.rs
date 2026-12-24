@@ -1,0 +1,526 @@
+//! Agents on the user's PCs. A `dar-runner` on each PC connects here; pages talk to it only
+//! through this hub, which stores what it reports and tells every open page.
+
+mod feed;
+mod http;
+mod link;
+mod live;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dar_agent_protocol::{
+    Entry, LiveEvent, Message, Pairing, PairingRequest, PairingStatus, Place, Request, Runner,
+    ThreadState, ToRunner,
+};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use super::CancelToken;
+use crate::db::Database;
+use crate::error::{AppError, Result};
+
+pub(crate) use http::{bearer, handle, handle_runner};
+pub use link::{MAX_FRAME, runner_socket};
+pub use live::live_socket;
+
+const READS: [&str; 4] = ["runners", "open", "entries", "waiting"];
+/// How long a browser session may use PCs after its password was confirmed, from its last use.
+const CONFIRMED: Duration = Duration::from_secs(24 * 3600);
+const PAIRING: Duration = Duration::from_secs(600);
+const PAIRINGS: usize = 200;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(100);
+/// Events a slow page may fall behind before it must load again.
+const PAGE_EVENTS: usize = 2048;
+
+/// What the database answers after any change to a thread.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Change {
+    thread_id: String,
+    owner_id: String,
+    runner_id: String,
+    folder: String,
+    revision: u32,
+    title: String,
+    modified_at: f64,
+    state: ThreadState,
+    entries: Vec<Entry>,
+    deliver: Vec<Message>,
+}
+
+impl Change {
+    fn place(&self) -> Place {
+        Place {
+            thread_id: self.thread_id.clone(),
+            folder: self.folder.clone(),
+            workspace: self.state.workspace.clone(),
+        }
+    }
+}
+
+fn typed<T: DeserializeOwned>(value: Value) -> Result<T> {
+    serde_json::from_value(value).map_err(|_| AppError::internal())
+}
+
+/// The connection of one runner.
+struct Connection {
+    serial: u64,
+    runner_id: String,
+    owner_id: String,
+    out: mpsc::UnboundedSender<ToRunner>,
+    next: AtomicU64,
+    waiting: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
+    /// Ends the connection: the PC was removed, or connected again.
+    end: CancelToken,
+}
+
+struct Page {
+    owner_id: String,
+    watching: Option<String>,
+    out: mpsc::Sender<Arc<str>>,
+}
+
+struct Pending {
+    request: PairingRequest,
+    until: Instant,
+    done: Option<PairingStatus>,
+}
+
+struct Inner {
+    db: Database,
+    serial: AtomicU64,
+    runners: Mutex<HashMap<String, Arc<Connection>>>,
+    pages: Mutex<HashMap<u64, Page>>,
+    feeds: Mutex<HashMap<String, feed::Feed>>,
+    /// Keep a thread's changes in the order its pages hear of them.
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    confirmed: Mutex<HashMap<String, Instant>>,
+    pairings: Mutex<HashMap<String, Pending>>,
+    stop: CancelToken,
+}
+
+#[derive(Clone)]
+pub struct Hub(Arc<Inner>);
+
+impl Hub {
+    pub fn new(db: Database) -> Self {
+        Self(Arc::new(Inner {
+            db,
+            serial: AtomicU64::new(1),
+            runners: Mutex::default(),
+            pages: Mutex::default(),
+            feeds: Mutex::default(),
+            locks: Mutex::default(),
+            confirmed: Mutex::default(),
+            pairings: Mutex::default(),
+            stop: CancelToken::new(),
+        }))
+    }
+
+    /// Stores what was reported and ends every connection.
+    pub async fn close(&self) {
+        let feeds: Vec<String> = self
+            .0
+            .feeds
+            .lock()
+            .expect("feeds")
+            .keys()
+            .cloned()
+            .collect();
+        for thread_id in feeds {
+            self.flush(&thread_id).await;
+        }
+        self.0.stop.cancel();
+    }
+
+    /// Ends every runner's connection (Agent was switched off).
+    pub fn disconnect_all(&self) {
+        for runner in self.0.runners.lock().expect("runners").values() {
+            runner.end.cancel();
+        }
+    }
+
+    fn serial(&self) -> u64 {
+        self.0.serial.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn page(&self, session_id: &str, operation: &str, document: Value) -> Result<Value> {
+        self.0
+            .db
+            .operation(
+                "service_agent_pc",
+                operation,
+                &READS,
+                json!([session_id, operation, document.to_string()]),
+            )
+            .await
+    }
+
+    async fn runner_call(&self, operation: &str, document: Value) -> Result<Value> {
+        self.0
+            .db
+            .operation(
+                "service_agent_runner",
+                operation,
+                &["connect", "thread"],
+                json!([operation, document.to_string()]),
+            )
+            .await
+    }
+
+    async fn lock(&self, thread_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.0.locks.lock().expect("locks");
+            if locks.len() > 1000 {
+                locks.retain(|_, l| Arc::strong_count(l) > 1);
+            }
+            locks.entry(thread_id.to_owned()).or_default().clone()
+        };
+        lock.lock_owned().await
+    }
+
+    /// Changes a thread for a page, then tells every page and the runner.
+    async fn change(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        operation: &str,
+        mut document: Value,
+    ) -> Result<Change> {
+        document["threadId"] = json!(thread_id);
+        let _turn = self.lock(thread_id).await;
+        let change: Change = typed(self.page(session_id, operation, document).await?)?;
+        self.announce(&change, |_| true);
+        Ok(change)
+    }
+
+    /// A thread as it is now. `notFound` also for threads that are not on a PC.
+    async fn open(&self, session_id: &str, thread_id: &str) -> Result<Change> {
+        let document = json!({ "threadId": thread_id });
+        typed(self.page(session_id, "open", document).await?)
+    }
+
+    /// Entries before a sequence, with the text that is not stored yet.
+    async fn entries(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        before: Option<u32>,
+    ) -> Result<Value> {
+        let _turn = self.lock(thread_id).await;
+        let document = json!({ "threadId": thread_id, "before": before });
+        let mut value = self.page(session_id, "entries", document).await?;
+        if let Some(entries) = value["entries"].as_array_mut() {
+            self.overlay(thread_id, entries);
+        }
+        Ok(value)
+    }
+
+    /// Tells pages about a change and gives the runner its messages.
+    fn announce(&self, change: &Change, publish: impl Fn(&Entry) -> bool) {
+        for entry in change.entries.iter().filter(|e| publish(e)) {
+            self.tell(
+                &change.owner_id,
+                Some(&change.thread_id),
+                &LiveEvent::Entry {
+                    thread_id: change.thread_id.clone(),
+                    entry: Box::new(entry.clone()),
+                },
+            );
+        }
+        self.tell(
+            &change.owner_id,
+            None,
+            &LiveEvent::State {
+                thread_id: change.thread_id.clone(),
+                revision: change.revision,
+                title: change.title.clone(),
+                modified_at: change.modified_at,
+                state: Box::new(change.state.clone()),
+            },
+        );
+        if let Some(runner) = self.runner(&change.runner_id) {
+            for message in &change.deliver {
+                runner.send(ToRunner::Send {
+                    message: Box::new(message.clone()),
+                });
+            }
+        }
+    }
+
+    /// Sends an event to the owner's pages, or only to those that show `thread`.
+    fn tell(&self, owner_id: &str, thread: Option<&str>, event: &LiveEvent) {
+        let mut text: Option<Arc<str>> = None;
+        self.0.pages.lock().expect("pages").retain(|_, page| {
+            if page.owner_id != owner_id || thread.is_some() && page.watching.as_deref() != thread {
+                return true;
+            }
+            let text = text
+                .get_or_insert_with(|| serde_json::to_string(event).expect("event").into())
+                .clone();
+            page.out.try_send(text).is_ok()
+        });
+    }
+
+    fn runner(&self, id: &str) -> Option<Arc<Connection>> {
+        self.0.runners.lock().expect("runners").get(id).cloned()
+    }
+
+    /// The connected runner, which must be this user's.
+    fn own_runner(&self, user_id: &str, id: &str) -> Result<Arc<Connection>> {
+        self.runner(id)
+            .filter(|r| r.owner_id == user_id)
+            .ok_or_else(offline)
+    }
+
+    /// A runner as pages see it.
+    fn seen(&self, value: Value) -> Result<Runner> {
+        let mut runner: Runner = typed(value)?;
+        runner.online = self.runner(&runner.id).is_some();
+        Ok(runner)
+    }
+
+    fn confirm(&self, session_id: &str) {
+        let now = Instant::now();
+        let mut confirmed = self.0.confirmed.lock().expect("confirmed");
+        confirmed.retain(|_, at| now.duration_since(*at) < CONFIRMED);
+        confirmed.insert(session_id.to_owned(), now);
+    }
+
+    fn is_confirmed(&self, session_id: &str) -> bool {
+        let now = Instant::now();
+        let mut confirmed = self.0.confirmed.lock().expect("confirmed");
+        match confirmed.get_mut(session_id) {
+            Some(at) if now.duration_since(*at) < CONFIRMED => {
+                *at = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whatever reaches a PC needs the password once per browser session.
+    fn check(&self, session_id: &str) -> Result<()> {
+        if self.is_confirmed(session_id) {
+            Ok(())
+        } else {
+            Err(AppError::with(
+                "passwordRequired",
+                403,
+                "Enter your password to work on your PCs.",
+            ))
+        }
+    }
+
+    fn start_pairing(&self, request: PairingRequest) -> Result<Pairing> {
+        let mut pairings = self.0.pairings.lock().expect("pairings");
+        let now = Instant::now();
+        // Asking again ends the earlier code of the same PC.
+        pairings.retain(|_, p| p.until > now && p.request.digest != request.digest);
+        if pairings.len() >= PAIRINGS {
+            return Err(AppError::with(
+                "rateLimited",
+                429,
+                "Try again in a few minutes.",
+            ));
+        }
+        let code = loop {
+            let code = pairing_code();
+            if !pairings.contains_key(&code) {
+                break code;
+            }
+        };
+        pairings.insert(
+            code.clone(),
+            Pending {
+                request,
+                until: now + PAIRING,
+                done: None,
+            },
+        );
+        Ok(Pairing {
+            code,
+            seconds: PAIRING.as_secs(),
+        })
+    }
+
+    fn pairing(&self, code: &str) -> Result<PairingRequest> {
+        let code = plain_code(code);
+        self.0
+            .pairings
+            .lock()
+            .expect("pairings")
+            .get(&code)
+            .filter(|p| p.until > Instant::now() && p.done.is_none())
+            .map(|p| p.request.clone())
+            .ok_or_else(|| {
+                AppError::with(
+                    "notFound",
+                    404,
+                    "This code is wrong or has ended. Run dar-runner connect again.",
+                )
+            })
+    }
+
+    fn finish_pairing(&self, code: &str, runner_id: &str, account: &str) {
+        let code = plain_code(code);
+        if let Some(p) = self.0.pairings.lock().expect("pairings").get_mut(&code) {
+            p.done = Some(PairingStatus {
+                runner_id: Some(runner_id.to_owned()),
+                account: Some(account.to_owned()),
+            });
+        }
+    }
+
+    fn pairing_status(&self, digest: &str) -> Result<PairingStatus> {
+        let pairings = self.0.pairings.lock().expect("pairings");
+        let pending = pairings
+            .values()
+            .find(|p| p.request.digest == digest && p.until > Instant::now())
+            .ok_or_else(AppError::not_found)?;
+        Ok(pending.done.clone().unwrap_or(PairingStatus {
+            runner_id: None,
+            account: None,
+        }))
+    }
+}
+
+impl Connection {
+    fn send(&self, message: ToRunner) {
+        let _ = self.out.send(message);
+    }
+
+    async fn request(&self, request: Request) -> Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (send, answer) = oneshot::channel();
+        self.waiting.lock().expect("waiting").insert(id, send);
+        // Also when the page went away in the middle.
+        let _forget = Forget(self, id);
+        // The connection may have ended while this was added.
+        if self.end.is_cancelled() {
+            return Err(offline());
+        }
+        self.send(ToRunner::Request { id, request });
+        match tokio::time::timeout(REQUEST_TIMEOUT, answer).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(offline()),
+            Err(_) => Err(AppError::with(
+                "runnerTimeout",
+                504,
+                "The PC took too long to answer.",
+            )),
+        }
+    }
+}
+
+struct Forget<'a>(&'a Connection, u64);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.lock().expect("waiting").remove(&self.1);
+    }
+}
+
+fn offline() -> AppError {
+    AppError::with("runnerOffline", 409, "This PC is not connected to Dar.")
+}
+
+/// Letters and digits that are not mistaken for each other.
+const CODE: &[u8; 31] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+
+fn pairing_code() -> String {
+    let mut code = String::new();
+    while code.len() < 8 {
+        let [byte] = crate::auth::random_bytes::<1>();
+        // Every character equally likely.
+        if let Some(c) = CODE.get(usize::from(byte & 31)) {
+            code.push(char::from(*c));
+        }
+    }
+    code
+}
+
+/// The code without the dash and spaces people type.
+fn plain_code(code: &str) -> String {
+    code.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .take(20)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hub() -> Hub {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Hub::new(Database::new("http://127.0.0.1:1", "test", ""))
+    }
+
+    fn request(digest: &str) -> PairingRequest {
+        PairingRequest {
+            hostname: "desk".into(),
+            digest: digest.into(),
+            runner_id: None,
+        }
+    }
+
+    #[test]
+    fn a_code_works_once_and_only_until_it_is_replaced() {
+        let hub = hub();
+        let old = hub.start_pairing(request("a")).unwrap().code;
+        let code = hub.start_pairing(request("a")).unwrap().code;
+        assert!(hub.pairing(&old).is_err());
+        let typed = format!("{}-{}", &code[..4].to_lowercase(), &code[4..]);
+        assert_eq!(hub.pairing(&typed).unwrap().hostname, "desk");
+        assert_eq!(hub.pairing_status("a").unwrap().runner_id, None);
+        hub.finish_pairing(&typed, "id", "anas");
+        assert!(hub.pairing(&code).is_err());
+        assert_eq!(hub.pairing_status("a").unwrap().runner_id.unwrap(), "id");
+        assert!(hub.pairing_status("b").is_err());
+    }
+
+    #[test]
+    fn a_session_confirms_only_itself() {
+        let hub = hub();
+        hub.confirm("one");
+        assert!(hub.check("one").is_ok());
+        assert_eq!(hub.check("two").unwrap_err().code, "passwordRequired");
+    }
+
+    #[tokio::test]
+    async fn pages_hear_of_their_own_threads() {
+        let hub = hub();
+        let mut inboxes = Vec::new();
+        for (id, owner, watching) in [(1, "a", Some("t")), (2, "a", None), (3, "b", Some("t"))] {
+            let (out, inbox) = mpsc::channel(1);
+            hub.0.pages.lock().unwrap().insert(
+                id,
+                Page {
+                    owner_id: owner.into(),
+                    watching: watching.map(str::to_owned),
+                    out,
+                },
+            );
+            inboxes.push(inbox);
+        }
+        let event = LiveEvent::Watching {
+            thread_id: "t".into(),
+        };
+        hub.tell("a", Some("t"), &event);
+        assert!(inboxes[0].try_recv().is_ok());
+        assert!(inboxes[1].try_recv().is_err());
+        assert!(inboxes[2].try_recv().is_err());
+        // A page that does not keep up is let go, and loads everything again.
+        hub.tell("a", None, &event);
+        hub.tell("a", None, &event);
+        assert!(!hub.0.pages.lock().unwrap().contains_key(&1));
+        assert!(hub.0.pages.lock().unwrap().contains_key(&3));
+    }
+}

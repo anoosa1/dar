@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
@@ -334,7 +335,7 @@ impl Runtime {
         Ok((secret, csrf, user))
     }
 
-    async fn authenticate(&self, secret: Option<&str>) -> Result<Option<Value>> {
+    pub(crate) async fn authenticate(&self, secret: Option<&str>) -> Result<Option<Value>> {
         let Some(secret) = secret.filter(|s| auth::is_token(s)) else {
             return Ok(None);
         };
@@ -549,6 +550,73 @@ pub async fn torrents_live(State(runtime): State<Shared>, request: Request) -> R
     torrents.prefs(&session_id, &owner).await;
     ws.max_message_size(4 * 1024)
         .on_upgrade(move |socket| crate::torrents::http::live_socket(torrents, owner, socket))
+}
+
+/// `WS /api/v1/agent/live`: the signed-in account's agent threads on PCs (same-origin only).
+pub async fn agent_live(State(runtime): State<Shared>, request: Request) -> Response {
+    let (mut parts, _body) = request.into_parts();
+    let origin = parts
+        .headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    if origin != Some(runtime.config.origin.as_str()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let secret = cookie_value(&parts.headers, runtime.cookie_name());
+    let owner = match runtime.authenticate(secret.as_deref()).await {
+        Ok(Some(auth)) => auth["user"]["id"].as_str().unwrap_or_default().to_owned(),
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if crate::installed::app_disabled(&runtime.db, "agent")
+        .await
+        .unwrap_or(true)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let ws = match <WebSocketUpgrade as FromRequestParts<Shared>>::from_request_parts(
+        &mut parts, &runtime,
+    )
+    .await
+    {
+        Ok(ws) => ws,
+        Err(err) => return err.into_response(),
+    };
+    let hub = runtime.agent.pc.clone();
+    ws.max_message_size(4 * 1024).on_upgrade(move |socket| {
+        crate::agent::pc::live_socket(hub, owner, socket, runtime, secret)
+    })
+}
+
+/// `WS /api/v1/agent/runner`: a PC's runner, with the token it paired.
+pub async fn agent_runner(
+    State(runtime): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    let (mut parts, _body) = request.into_parts();
+    if parts.headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let token = crate::agent::pc::bearer(&parts.headers).to_owned();
+    let key = format!("agent-runner:{}", peer_of(&runtime, peer, &parts.headers));
+    if let Err(e) = runtime.attempt_up_to(&key, 60) {
+        return e.into_response();
+    }
+    let access = match runtime.agent.pc.runner_access(&token).await {
+        Ok(access) => access,
+        Err(e) => return e.into_response(),
+    };
+    let ws = match <WebSocketUpgrade as FromRequestParts<Shared>>::from_request_parts(
+        &mut parts, &runtime,
+    )
+    .await
+    {
+        Ok(ws) => ws,
+        Err(err) => return err.into_response(),
+    };
+    let hub = runtime.agent.pc.clone();
+    ws.max_message_size(crate::agent::pc::MAX_FRAME)
+        .on_upgrade(move |socket| crate::agent::pc::runner_socket(hub, access, token, socket))
 }
 
 pub async fn handle(
@@ -767,6 +835,14 @@ async fn route(shared: &Shared, peer: SocketAddr, request: Request) -> Result<Re
     // Git clients (no browser): folder history over smart HTTP, signed in with an app password.
     if path.starts_with("/dav/git/") {
         return crate::git::handle_http(shared.clone(), &method, &path, &query, &headers, body)
+            .await;
+    }
+    // A PC's runner: pairing, and files attached to the messages it receives.
+    if let Some(rest) = path.strip_prefix("/api/v1/agent")
+        && (rest == "/pairing" || rest == "/pairing/status" || rest.starts_with("/runner/"))
+    {
+        let peer = peer_of(runtime, peer, &headers);
+        return crate::agent::pc::handle_runner(runtime, &method, rest, &headers, &peer, body)
             .await;
     }
     let secret = cookie_value(&headers, runtime.cookie_name());
@@ -1069,6 +1145,10 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
         return ok(runtime.agent.connect(r.user_id(), provider).await?);
     }
     if path == "/api/v1/agent" || path.starts_with("/api/v1/agent/") {
+        let body = match crate::agent::pc::handle(&r, body).await? {
+            Ok(response) => return Ok(response),
+            Err(body) => body,
+        };
         return crate::agent::handle_http(
             runtime,
             method,

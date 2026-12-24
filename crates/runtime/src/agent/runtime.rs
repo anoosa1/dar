@@ -618,6 +618,8 @@ pub struct AgentRuntime {
     closing: Arc<AtomicBool>,
     terminals: Terminals,
     active: Arc<Mutex<HashMap<String, Arc<ActiveRun>>>>,
+    /// Agents on the user's PCs.
+    pub pc: super::pc::Hub,
 }
 
 impl AgentRuntime {
@@ -631,6 +633,7 @@ impl AgentRuntime {
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         Ok(Self {
+            pc: super::pc::Hub::new(db.clone()),
             db,
             root: root.to_path_buf(),
             codex_file,
@@ -642,6 +645,7 @@ impl AgentRuntime {
     }
 
     pub async fn close(&self) {
+        self.pc.close().await;
         self.closing.store(true, Ordering::SeqCst);
         self.terminals.close_all();
         let runs: Vec<Arc<ActiveRun>> = self
@@ -663,6 +667,7 @@ impl AgentRuntime {
     }
 
     pub fn cancel_all(&self) {
+        self.pc.disconnect_all();
         let runs: Vec<Arc<ActiveRun>> = self
             .active
             .lock()
@@ -1313,7 +1318,7 @@ impl AgentRuntime {
         }
     }
 
-    async fn attachment_info(
+    pub(super) async fn attachment_info(
         &self,
         user_id: &str,
         thread_id: &str,
@@ -3684,12 +3689,13 @@ impl AgentRuntime {
         attachment_id: &str,
         name: &str,
         media_type: &str,
+        any_type: bool,
         body: Body,
     ) -> Result<Value> {
         let _ = self
             .operation(session_id, "history", json!({ "threadId": thread_id }))
             .await?;
-        if !AGENT_IMAGE_TYPES.contains(&media_type) {
+        if !any_type && !AGENT_IMAGE_TYPES.contains(&media_type) {
             return Err(AppError::with(
                 "unsupportedMediaType",
                 415,
@@ -3704,6 +3710,14 @@ impl AgentRuntime {
         {
             return Err(AppError::invalid());
         }
+        if !is_uuid(attachment_id) {
+            return Err(AppError::invalid());
+        }
+        let limit = if any_type {
+            dar_agent_protocol::MAX_ATTACHMENT_BYTES
+        } else {
+            AGENT_ATTACHMENT_MAX_BYTES
+        };
         let folder = self
             .root
             .join("agent-workspaces")
@@ -3740,11 +3754,11 @@ impl AgentRuntime {
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|_| AppError::internal())?;
                 size += chunk.len() as u64;
-                if size > AGENT_ATTACHMENT_MAX_BYTES {
+                if size > limit {
                     return Err(AppError::with(
                         "requestTooLarge",
                         413,
-                        "Images must be 8 MiB or smaller.",
+                        &format!("Attachments must be {} MiB or smaller.", limit >> 20),
                     ));
                 }
                 file.write_all(&chunk)
@@ -3805,6 +3819,17 @@ impl AgentRuntime {
         let _ = self
             .operation(session_id, "history", json!({ "threadId": thread_id }))
             .await?;
+        self.attachment_file(user_id, thread_id, attachment_id)
+            .await
+    }
+
+    /// An attachment for someone whose access was checked.
+    pub(super) async fn attachment_file(
+        &self,
+        user_id: &str,
+        thread_id: &str,
+        attachment_id: &str,
+    ) -> Result<(AgentAttachment, tokio::fs::File)> {
         let info = self
             .attachment_info(user_id, thread_id, attachment_id)
             .await?;

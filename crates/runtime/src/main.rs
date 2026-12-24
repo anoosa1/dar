@@ -321,6 +321,11 @@ async fn async_main(args: Vec<String>) {
             "/api/v1/torrents/live",
             axum::routing::get(http::torrents_live),
         )
+        .route("/api/v1/agent/live", axum::routing::get(http::agent_live))
+        .route(
+            "/api/v1/agent/runner",
+            axum::routing::get(http::agent_runner),
+        )
         .route("/dav/git/{*rest}", axum::routing::any(http::handle))
         .route(news::NEXTCLOUD_BASE, axum::routing::any(http::handle))
         .route(

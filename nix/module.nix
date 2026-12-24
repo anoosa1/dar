@@ -308,6 +308,14 @@ in {
               proxy_read_timeout 120s;
             '';
           };
+          # Agent on PCs: live threads for pages, and the runners' own connection.
+          "~ ^/api/v1/agent/(live|runner)$" = {
+            proxyPass = "http://127.0.0.1:${toString cfg.port}";
+            proxyWebsockets = true; recommendedProxySettings = false; extraConfig = proxyHeaders + ''
+              proxy_buffering off;
+              proxy_read_timeout 120s;
+            '';
+          };
           "= /spacetime/v1/database/${cfg.databaseName}/subscribe" = {
             proxyPass = "http://127.0.0.1:${toString cfg.databasePort}/v1/database/${cfg.databaseName}/subscribe";
             proxyWebsockets = true; recommendedProxySettings = false; extraConfig = proxyHeaders;

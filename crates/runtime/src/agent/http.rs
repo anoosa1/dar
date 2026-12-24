@@ -25,6 +25,17 @@ fn is_hex_id(s: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
 }
 
+/// The body's media type, without parameters.
+pub(super) fn media_type(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("application/octet-stream")
+}
+
 fn parse_before(query: &HashMap<String, String>) -> Result<Option<u64>> {
     let Some(before) = query.get("before") else {
         return Ok(None);
@@ -287,15 +298,6 @@ pub async fn handle_http(
     {
         if *method == Method::PUT {
             let name = query.get("name").map(String::as_str).unwrap_or("");
-            let media_type = headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
             let length: u64 = headers
                 .get(header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
@@ -315,7 +317,8 @@ pub async fn handle_http(
                     thread_id,
                     att_id,
                     name,
-                    &media_type,
+                    media_type(headers),
+                    false,
                     body,
                 )
                 .await?;
@@ -351,7 +354,11 @@ pub async fn handle_http(
             );
             h.insert(
                 header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("inline; filename=\"attachment\""),
+                HeaderValue::from_static(if info.media_type.starts_with("image/") {
+                    "inline; filename=\"attachment\""
+                } else {
+                    "attachment"
+                }),
             );
             return Ok(resp);
         }

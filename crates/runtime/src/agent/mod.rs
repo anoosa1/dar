@@ -6,6 +6,7 @@ pub mod claude;
 pub mod codex;
 pub mod discovery;
 pub mod http;
+pub mod pc;
 pub mod runtime;
 pub mod terminal;
 pub mod workspace;
