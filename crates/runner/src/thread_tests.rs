@@ -37,13 +37,13 @@ while read -r line; do
 done
 "#;
 
-struct Setup {
+pub struct Setup {
     _dir: tempfile::TempDir,
-    host: Arc<Host>,
-    work: PathBuf,
+    pub host: Arc<Host>,
+    pub work: PathBuf,
 }
 
-fn setup() -> Setup {
+pub fn setup() -> Setup {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let home = std::fs::canonicalize(dir.path()).unwrap();
@@ -327,6 +327,52 @@ async fn a_secret_reaches_the_agent_and_no_entry() {
     let (entries, _) = setup.finish().await;
     assert!(!serde_json::to_string(&entries).unwrap().contains("hunter2"));
     assert!(!folder.exists());
+}
+
+#[tokio::test]
+async fn the_user_decides_which_sites_an_agent_sees() {
+    let setup = setup();
+    let visit = |host: &str| {
+        let (answer, allowed) = oneshot::channel();
+        let (host, url) = (host.to_owned(), format!("https://{host}/a"));
+        setup.order(Order::AskVisit(Visit { host, url, answer }));
+        allowed
+    };
+    let decide = async |decision: Decision| {
+        loop {
+            for update in setup.next().await {
+                if let ThreadChange::Entry(entry) = update.change
+                    && entry.status == EntryStatus::Waiting
+                {
+                    let message = String::new();
+                    let reply = Reply::Decide { decision, message };
+                    return setup.order(Order::Reply(entry.id, reply));
+                }
+            }
+        }
+    };
+    // Without a turn nobody may ask.
+    assert!(visit("a.example").await.is_err());
+    setup.send(&message_id(1), "wait");
+    let (no, once) = (visit("a.example"), async {
+        decide(Decision::Deny).await;
+        let once = visit("b.example");
+        decide(Decision::Once).await;
+        once.await
+    });
+    let (no, once) = tokio::join!(no, once);
+    assert!(no.is_err() && once.is_ok());
+    assert!(visit("b.example").await.is_ok());
+    let always = visit("c.example");
+    decide(Decision::Always).await;
+    assert!(always.await.is_ok());
+    setup.order(Order::Stop);
+    setup.finish().await;
+    setup.send(&message_id(2), "wait");
+    assert!(visit("c.example").await.is_ok());
+    let again = visit("b.example");
+    decide(Decision::Deny).await;
+    assert!(again.await.is_err());
 }
 
 #[test]

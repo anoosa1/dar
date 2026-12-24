@@ -8,9 +8,9 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use dar_agent_protocol::{
-    Body, Changed, Context, Entry, EntryStatus, MAX_ENTRY_BYTES, MAX_TEXT_BYTES, Message, Outcome,
-    Place, Provider, Question, Reply, RunnerState, Settings, ThreadChange, ThreadStatus, Workspace,
-    head, is_id, tail,
+    ApprovalKind, Body, Changed, Context, Decision, Entry, EntryStatus, MAX_ENTRY_BYTES,
+    MAX_TEXT_BYTES, Message, Outcome, Permission, Place, Provider, Question, Reply, RunnerState,
+    Settings, ThreadChange, ThreadStatus, Workspace, head, is_id, tail,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -40,6 +40,14 @@ pub enum Order {
     /// Say again how the thread is.
     Report,
     AskSecret(Box<SecretWanted>),
+    AskVisit(Visit),
+}
+
+/// The agent wants to see a web page that is not on this PC.
+pub struct Visit {
+    pub host: String,
+    pub url: String,
+    pub answer: oneshot::Sender<()>,
 }
 
 /// A value only the user has. The answer is the file that holds it; none when it was not given.
@@ -132,6 +140,10 @@ struct Actor {
     wanted: HashMap<String, oneshot::Sender<PathBuf>>,
     /// Values the user gave, which no entry may show.
     secrets: Vec<String>,
+    /// Entries that ask for a web page.
+    visits: HashMap<String, Visit>,
+    /// Hosts the user allowed in previews; true: longer than this turn.
+    visited: HashMap<String, bool>,
 }
 
 impl Actor {
@@ -156,6 +168,8 @@ impl Actor {
             limit: None,
             wanted: HashMap::new(),
             secrets: Vec::new(),
+            visits: HashMap::new(),
+            visited: HashMap::new(),
         }
     }
 
@@ -170,6 +184,10 @@ impl Actor {
                 order = orders.recv() => match order {
                     Some(Order::Send(message)) => self.message(*message).await,
                     Some(Order::AskSecret(wanted)) => self.ask_secret(*wanted),
+                    Some(Order::AskVisit(visit)) => self.ask_visit(visit),
+                    Some(Order::Reply(entry, reply)) if self.visits.contains_key(&entry) => {
+                        self.visit(&entry, reply);
+                    }
                     Some(Order::Reply(entry, reply)) if self.wanted.contains_key(&entry) => {
                         self.secret(&entry, reply);
                     }
@@ -372,9 +390,54 @@ impl Actor {
         self.entry(entry_id.to_owned(), None, status, body);
     }
 
-    /// Nobody waits for the values any more.
-    fn end_secrets(&mut self) {
-        let wanted: Vec<String> = self.wanted.drain().map(|(id, _)| id).collect();
+    fn ask_visit(&mut self, visit: Visit) {
+        let Some(turn) = &self.turn else {
+            return;
+        };
+        if turn.settings.permission == Permission::Full || self.visited.contains_key(&visit.host) {
+            let _ = visit.answer.send(());
+            return;
+        }
+        let id = uuid();
+        let body = Body::Approval {
+            what: ApprovalKind::Network,
+            title: format!("Open {} in the preview", visit.host),
+            detail: visit.url.clone(),
+            reason: None,
+            remember: Some(visit.host.clone()),
+            decision: None,
+        };
+        self.visits.insert(id.clone(), visit);
+        self.entry(id, None, EntryStatus::Waiting, body);
+    }
+
+    fn visit(&mut self, entry_id: &str, reply: Reply) {
+        let (Some(visit), Some(entry)) = (self.visits.remove(entry_id), self.open.get(entry_id))
+        else {
+            return;
+        };
+        let mut body = entry.body.clone();
+        let decided = match reply {
+            Reply::Decide { decision, .. } => decision,
+            Reply::Answer { .. } => Decision::Deny,
+        };
+        if let Body::Approval { decision, .. } = &mut body {
+            *decision = Some(decided);
+        }
+        if decided != Decision::Deny {
+            self.visited.insert(visit.host, decided == Decision::Always);
+            let _ = visit.answer.send(());
+        }
+        self.entry(entry_id.to_owned(), None, EntryStatus::Completed, body);
+    }
+
+    /// Nobody waits for what the agent asked through Dar's tools any more.
+    fn end_asked(&mut self) {
+        self.visited.retain(|_, longer| *longer);
+        let wanted = self.wanted.drain().map(|(id, _)| id);
+        let wanted: Vec<String> = wanted
+            .chain(self.visits.drain().map(|(id, _)| id))
+            .collect();
         for id in wanted {
             if let Some(entry) = self.open.get(&id) {
                 let body = entry.body.clone();
@@ -393,7 +456,7 @@ impl Actor {
         let Some(turn) = self.turn.take() else {
             return;
         };
-        self.end_secrets();
+        self.end_asked();
         let changed = match &turn.saved {
             Some(work) => self.host.git.after(work, &self.id, &turn.id).await,
             None => Changed::default(),
@@ -460,7 +523,7 @@ impl Actor {
 
     async fn stop(&mut self) {
         if self.turn.is_some() {
-            self.end_secrets();
+            self.end_asked();
             self.stopping = true;
             self.limit = Some(Instant::now() + STOPPING);
             self.tell(|dialect, out| dialect.stop(out)).await;
@@ -840,4 +903,4 @@ pub fn valid(message: &Message) -> bool {
 
 #[cfg(test)]
 #[path = "thread_tests.rs"]
-mod tests;
+pub mod tests;

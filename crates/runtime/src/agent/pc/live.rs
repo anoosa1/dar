@@ -17,13 +17,12 @@ const SILENCE: Duration = Duration::from_secs(80);
 
 impl Hub {
     fn watch(&self, serial: u64, thread: Option<String>) {
+        self.leave_preview(serial);
         let mut pages = self.0.pages.lock().expect("pages");
         if let Some(page) = pages.get_mut(&serial) {
             page.watching = thread.clone().filter(|t| is_id(t));
             if let Some(thread_id) = page.watching.clone() {
-                let event = LiveEvent::Watching { thread_id };
-                let text: Arc<str> = serde_json::to_string(&event).expect("event").into();
-                let _ = page.out.try_send(text);
+                page.say(&LiveEvent::Watching { thread_id });
             }
         }
     }
@@ -31,7 +30,7 @@ impl Hub {
 
 pub async fn live_socket(
     hub: Hub,
-    owner_id: String,
+    (owner_id, session_id): (String, String),
     mut socket: WebSocket,
     runtime: Arc<Runtime>,
     secret: Option<String>,
@@ -42,7 +41,9 @@ pub async fn live_socket(
         serial,
         Page {
             owner_id,
+            session_id,
             watching: None,
+            preview: false,
             out,
         },
     );
@@ -63,6 +64,7 @@ pub async fn live_socket(
                 match frame {
                     Some(Ok(Frame::Text(text))) => match serde_json::from_str(&text) {
                         Ok(LiveRequest::Watch { thread_id }) => hub.watch(serial, thread_id),
+                        Ok(LiveRequest::Preview { act }) => hub.preview(serial, act),
                         Err(_) => break,
                     },
                     Some(Ok(Frame::Close(_)) | Err(_)) | None => break,
@@ -81,6 +83,7 @@ pub async fn live_socket(
             _ = stop.cancelled() => break,
         }
     }
+    hub.leave_preview(serial);
     hub.0.pages.lock().expect("pages").remove(&serial);
     let _ = socket.send(Frame::Close(None)).await;
 }

@@ -5,8 +5,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dar_agent_protocol::{
-    Attachment, Body, Entry, LiveEvent, LiveRequest, PC_SOURCE, QueueChange, Queued, Reply,
-    Request, Runner, Schedule, ScheduleItem, SendRequest, ThreadState, Workspace,
+    Attachment, Body, Entry, LiveEvent, LiveRequest, LocalServer, PC_SOURCE, PreviewAct,
+    PreviewEvent, PreviewState, QueueChange, Queued, Reply, Request, Runner, Schedule,
+    ScheduleItem, SendRequest, ThreadState, Workspace,
 };
 use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
@@ -162,6 +163,7 @@ pub struct Pcs {
     /// Only the last load counts.
     serial: StoredValue<u32>,
     heard: StoredValue<Option<Callback<Heard>>>,
+    preview: StoredValue<Option<Callback<PreviewEvent>>>,
 }
 
 enum Signal {
@@ -222,12 +224,18 @@ impl Pcs {
             held: StoredValue::new(None),
             serial: StoredValue::new(0),
             heard: StoredValue::new(None),
+            preview: StoredValue::new(None),
         }
     }
 
     /// Calls back for every thread that changes, for the thread list and notifications.
     pub fn on_heard(self, callback: Callback<Heard>) {
         self.heard.set_value(Some(callback));
+    }
+
+    /// Calls back for what happens in the open thread's preview.
+    pub fn on_preview(self, callback: Callback<PreviewEvent>) {
+        self.preview.set_value(Some(callback));
     }
 
     /// Whether this page is making the thread right now.
@@ -289,7 +297,16 @@ impl Pcs {
         let request = LiveRequest::Watch {
             thread_id: self.thread.get_untracked(),
         };
-        let text = serde_json::to_string(&request).expect("request");
+        self.say(&request);
+    }
+
+    /// Does something in the open thread's preview. `on_preview` hears what comes of it.
+    pub fn act(self, act: PreviewAct) {
+        self.say(&LiveRequest::Preview { act });
+    }
+
+    fn say(self, request: &LiveRequest) {
+        let text = serde_json::to_string(request).expect("request");
         self.socket.try_with_value(|socket| {
             if let Some(socket) = socket
                 && socket.ready_state() == web_sys::WebSocket::OPEN
@@ -471,6 +488,12 @@ impl Pcs {
                 }
             }),
             LiveEvent::Removed { from, .. } if this => self.cut(from),
+            LiveEvent::Preview { thread_id, event } => {
+                let callback = self.preview.try_get_value().flatten();
+                if let Some(callback) = callback.filter(|_| open(&thread_id)) {
+                    callback.try_run(event);
+                }
+            }
             LiveEvent::Entry { .. } | LiveEvent::Append { .. } | LiveEvent::Removed { .. } => {}
         }
     }
@@ -661,6 +684,22 @@ impl Pcs {
         let body = json!({ "method": method, "params": params });
         self.request("POST", &self.route("/request")?, Some(body))
             .await
+    }
+
+    /// Opens a page in the thread's preview. Without one it answers how the preview is; none
+    /// when nothing is open.
+    pub async fn open_preview(self, url: Option<&str>) -> Result<Option<PreviewState>> {
+        self.ask_thread("previewOpen", json!({ "url": url })).await
+    }
+
+    /// Web servers that run in the thread's folder.
+    pub async fn preview_servers(self) -> Result<Vec<LocalServer>> {
+        #[derive(Deserialize)]
+        struct List {
+            items: Vec<LocalServer>,
+        }
+        let list: List = self.ask_thread("previewServers", json!({})).await?;
+        Ok(list.items)
     }
 
     fn route(self, rest: &str) -> Result<String> {

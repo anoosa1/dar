@@ -12,6 +12,7 @@ pub const SUITE: Suite = Suite {
         case!(a_pc_from_its_code_to_a_commit),
         case!(a_thread_is_searched_edited_and_forked),
         case!(agents_and_automations_are_seen),
+        case!(a_web_page_on_the_pc_is_used),
         case!(a_phone_can_do_it_too),
     ],
 };
@@ -460,6 +461,140 @@ async fn agents_and_automations_are_seen(t: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Clicks a place of the page in the preview, in its own pixels. `width` is how wide it is.
+async fn click_in(page: &Page, width: f64, x: f64, y: f64) -> Result<()> {
+    let shown = page.locator(".pc-preview canvas").bounding_box().await?;
+    let shown = shown.context("a picture")?;
+    let scale = shown.width / width;
+    page.mouse()
+        .click(shown.x + x * scale, shown.y + y * scale)
+        .await
+}
+
+/// Waits for a picture of this shape.
+async fn picture(page: &Page, shape: &str) -> Result<()> {
+    let script = format!(
+        "() => {{ const c = document.querySelector('.pc-preview canvas'); return c && c.width > 0 && ({shape}); }}"
+    );
+    page.wait_for_function(&script).await?;
+    Ok(())
+}
+
+async fn until(mut ready: impl FnMut() -> bool) -> Result<()> {
+    for _ in 0..200 {
+        if ready() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    bail!("it did not happen")
+}
+
+async fn a_web_page_on_the_pc_is_used(t: &Ctx) -> Result<()> {
+    let instance = t.fixture().await?;
+    let browser = Browser::shared().await?;
+    let context = browser.new_context_sized(1440, 900).await?;
+    let page = context.new_page().await?;
+    let errors = page.collect_errors(|m| m.contains("Failed to load resource"));
+    let mut pc = Pc::new(t)?;
+    connect(t, &page, &instance.base, &mut pc, "preview").await?;
+    send(&page, "where").await?;
+    turns(&page, 1).await?;
+
+    page.get_by_role("button", "Open surface").click().await?;
+    page.get_by_role("menuitem", "Preview").click().await?;
+    page.get_by_text(contains("No web server runs"))
+        .wait_for()
+        .await?;
+    look(t, &page, "preview-none").await?;
+    let port = pc.serve()?;
+    page.get_by_role("button", contains(format!("localhost:{port}").as_str()))
+        .click()
+        .await?;
+    picture(&page, "c.width > 300").await?;
+    let address = page.get_by_label("Address");
+    ensure!(
+        address.input_value().await? == format!("http://localhost:{port}/"),
+        "the address"
+    );
+
+    // The mouse and the keyboard reach the page.
+    click_in(&page, shown_width(&page).await?, 100.0, 120.0).await?;
+    page.keyboard().type_text("Tea").await?;
+    page.keyboard().press("Enter").await?;
+    until(|| pc.orders() == "Tea\n").await?;
+    page.wait_for_timeout(300).await;
+    look(t, &page, "preview").await?;
+    page.keyboard().press("F6").await?;
+    let on = "() => document.activeElement.getAttribute('aria-label')";
+    ensure!(
+        page.evaluate(on).await? == json!("Address"),
+        "F6 leaves the page"
+    );
+
+    // The agent sees the same page, and can change its size.
+    send(&page, r#"use preview_look {"picture":false}"#).await?;
+    page.get_by_text(contains("log: ordered"))
+        .first()
+        .wait_for()
+        .await?;
+    turns(&page, 2).await?;
+    send(
+        &page,
+        r#"use preview_act {"action":"size","width":500,"height":400}"#,
+    )
+    .await?;
+    picture(&page, "Math.abs(c.width / c.height - 1.25) < 0.01").await?;
+    turns(&page, 3).await?;
+
+    // An element goes to the agent with the next message.
+    page.get_by_role("button", "Point at an element for the agent")
+        .click()
+        .await?;
+    let shown = page.locator(".pc-preview canvas").bounding_box().await?;
+    let shown = shown.context("a picture")?;
+    page.mouse()
+        .move_to(
+            shown.x + 300.0 * shown.width / 500.0,
+            shown.y + 120.0 * shown.width / 500.0,
+            3,
+        )
+        .await?;
+    page.locator(".pc-preview-mark").wait_for().await?;
+    look(t, &page, "preview-point").await?;
+    click_in(&page, 500.0, 300.0, 120.0).await?;
+    let chip = page.locator(".agent-context-chip");
+    chip.get_by_text(contains("Order")).wait_for().await?;
+    let said = chip.get_attribute("title").await?.unwrap_or_default();
+    ensure!(said.contains("Selector: `button`"), "{said}");
+
+    let more = page
+        .locator(".pc-preview-bar")
+        .get_by_role("button", "Size and more");
+    more.click().await?;
+    page.get_by_role("menuitemradio", contains("Phone"))
+        .click()
+        .await?;
+    picture(&page, "Math.abs(c.width / c.height - 390 / 844) < 0.01").await?;
+    look(t, &page, "preview-as-phone").await?;
+    more.click().await?;
+    page.get_by_role("menuitem", "Close the page")
+        .click()
+        .await?;
+    page.get_by_role("button", contains("localhost:"))
+        .wait_for()
+        .await?;
+    let errors = errors.lock().unwrap().clone();
+    ensure!(errors.is_empty(), "errors on the page: {errors:?}");
+    context.close().await?;
+    Ok(())
+}
+
+async fn shown_width(page: &Page) -> Result<f64> {
+    let shown = page.locator(".pc-preview canvas").bounding_box().await?;
+    Ok(shown.context("a picture")?.width)
+}
+
 async fn a_phone_can_do_it_too(t: &Ctx) -> Result<()> {
     let instance = t.fixture().await?;
     let browser = Browser::shared().await?;
@@ -490,6 +625,37 @@ async fn a_phone_can_do_it_too(t: &Ctx) -> Result<()> {
         }
         look(t, &page, &format!("phone-{}", name.to_lowercase())).await?;
     }
+    // A web page on the PC, used with a finger.
+    let port = pc.serve()?;
+    views.get_by_role("button", "Changes").click().await?;
+    page.get_by_role("tab", "Preview").click().await?;
+    page.get_by_role("button", contains(format!("localhost:{port}").as_str()))
+        .click()
+        .await?;
+    picture(&page, "c.width > 300").await?;
+    let shown = page.locator(".pc-preview canvas").bounding_box().await?;
+    let shown = shown.context("a picture")?;
+    page.evaluate_with(
+        "async ([x, y]) => {
+            const page = document.querySelector('.pc-preview-page');
+            for (const kind of ['pointerdown', 'pointerup']) {
+                page.dispatchEvent(new PointerEvent(kind, { clientX: x, clientY: y, pointerType: 'touch', pointerId: 1, bubbles: true }));
+            }
+        }",
+        json!([shown.x + 100.0, shown.y + 120.0]),
+    )
+    .await?;
+    page.get_by_role("button", "Keyboard").click().await?;
+    // As a phone's keyboard does it.
+    page.keyboard().insert_text("Milj").await?;
+    page.keyboard().press("Backspace").await?;
+    page.keyboard().insert_text("k").await?;
+    page.keyboard().press("Enter").await?;
+    until(|| pc.orders() == "Milk\n").await?;
+    page.wait_for_timeout(300).await;
+    look(t, &page, "phone-preview").await?;
+    page.get_by_role("tab", "Changes").click().await?;
+
     views
         .get_by_role("button", "Back to threads")
         .click()

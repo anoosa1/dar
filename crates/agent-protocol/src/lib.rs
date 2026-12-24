@@ -6,6 +6,7 @@
 
 mod ask;
 mod link;
+mod preview;
 
 use std::collections::BTreeMap;
 
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 pub use ask::*;
 pub use link::*;
+pub use preview::*;
 
 /// Raised when an older runner or server could misread a message.
 pub const PROTOCOL: u32 = 1;

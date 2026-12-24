@@ -19,6 +19,7 @@ use url::Url;
 
 use crate::files;
 use crate::host::Host;
+use crate::preview;
 use crate::state::{Policy, Result, fail};
 use crate::thread::{self, Order};
 
@@ -80,6 +81,7 @@ fn info(host: &Host, providers: Vec<dar_agent_protocol::ProviderInfo>) -> Runner
         folders: Vec::new(),
         highest: Default::default(),
         terminal: false,
+        preview: false,
     });
     RunnerInfo {
         protocol: PROTOCOL,
@@ -88,6 +90,7 @@ fn info(host: &Host, providers: Vec<dar_agent_protocol::ProviderInfo>) -> Runner
         folders: policy.folders,
         highest: policy.highest,
         terminal: policy.terminal,
+        preview: policy.preview && preview::browser(&host.git.environment).is_some(),
         providers,
     }
 }
@@ -195,6 +198,7 @@ pub async fn connect(
         }
     };
     host.disconnected();
+    host.previews.hide(host);
     end
 }
 
@@ -220,6 +224,7 @@ fn receive(host: &Arc<Host>, message: ToRunner, answers: &mpsc::UnboundedSender<
         ToRunner::Stop { thread_id } => host.threads.order(host, &thread_id, Order::Stop),
         ToRunner::Answer { id, result, error } => host.answered(id, result, error),
         ToRunner::Stored { versions } => host.outbox.stored(&versions),
+        ToRunner::Preview { thread_id, act } => host.previews.act(host, &thread_id, act),
         ToRunner::Request { id, request } => {
             let host = host.clone();
             let answers = answers.clone();
@@ -292,6 +297,7 @@ async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<Value
             host.outbox.forget(&place.thread_id);
             crate::watch::forget(host, &place.thread_id);
             host.terminals.close(&place.thread_id, None);
+            host.previews.close(&place.thread_id);
             let project = files::allowed(&host.paths, &policy, &place.folder)?;
             if folder != project {
                 let branch = place.workspace.branch.as_deref();
@@ -342,6 +348,23 @@ async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<Value
         } => Ok(host.terminals.resize(&thread_id, &tab_id, rows, cols)),
         Request::TerminalClose { thread_id, tab_id } => {
             Ok(host.terminals.close(&thread_id, tab_id.as_deref()))
+        }
+        Request::PreviewOpen { place, url } => {
+            work(&place)?;
+            let Some(url) = url else {
+                let tab = host.previews.tab(&place.thread_id);
+                return Ok(json!(tab.map(|tab| tab.state())));
+            };
+            let url = preview::address(&url)?;
+            let tab = host.previews.open(host, &place.thread_id).await?;
+            // Why a page did not load is part of the preview's state.
+            let _ = tab.go(host, url.as_str()).await;
+            Ok(json!(tab.state()))
+        }
+        Request::PreviewServers { place } => {
+            let folder = work(&place)?;
+            let found = tokio::task::spawn_blocking(move || preview::servers(&folder)).await;
+            Ok(json!({ "items": found.unwrap_or_default() }))
         }
     }
 }

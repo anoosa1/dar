@@ -174,7 +174,7 @@
 @media(max-width:800px){.agent-conversation{padding:18px 16px}.agent-composer-area{padding:0 12px 12px}.agent-composer textarea{font-size:16px;max-height:140px}.agent-message-user .agent-message-body{max-width:92%}.agent-message-meta{opacity:1}.agent-hero h2{font-size:22px}.agent-draft{padding-bottom:4vh}.agent-sidebar{padding:10px}.agent-thread-row{height:44px}}
 
 /* Review: stacked files with sticky headers, unified hunks and gutters. */
-.agent-review-content{padding:0 0 16px}
+.agent-review-content{padding:0 0 16px}.agent-review-content.is-filled{padding:0;overflow:hidden;scrollbar-gutter:auto}
 .agent-review-toolbar{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:2px;padding:6px 8px 6px 14px;background:var(--panel);border-bottom:1px solid var(--border)}
 .agent-review-scope{display:flex;align-items:center;gap:8px;margin:0 auto 0 0;font-size:12px;color:var(--muted);min-width:0;white-space:nowrap}.agent-review-scope strong{color:var(--text);font-weight:550}
 .agent-review-toolbar .icon-button{width:28px!important;min-width:28px!important;height:28px!important;min-height:28px!important;padding:6px!important;border-radius:6px}.agent-review-toolbar .icon-button[aria-pressed=true]{background:var(--hover);color:var(--text)}

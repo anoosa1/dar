@@ -54,7 +54,7 @@ impl Hub {
         typed(self.runner_call("thread", document).await?)
     }
 
-    fn register(
+    pub(super) fn register(
         &self,
         access: &RunnerAccess,
     ) -> (Arc<Connection>, mpsc::UnboundedReceiver<ToRunner>) {
@@ -160,6 +160,9 @@ impl Hub {
                 }
             }
             FromRunner::Ask { id, thread_id, ask } => self.asked(connection, id, thread_id, ask),
+            FromRunner::Preview { thread_id, event } => {
+                self.previewed(connection, thread_id, event);
+            }
             FromRunner::Response { id, result, error } => {
                 let waiting = connection.waiting.lock().expect("waiting").remove(&id);
                 if let Some(answer) = waiting {

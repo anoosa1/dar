@@ -365,7 +365,15 @@ async fn thread(
             let method = body.get("method").and_then(Value::as_str);
             if !matches!(
                 method,
-                Some("commands" | "gitStatus" | "changes" | "gitAction" | "restore")
+                Some(
+                    "commands"
+                        | "gitStatus"
+                        | "changes"
+                        | "gitAction"
+                        | "restore"
+                        | "previewOpen"
+                        | "previewServers"
+                )
             ) {
                 return Err(AppError::invalid());
             }
@@ -376,7 +384,13 @@ async fn thread(
             {
                 params.insert("place".into(), json!(thread.place()));
             }
-            ask(r, hub, &thread, input(body)?).await?
+            let request: Request = input(body)?;
+            let opens = matches!(request, Request::PreviewOpen { .. });
+            let answer = ask(r, hub, &thread, request).await?;
+            if opens {
+                hub.preview_opened(r.user_id(), id, &thread.runner_id);
+            }
+            answer
         }
         (_, ["files" | "file" | "terminal", ..] | ["attachments", _] | [])
             if matches!(

@@ -27,6 +27,8 @@ pub struct Conversation {
     pub active: Memo<bool>,
     /// Shows what a turn changed.
     pub review: Option<Callback<String>>,
+    /// Shows the preview.
+    pub preview: Option<Callback<()>>,
     /// The entry that find is at.
     pub found: RwSignal<Option<String>>,
     pub forked: Callback<AgentThread>,
@@ -731,6 +733,10 @@ fn dar_tool(name: &str) -> Option<(&'static str, &'static str)> {
         "remove_schedule" => ("Automation removed", "clock"),
         "watch_pull_request" => ("Pull request watched", "git"),
         "unwatch_pull_request" => ("Pull request not watched any more", "git"),
+        "preview_open" => ("Page opened", "globe"),
+        "preview_look" => ("Page looked at", "eye"),
+        "preview_act" => ("Page used", "globe"),
+        "preview_log" => ("Console read", "terminal"),
         _ => return None,
     })
 }
@@ -738,6 +744,11 @@ fn dar_tool(name: &str) -> Option<(&'static str, &'static str)> {
 /// What a use of one of Dar's tools was about.
 fn about(input: &str) -> String {
     let input: Value = serde_json::from_str(input).unwrap_or_default();
+    if let Some(action) = input["action"].as_str() {
+        let what = ["text", "key"].iter().find_map(|n| input[n].as_str());
+        let action = action.replace('_', " ");
+        return what.map_or(action.clone(), |what| format!("{action} {what}"));
+    }
     ["title", "label", "prompt", "message", "url"]
         .iter()
         .find_map(|name| input[name].as_str())
@@ -771,6 +782,7 @@ fn Tool(entry: RwSignal<Entry>) -> impl IntoView {
                 };
                 let own = (server.as_deref() == Some("dar")).then(|| dar_tool(name)).flatten();
                 let other = own.and_then(|_| named_thread(name, input, output));
+                let preview = thread.preview.filter(|_| own.is_some() && name == "preview_open");
                 let icon = match name.as_str() {
                     _ if own.is_some() => own.map_or("plug", |o| o.1),
                     "WebSearch" | "Grep" | "Glob" | "webSearch" => "search",
@@ -796,6 +808,9 @@ fn Tool(entry: RwSignal<Entry>) -> impl IntoView {
                         </button>
                         {other.map(|id| view! {
                             <button type="button" class="text-button pc-open-thread" on:click=move |_| thread.open.run(id.clone())>"Open thread"</button>
+                        })}
+                        {preview.map(|show| view! {
+                            <button type="button" class="text-button pc-open-thread" on:click=move |_| show.run(())>"Show preview"</button>
                         })}
                         {move || open.get().then(|| view! {
                             {(!input.is_empty()).then(|| view! { <pre class="agent-step-output" tabindex="0">{input.clone()}</pre> })}

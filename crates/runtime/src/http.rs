@@ -563,8 +563,11 @@ pub async fn agent_live(State(runtime): State<Shared>, request: Request) -> Resp
         return StatusCode::FORBIDDEN.into_response();
     }
     let secret = cookie_value(&parts.headers, runtime.cookie_name());
-    let owner = match runtime.authenticate(secret.as_deref()).await {
-        Ok(Some(auth)) => auth["user"]["id"].as_str().unwrap_or_default().to_owned(),
+    let who = match runtime.authenticate(secret.as_deref()).await {
+        Ok(Some(auth)) => {
+            let id = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            (id(&auth["user"]["id"]), id(&auth["session"]["id"]))
+        }
         _ => return StatusCode::UNAUTHORIZED.into_response(),
     };
     if crate::installed::app_disabled(&runtime.db, "agent")
@@ -582,9 +585,9 @@ pub async fn agent_live(State(runtime): State<Shared>, request: Request) -> Resp
         Err(err) => return err.into_response(),
     };
     let hub = runtime.agent.pc.clone();
-    ws.max_message_size(4 * 1024).on_upgrade(move |socket| {
-        crate::agent::pc::live_socket(hub, owner, socket, runtime, secret)
-    })
+    // Text that is pasted into a preview.
+    ws.max_message_size(256 * 1024)
+        .on_upgrade(move |socket| crate::agent::pc::live_socket(hub, who, socket, runtime, secret))
 }
 
 /// `WS /api/v1/agent/runner`: a PC's runner, with the token it paired.

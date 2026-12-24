@@ -15,8 +15,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::host::Host;
-use crate::state::{Result, fail, private_folder, uuid};
-use crate::thread::{Order, SecretWanted};
+use crate::preview::{address, outside};
+use crate::state::{Result, fail, failure, private_folder, uuid};
+use crate::thread::{Order, SecretWanted, Visit};
 use crate::watch;
 
 pub const SERVER: &str = "dar";
@@ -31,7 +32,10 @@ same time need their own worktree.
 - ask_secret is the only way to get a password, token or code from the user. Never ask for one in \
 the conversation, and never print what is in the file you get.
 - schedule_prompt starts a prompt later or again and again.
-- watch_pull_request tells you when checks end or someone answers, so do not wait for that.";
+- watch_pull_request tells you when checks end or someone answers, so do not wait for that.
+- preview_open shows a web page in a browser that the user sees too. Look at what you build there, \
+and leave it open where the user should look. The browser is outside your sandbox: start a server \
+for it outside the sandbox as well, in the background, or it finds nothing.";
 
 /// How an agent starts the passing on.
 #[derive(Clone)]
@@ -154,12 +158,21 @@ async fn serve(host: Arc<Host>, thread_id: String, stream: UnixStream) {
                 let params = params.clone();
                 tokio::spawn(async move {
                     let name = params["name"].as_str().unwrap_or_default();
-                    let (text, failed) = match call_tool(&host, &thread_id, name, &params).await {
-                        Ok(text) => (text, false),
-                        Err(e) => (words(&e), true),
+                    let done = match name.strip_prefix("preview_") {
+                        Some(name) => preview(&host, &thread_id, name, &params["arguments"]).await,
+                        None => call_tool(&host, &thread_id, name, &params)
+                            .await
+                            .map(|text| (text, None)),
                     };
-                    let result =
-                        json!({ "content": [{ "type": "text", "text": text }], "isError": failed });
+                    let (text, picture, failed) = match done {
+                        Ok((text, picture)) => (text, picture, false),
+                        Err(e) => (words(&e), None, true),
+                    };
+                    let mut content = vec![json!({ "type": "text", "text": text })];
+                    content.extend(picture.map(
+                        |data| json!({ "type": "image", "data": data, "mimeType": "image/jpeg" }),
+                    ));
+                    let result = json!({ "content": content, "isError": failed });
                     let _ = send.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
                 });
                 continue;
@@ -204,6 +217,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 fn list() -> Vec<Value> {
     let words = |description: &str| json!({ "type": "string", "description": description });
     let yes = |description: &str| json!({ "type": "boolean", "description": description });
+    let number = |description: &str| json!({ "type": "number", "description": description });
     let thread = words("The thread's ID.");
     vec![
         tool(
@@ -302,6 +316,42 @@ fn list() -> Vec<Value> {
             "Ends watch_pull_request.",
             json!({ "url": words("The pull request's address.") }),
             &["url"],
+        ),
+        tool(
+            "preview_open",
+            "Opens a web page in this conversation's preview, which the user sees too, and answers what is on it. Pages other than those of servers in this folder need the user's approval.",
+            json!({ "url": words("Such as http://localhost:5173/.") }),
+            &["url"],
+        ),
+        tool(
+            "preview_look",
+            "What is on the page in the preview: a picture, its text, and a number for each element you can use.",
+            json!({ "picture": yes("With a picture (default: true).") }),
+            &[],
+        ),
+        tool(
+            "preview_act",
+            "Does something on the page in the preview and answers what is on it then. click, double_click, hover: an element, or x and y. type: replaces the text of a field or picks a choice by its name; without an element it types where the cursor is. press: a key such as Enter or Control+a. scroll: to an element, or by pixels. size: width, height, mobile, dark.",
+            json!({
+                "action": { "type": "string", "enum": ["click", "double_click", "hover", "type", "press", "scroll", "back", "forward", "reload", "size"] },
+                "element": number("The element's number from the last look."),
+                "x": number("Pixels from the left of the window."),
+                "y": number("Pixels from the top of the window."),
+                "text": words("What to type or choose."),
+                "key": words("The key to press."),
+                "by": number("Pixels to scroll down; negative is up."),
+                "width": number("The window's width."),
+                "height": number("The window's height."),
+                "mobile": yes("Be a phone with touch."),
+                "dark": yes("Prefer dark colors."),
+            }),
+            &["action"],
+        ),
+        tool(
+            "preview_log",
+            "The console of the preview: messages, errors and requests that failed.",
+            json!({}),
+            &[],
         ),
     ]
 }
@@ -468,6 +518,70 @@ async fn call_tool(
         }
         _ => return fail("invalidInput", "There is no such tool."),
     })
+}
+
+/// The tools for the browser. They answer words, and sometimes a picture.
+async fn preview(
+    host: &Arc<Host>,
+    thread_id: &str,
+    name: &str,
+    args: &Value,
+) -> Result<(String, Option<String>)> {
+    let ended = || {
+        failure(
+            "notFound",
+            "Nothing is open in the preview. Use preview_open.",
+        )
+    };
+    if name == "open" {
+        let url = address(args["url"].as_str().unwrap_or_default())?;
+        visit(host, thread_id, url.as_str()).await?;
+        let tab = host.previews.open(host, thread_id).await?;
+        tab.go(host, url.as_str()).await?;
+    }
+    let tab = host.previews.tab(thread_id).ok_or_else(ended)?;
+    // The user, or a link, may have led to another site.
+    visit(host, thread_id, &tab.state().url).await?;
+    match name {
+        "log" => {
+            let log = tab.log(false);
+            let empty = log.is_empty();
+            return Ok((if empty { "Nothing yet.".into() } else { log }, None));
+        }
+        "act" => tab.agent_act(host, args).await?,
+        "open" | "look" => {}
+        _ => return fail("invalidInput", "There is no such tool."),
+    }
+    let text = tab.look().await?;
+    visit(host, thread_id, &tab.state().url).await?;
+    let picture = match name {
+        "look" if args["picture"] != false => Some(tab.picture().await?),
+        _ => None,
+    };
+    Ok((text, picture))
+}
+
+/// Servers of the thread's folder are open to its agent; the user decides about other pages.
+async fn visit(host: &Arc<Host>, thread_id: &str, url: &str) -> Result<()> {
+    let folder = {
+        let programs = host.programs.lock().expect("programs");
+        let program = programs.iter().find(|(_, t)| *t == thread_id);
+        program.and_then(|(pid, _)| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
+    };
+    let Some(name) = outside(url, folder.as_deref()) else {
+        return Ok(());
+    };
+    let (answer, allowed) = oneshot::channel();
+    let visit = Visit {
+        host: name.clone(),
+        url: url.to_owned(),
+        answer,
+    };
+    host.threads.order(host, thread_id, Order::AskVisit(visit));
+    match allowed.await {
+        Ok(()) => Ok(()),
+        Err(_) => fail("denied", format!("The user did not allow {name}.")),
+    }
 }
 
 fn pretty(value: &Value) -> String {

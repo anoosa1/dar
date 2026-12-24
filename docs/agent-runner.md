@@ -20,7 +20,7 @@ A new version replaces the runner when the service restarts, which ends running 
 - `~/.config/dar-runner/policy.json` sets limits that Dar cannot change. A mistake in the file allows nothing.
 
   ```json
-  { "folders": ["~/code"], "highest": "workspace", "terminal": true }
+  { "folders": ["~/code"], "highest": "workspace", "terminal": true, "preview": true }
   ```
 
 - Permission modes: **Supervised** asks before every edit and command, **Auto-accept edits** before commands,
@@ -41,6 +41,18 @@ without storing it, and the runner replaces it with dots wherever the agent prin
 
 **Automations** (Agent → Automations) start a prompt at a time of the day, every so often, once, or when you say so:
 in a new thread each time or in one that goes on. If the PC is off then, the prompt starts once when it is back.
+
+## Preview
+
+The panel beside a thread shows a web page that runs on the PC, in a Chromium without a window there. You can click,
+scroll and type in it from any device, choose its size, and point at an element for the next message. Dar lists the web
+servers that run in the thread's folder. The agent uses the same page with its tools (`preview_open`, `preview_look`,
+`preview_act`, `preview_log`), so you see what it does. Other pages than those of servers in the thread's folder need
+your approval first, except with Full access. A page the agent wrote can load anything, as in any browser.
+
+Install Chromium, Chrome, Brave, Edge or Vivaldi, or name one in `DAR_RUNNER_BROWSER`. It has its own profile, never
+yours. An agent's sandbox has a network of its own, so a server for the preview has to be started outside it: by you in
+the terminal, or by the agent after it asked.
 
 ## How it works
 
@@ -68,6 +80,11 @@ An agent starts `dar-runner tools <socket>`, which passes lines to the runner (`
 from the process that calls: it must descend from that thread's agent, so nothing else can speak for a thread. What
 needs Dar goes there as an `Ask` (`module/src/agent_pc/ask.rs`). A message that the user did not write carries its
 `origin`; a thread that an agent started has `childOf` and is found from that thread instead of the list.
+
+The preview (`cdp.rs`, `preview.rs`) drives Chromium through two pipes, so it opens no port. Each thread has one tab.
+Pictures go to the pages that look at it, over the connections that exist, and at most two are on their way: a slow
+connection gets fewer, not older ones. Nobody who looks means no pictures, and after 15 minutes without use the browser
+ends. `preview.js` reads the page for the agent in a world of its own, which the page cannot see.
 
 With notifications on, each browser also gives Dar its Web Push address (`push.rs`, one private file beside Dar's other
 keys). Dar sends an encrypted message there when a thread needs the user or ends, until that browser signs out.

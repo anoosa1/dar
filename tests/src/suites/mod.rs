@@ -194,6 +194,7 @@ pub fn fixture(args: &[String]) -> ExitCode {
         Some("chat-bridge") => comms_support::chat_bridge_fixture(rest),
         Some("codex") => agent_git_support::codex_fixture(rest),
         Some("claude") => agent_git_support::claude_fixture(rest),
+        Some("pc-web") => agent_pc_support::web_fixture(),
         Some("pc-claude") => agent_pc_support::claude_fixture(rest),
         _ => {
             eprintln!("unknown fixture {args:?}");

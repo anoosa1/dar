@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::git::Git;
 use crate::outbox::Outbox;
+use crate::preview::Previews;
 use crate::providers::Providers;
 use crate::state::{Account, Paths, Policy, Result, failure, private_folder};
 use crate::terminal::Terminals;
@@ -32,6 +33,7 @@ pub struct Host {
     pub providers: Providers,
     pub threads: Threads,
     pub terminals: Terminals,
+    pub previews: Previews,
     /// Made for the first download: it cannot be made on a system without certificates.
     http: OnceLock<reqwest::Client>,
     /// The present connection, for what is not worth keeping for the next one.
@@ -63,6 +65,7 @@ impl Host {
             outbox: Outbox::new(),
             threads: Threads::default(),
             terminals: Terminals::default(),
+            previews: Previews::default(),
             http: OnceLock::new(),
             link: Mutex::new(None),
         }

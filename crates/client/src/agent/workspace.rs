@@ -20,7 +20,7 @@ use crate::agent::pages::{
 };
 use crate::agent::pc::{
     AddPc, AgentCommand, AutomationsPage, Habits, Heard, PairSheet, PasswordSheet, PcDetails,
-    PcDraft, PcFolder, PcFolderPicker, PcReview, PcThread, Pcs, SideChats, WorkTree,
+    PcDraft, PcFolder, PcFolderPicker, PcPreview, PcReview, PcThread, Pcs, SideChats, WorkTree,
     markdown as pc_markdown, push, source,
 };
 use crate::agent::surfaces::{
@@ -7949,6 +7949,9 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     });
 
     let open_surface = Callback::new(move |kind: SurfaceKind| {
+        if is_pc.get_untracked() {
+            preview_file.set(None);
+        }
         active_surface.set(kind);
         review.set(true);
         view.set(View::Changes);
@@ -8113,7 +8116,12 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
             },
             SlashCommand {
                 name: "preview".into(),
-                hint: "Preview HTML, SVG, or Markdown workspace files".into(),
+                hint: if is_pc.get() {
+                    "Use a web page that runs on the PC"
+                } else {
+                    "Preview HTML, SVG, or Markdown workspace files"
+                }
+                .into(),
                 argument: None,
                 run: Callback::new(move |_| open_surface.run(SurfaceKind::Preview)),
             },
@@ -8197,8 +8205,9 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     };
     // What the page itself can do for a thread on a PC; the agent there adds its own commands.
     let pc_commands = Signal::derive(move || {
-        const NAMES: [&str; 9] = [
-            "new", "model", "changes", "files", "shell", "rename", "settle", "settings", "usage",
+        const NAMES: [&str; 10] = [
+            "new", "model", "changes", "files", "preview", "shell", "rename", "settle", "settings",
+            "usage",
         ];
         let mut list = slash_commands.run(SlashControls {
             set_effort: Callback::new(|_| {}),
@@ -8729,6 +8738,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                                 MenuAction::new("Changes", "diff").run(move || open_surface.run(SurfaceKind::Diff)),
                                                 MenuAction::new("Files", "folder").run(move || open_surface.run(SurfaceKind::Files)),
                                                 MenuAction::new("Side chat", "chat").run(move || open_surface.run(SurfaceKind::SideChat)),
+                                                MenuAction::new("Preview", "globe").run(move || open_surface.run(SurfaceKind::Preview)),
                                                 MenuAction::new("Terminal", "terminal").run(move || terminal.set(true)),
                                             ];
                                         }
@@ -8929,6 +8939,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                         incoming=incoming_draft
                                         chips=context_chips
                                         review=review_turn
+                                        preview=Callback::new(move |()| open_surface.run(SurfaceKind::Preview))
                                         on_forked=open_new
                                         find_open=find_open
                                         on_open=open_thread
@@ -9220,10 +9231,16 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         <div class="agent-surface-tabs" role="tablist" aria-label="Workspace surfaces">
                             {SurfaceKind::all().into_iter().map(|surf| {
                                 view! {
-                                    <button type="button" role="tab" hidden=move || is_pc.get() && !matches!(surf, SurfaceKind::Diff | SurfaceKind::Files | SurfaceKind::SideChat)
+                                    <button type="button" role="tab" hidden=move || is_pc.get() && surf == SurfaceKind::PullRequests
                                         class=move || if active_surface.get() == surf { "agent-surface-tab is-active" } else { "agent-surface-tab" }
                                         aria-selected=move || (active_surface.get() == surf).to_string()
-                                        on:click=move |_| active_surface.set(surf)>
+                                        on:click=move |_| {
+                                            // A file is shown there only when it was opened under Files.
+                                            if is_pc.get_untracked() {
+                                                preview_file.set(None);
+                                            }
+                                            active_surface.set(surf);
+                                        }>
                                         <Icon name=surf.icon()/>
                                         <span>{surf.label()}</span>
                                     </button>
@@ -9233,7 +9250,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         <button class="icon-button agent-desktop-toggle" aria-label=move || if maximized.get() { "Restore review size" } else { "Maximize review" } on:click=move |_| maximized.update(|v| *v = !*v)><Icon name="grid"/></button>
                         <button class="icon-button" aria-label="Close changes" on:click=move |_| close_review.run(())><Icon name="close"/></button>
                     </header>
-                    <div class="agent-review-content">
+                    <div class="agent-review-content" class:is-filled=move || matches!(active_surface.get(), SurfaceKind::Preview | SurfaceKind::SideChat)>
                         {move || match active_surface.get() {
                             SurfaceKind::Diff if is_pc.get() => view! {
                                 <PcReview
@@ -9294,6 +9311,14 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                             }.into_any(),
                             SurfaceKind::PullRequests => view! {
                                 <PullRequestsSurface on_attach_chip=attach_chip/>
+                            }.into_any(),
+                            SurfaceKind::Preview if is_pc.get() && preview_file.with(Option::is_none) => view! {
+                                <PcPreview
+                                    pcs=pcs
+                                    runner=pc_runner
+                                    visible=Signal::derive(move || if is_narrow() { view.get() == View::Changes } else { review.get() })
+                                    on_attach=attach_chip
+                                />
                             }.into_any(),
                             SurfaceKind::Preview => view! {
                                 <PreviewSurface

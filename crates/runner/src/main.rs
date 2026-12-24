@@ -1,6 +1,7 @@
 //! `dar-runner`: lets the user's Dar run coding agents on this PC.
 
 mod acp;
+mod cdp;
 mod claude;
 mod codex;
 mod dialect;
@@ -9,6 +10,7 @@ mod git;
 mod host;
 mod link;
 mod outbox;
+mod preview;
 mod program;
 mod providers;
 mod state;
@@ -41,11 +43,14 @@ dar-runner lets your Dar run coding agents on this PC, in your own folders and a
 
 Limits for agents are in ~/.config/dar-runner/policy.json, which Dar cannot change:
 
-  { \"folders\": [\"~/code\"], \"highest\": \"workspace\", \"terminal\": true }
+  { \"folders\": [\"~/code\"], \"highest\": \"workspace\", \"terminal\": true, \"preview\": true }
 
   folders    where agents may work (default: the home folder)
   highest    supervised, edits, workspace or full (default: full)
   terminal   whether pages may open terminals (default: true)
+  preview    whether web pages open in a browser here (default: true)
+
+Previews need Chromium or Chrome. DAR_RUNNER_BROWSER names another one like them.
 ";
 
 #[tokio::main]
@@ -197,6 +202,7 @@ async fn status(paths: &Paths) -> Result<(), String> {
     println!("Folders: {}", policy.folders.join(", "));
     println!("Highest mode: {}", policy.highest.label());
     println!("Terminals: {}", if policy.terminal { "yes" } else { "no" });
+    let previews = policy.preview;
     let account = account.unwrap_or(Account {
         server: String::new(),
         token: String::new(),
@@ -204,6 +210,12 @@ async fn status(paths: &Paths) -> Result<(), String> {
         account: String::new(),
     });
     let host = host(paths.clone(), account).await?;
+    let browser = preview::browser(&host.git.environment).filter(|_| previews);
+    match browser {
+        Some(browser) => println!("Previews: with {}", browser.display()),
+        None if previews => println!("Previews: no Chromium was found"),
+        None => println!("Previews: no"),
+    }
     for provider in host.providers.detect().await {
         let state = if provider.ready {
             format!("{}, {} models", provider.version, provider.models.len())
@@ -256,6 +268,7 @@ async fn serve(paths: Paths) -> Result<(), String> {
         for thread_id in host.threads.active() {
             host.threads.forget(&thread_id);
         }
+        host.previews.end().await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         if stopped {
             break;

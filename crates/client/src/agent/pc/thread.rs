@@ -37,6 +37,9 @@ pub fn PcThread(
     /// Shows what a turn changed.
     #[prop(optional)]
     review: Option<Callback<String>>,
+    /// Shows the preview.
+    #[prop(optional)]
+    preview: Option<Callback<()>>,
     on_forked: Callback<AgentThread>,
     #[prop(optional)] find_open: Option<RwSignal<bool>>,
     /// Shows another thread.
@@ -60,6 +63,7 @@ pub fn PcThread(
         agent,
         active,
         review,
+        preview,
         found,
         forked: on_forked,
         carry_out: Callback::new(move |()| carry_out.set(true)),

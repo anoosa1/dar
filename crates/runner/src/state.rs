@@ -71,6 +71,8 @@ pub struct Policy {
     /// The most an agent may do without asking.
     pub highest: Permission,
     pub terminal: bool,
+    /// Whether threads may use a browser here.
+    pub preview: bool,
 }
 
 impl Default for Policy {
@@ -79,6 +81,7 @@ impl Default for Policy {
             folders: vec!["~".into()],
             highest: Permission::Full,
             terminal: true,
+            preview: true,
         }
     }
 }

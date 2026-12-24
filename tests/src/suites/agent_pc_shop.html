@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<title>Shop</title>
+<meta name="viewport" content="width=device-width">
+<style>
+  :root { color-scheme: light dark; font: 16px sans-serif }
+  body { margin: 0 24px }
+  h1 { height: 48px; margin: 24px 0 }
+  form { display: flex; gap: 8px; height: 48px }
+  input { width: 200px; font: inherit }
+  button { width: 100px; font: inherit }
+  ol { min-height: 1200px; font-size: 20px }
+</style>
+<h1>Shop</h1>
+<form>
+  <input name="what" aria-label="What" placeholder="What">
+  <button>Order</button>
+</form>
+<ol></ol>
+<script>
+  document.forms[0].addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const { what } = document.forms[0];
+    await fetch(`/order/${what.value}`);
+    document.querySelector("ol").append(Object.assign(document.createElement("li"), { textContent: what.value }));
+    what.value = "";
+    console.log("ordered");
+  });
+</script>
+</html>

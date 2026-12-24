@@ -5,6 +5,7 @@ mod feed;
 mod http;
 mod link;
 mod live;
+mod preview;
 mod push;
 mod schedule;
 
@@ -97,8 +98,18 @@ struct Connection {
 
 struct Page {
     owner_id: String,
+    session_id: String,
     watching: Option<String>,
+    /// It shows the preview of the thread it watches.
+    preview: bool,
     out: mpsc::Sender<Arc<str>>,
+}
+
+impl Page {
+    fn say(&self, event: &LiveEvent) {
+        let text: Arc<str> = serde_json::to_string(event).expect("event").into();
+        let _ = self.out.try_send(text);
+    }
 }
 
 struct Pending {
@@ -112,6 +123,8 @@ struct Inner {
     serial: AtomicU64,
     runners: Mutex<HashMap<String, Arc<Connection>>>,
     pages: Mutex<HashMap<u64, Page>>,
+    /// By thread.
+    previews: Mutex<HashMap<String, preview::Preview>>,
     feeds: Mutex<HashMap<String, feed::Feed>>,
     /// Keep a thread's changes in the order its pages hear of them.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -137,6 +150,7 @@ impl Hub {
             serial: AtomicU64::new(1),
             runners: Mutex::default(),
             pages: Mutex::default(),
+            previews: Mutex::default(),
             feeds: Mutex::default(),
             locks: Mutex::default(),
             confirmed: Mutex::default(),
@@ -297,9 +311,15 @@ impl Hub {
 
     /// Sends an event to the owner's pages, or only to those that show `thread`.
     fn tell(&self, owner_id: &str, thread: Option<&str>, event: &LiveEvent) {
+        self.tell_pages(event, |page| {
+            page.owner_id == owner_id && (thread.is_none() || page.watching.as_deref() == thread)
+        });
+    }
+
+    fn tell_pages(&self, event: &LiveEvent, of: impl Fn(&Page) -> bool) {
         let mut text: Option<Arc<str>> = None;
         self.0.pages.lock().expect("pages").retain(|_, page| {
-            if page.owner_id != owner_id || thread.is_some() && page.watching.as_deref() != thread {
+            if !of(page) {
                 return true;
             }
             let text = text
@@ -497,10 +517,35 @@ fn plain_code(code: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn hub() -> Hub {
+    /// A page that shows the thread `t`; its session is named like its number.
+    pub fn page(hub: &Hub, serial: u64, owner_id: &str) -> mpsc::Receiver<Arc<str>> {
+        let (out, inbox) = mpsc::channel(8);
+        let page = Page {
+            owner_id: owner_id.into(),
+            session_id: serial.to_string(),
+            watching: Some("t".into()),
+            preview: false,
+            out,
+        };
+        hub.0.pages.lock().unwrap().insert(serial, page);
+        inbox
+    }
+
+    pub(in crate::agent::pc) fn connection(
+        hub: &Hub,
+        runner_id: &str,
+        owner_id: &str,
+    ) -> (Arc<Connection>, mpsc::UnboundedReceiver<ToRunner>) {
+        hub.register(&link::RunnerAccess {
+            runner_id: runner_id.into(),
+            owner_id: owner_id.into(),
+        })
+    }
+
+    pub fn hub() -> Hub {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let devices = std::env::temp_dir().join("dar-no-devices.json");
         Hub::new(
@@ -552,7 +597,9 @@ mod tests {
                 id,
                 Page {
                     owner_id: owner.into(),
+                    session_id: String::new(),
                     watching: watching.map(str::to_owned),
+                    preview: false,
                     out,
                 },
             );

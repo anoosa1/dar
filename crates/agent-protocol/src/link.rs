@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Ask, Attachment, Context, Entry, Outcome, Permission, Queued, Reply, Settings, ThreadState,
-    ThreadStatus, Workspace,
+    Ask, Attachment, Context, Entry, Outcome, Permission, PreviewAct, PreviewEvent, Queued, Reply,
+    Settings, ThreadState, ThreadStatus, Workspace,
 };
 
 /// What a runner says about itself.
@@ -22,6 +22,8 @@ pub struct RunnerInfo {
     /// The most an agent may do here, whatever Dar asks for.
     pub highest: Permission,
     pub terminal: bool,
+    /// A browser is there for previews, and its owner allows them.
+    pub preview: bool,
     pub providers: Vec<ProviderInfo>,
 }
 
@@ -149,6 +151,11 @@ pub enum FromRunner {
         thread_id: String,
         ask: Ask,
     },
+    /// Only the pages that look at a thread's preview hear it.
+    Preview {
+        thread_id: String,
+        event: PreviewEvent,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -184,6 +191,10 @@ pub enum ToRunner {
         result: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<Failure>,
+    },
+    Preview {
+        thread_id: String,
+        act: PreviewAct,
     },
 }
 
@@ -283,6 +294,17 @@ pub enum Request {
         thread_id: String,
         #[serde(default)]
         tab_id: Option<String>,
+    },
+    /// Opens a page in the thread's preview. Without one it answers how the preview is, and
+    /// null when nothing is open. The rest goes through `ToRunner::Preview`.
+    PreviewOpen {
+        place: Place,
+        #[serde(default)]
+        url: Option<String>,
+    },
+    /// Local web servers started in the thread's folder.
+    PreviewServers {
+        place: Place,
     },
 }
 
@@ -397,6 +419,10 @@ pub enum LiveEvent {
     RunnerRemoved {
         id: String,
     },
+    Preview {
+        thread_id: String,
+        event: PreviewEvent,
+    },
 }
 
 /// What a page says on the same connection.
@@ -407,7 +433,13 @@ pub enum LiveEvent {
     rename_all_fields = "camelCase"
 )]
 pub enum LiveRequest {
-    Watch { thread_id: Option<String> },
+    Watch {
+        thread_id: Option<String>,
+    },
+    /// In the preview of the watched thread.
+    Preview {
+        act: PreviewAct,
+    },
 }
 
 /// `POST /api/v1/agent/pairing`, from a runner without an account yet.

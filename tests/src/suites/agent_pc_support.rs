@@ -21,11 +21,15 @@ pub struct Pc {
     pub home: PathBuf,
     pub work: PathBuf,
     service: Option<Child>,
+    web: Option<Child>,
 }
 
 impl Drop for Pc {
     fn drop(&mut self) {
         self.stop();
+        if let Some(web) = self.web.take() {
+            terminate(web, Duration::from_secs(1));
+        }
     }
 }
 
@@ -46,6 +50,7 @@ impl Pc {
             home,
             work,
             service: None,
+            web: None,
         };
         fs::write(pc.work.join("read.me"), "one\n")?;
         pc.git(&["init", "-q", "-b", "main"])?;
@@ -146,6 +151,25 @@ impl Pc {
             .spawn()?;
         self.service = Some(service);
         Ok(())
+    }
+
+    /// A web server in the project's folder; answers its port.
+    pub fn serve(&mut self) -> Result<u16> {
+        let script = fixture_command(&self.home.join("bin"), "pc-web", &[])?;
+        let mut web = self
+            .command(script)?
+            .current_dir(&self.work)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut line = String::new();
+        BufReader::new(web.stdout.take().context("output")?).read_line(&mut line)?;
+        self.web = Some(web);
+        Ok(line.trim().parse()?)
+    }
+
+    /// What was ordered on the page of `serve`.
+    pub fn orders(&self) -> String {
+        fs::read_to_string(self.home.join("orders")).unwrap_or_default()
     }
 
     pub fn stop(&mut self) {
@@ -369,6 +393,33 @@ pub async fn as_program(base: &str, path: &str, token: &str) -> Result<u16> {
         .send()
         .await?;
     Ok(response.status().as_u16())
+}
+
+/// A shop with one form: what is ordered is shown, and written down.
+pub fn web_fixture() -> ExitCode {
+    let orders = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("orders");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    println!("{}", listener.local_addr().expect("address").port());
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let mut line = String::new();
+        if BufReader::new(&stream).read_line(&mut line).is_err() {
+            continue;
+        }
+        let path = line.split(' ').nth(1).unwrap_or_default();
+        if let Some(name) = path.strip_prefix("/order/") {
+            let mut known = fs::read_to_string(&orders).unwrap_or_default();
+            known.push_str(&format!("{name}\n"));
+            fs::write(&orders, known).expect("orders");
+        }
+        let body = include_str!("agent_pc_shop.html");
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 /// Claude Code as the runner sees it. The first word of a message says what the turn does.
