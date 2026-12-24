@@ -15,6 +15,7 @@ use dar_agent_protocol::{
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::acp::Acp;
 use crate::claude::{self, Claude, Launch};
 use crate::codex::Codex;
 use crate::dialect::{Dialect, Event, Image, Out, Say, one_line};
@@ -560,7 +561,7 @@ impl Actor {
         if let Some(agent) = &self.agent {
             let same = agent.provider == provider
                 && agent.work == work
-                && (provider == Provider::Codex || claude::same_launch(&agent.settings, settings));
+                && (provider != Provider::Claude || claude::same_launch(&agent.settings, settings));
             if same {
                 return Ok(());
             }
@@ -592,6 +593,10 @@ impl Actor {
             Provider::Codex => (
                 vec!["app-server".into()],
                 Box::new(Codex::new(work, settings, session.as_deref(), &git)),
+            ),
+            Provider::Antigravity => (
+                vec!["acp".into()],
+                Box::new(Acp::new(work, settings, session.as_deref())),
             ),
         };
         let program = Program::start(&path, &args, work, &self.host.git.environment)

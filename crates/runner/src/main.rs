@@ -1,5 +1,6 @@
 //! `dar-runner`: lets the user's Dar run coding agents on this PC.
 
+mod acp;
 mod claude;
 mod codex;
 mod dialect;

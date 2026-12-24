@@ -1,6 +1,6 @@
 //! The user's PCs: the settings section, connecting one, and the password sheet.
 
-use dar_agent_protocol::{ProviderInfo, Request, Runner};
+use dar_agent_protocol::{Provider, ProviderInfo, Request, Runner};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::Deserialize;
@@ -217,7 +217,7 @@ pub fn PcSettings(pcs: Pcs, on_code: Callback<String>) -> impl IntoView {
                 <h3>{move || if ids.with(Vec::is_empty) { "Connect your PC" } else { "Connect another PC" }}</h3>
                 <AddPc on_code=on_code/>
             </section>
-            <p class="muted small">"Agents work as you in the folders of a PC, with your own Claude Code and Codex. What a PC allows is set on the PC itself, in ~/.config/dar-runner/policy.json."</p>
+            <p class="muted small">"Agents work as you in the folders of a PC, with your own Claude Code, Codex and Antigravity. What a PC allows is set on the PC itself, in ~/.config/dar-runner/policy.json."</p>
         </div>
     }
 }
@@ -276,10 +276,9 @@ fn PcCard(pcs: Pcs, id: String) -> impl IntoView {
             let id = id.get_value();
             let answer = pcs.ask_runner::<Value>(&id, Request::Limits {}).await;
             done(answer.map(|answer| {
-                let names = [("claude", "Claude Code"), ("codex", "Codex")];
-                let found = names.into_iter().filter_map(|(key, name)| {
-                    let value = answer.get(key).filter(|v| !v.is_null())?;
-                    Some((name, serde_json::from_value(value.clone()).ok()?))
+                let found = Provider::ALL.into_iter().filter_map(|provider| {
+                    let value = answer.get(provider.id()).filter(|v| !v.is_null())?;
+                    Some((provider.name(), serde_json::from_value(value.clone()).ok()?))
                 });
                 limits.try_set(Some(found.collect()));
             }));

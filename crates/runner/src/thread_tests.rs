@@ -279,3 +279,108 @@ fn entries_stay_within_their_limit() {
     };
     assert!(*truncated && output.ends_with("end"));
 }
+
+/// A conversation with an agent of this PC, which costs usage. Approvals are allowed once.
+/// `DAR_LIVE_MODEL=codex-model DAR_LIVE_SAY='first|second' cargo test -p dar-runner live -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "talks to a real agent"]
+async fn live() {
+    let mut setup = setup();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let dir = tempfile::tempdir_in(home.join(".cache")).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("read.me"), "one\n").unwrap();
+    let environment: Arc<BTreeMap<OsString, OsString>> = Arc::new(std::env::vars_os().collect());
+    let paths = Paths {
+        config: dir.path().join("config"),
+        state: dir.path().join("state"),
+        home,
+    };
+    let account = Account {
+        server: "http://localhost:1".into(),
+        token: String::new(),
+        runner_id: String::new(),
+        account: String::new(),
+    };
+    let providers = Providers::new(environment.clone(), work.clone());
+    setup.host = Arc::new(Host::new(paths, account, Git { environment }, providers));
+    setup.work = work;
+    for provider in setup.host.providers.detect().await {
+        println!("{provider:#?}");
+    }
+    println!("{:#}", setup.host.providers.limits().await);
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let model = var("DAR_LIVE_MODEL");
+    if model.is_empty() {
+        return;
+    }
+    let provider = Provider::of(&model);
+    let commands = setup.host.providers.commands(provider, &setup.work).await;
+    println!("{}", head(&commands.unwrap().to_string(), 600));
+    let permission = serde_json::from_value(var("DAR_LIVE_PERMISSION").into()).unwrap_or_default();
+    let mut session = None;
+    for (n, content) in var("DAR_LIVE_SAY").split('|').enumerate() {
+        let message = Message {
+            thread_id: THREAD.into(),
+            id: message_id(n as u32 + 1),
+            folder: setup.work.to_string_lossy().into_owned(),
+            content: content.into(),
+            settings: Settings {
+                model: model.clone(),
+                effort: Some("low".into()),
+                permission,
+                plan: !var("DAR_LIVE_PLAN").is_empty(),
+            },
+            attachments: Vec::new(),
+            workspace: Workspace::default(),
+            session: session.clone(),
+            missed: String::new(),
+        };
+        setup.order(Order::Send(Box::new(message)));
+        'turn: loop {
+            let wait = tokio::time::timeout(Duration::from_secs(180), async {
+                loop {
+                    let updates = setup.host.outbox.take();
+                    if !updates.is_empty() {
+                        return updates;
+                    }
+                    setup.host.outbox.more.notified().await;
+                }
+            });
+            for Update { change, .. } in wait.await.expect("the agent says something") {
+                match change {
+                    ThreadChange::Entry(entry) => {
+                        if entry.status != EntryStatus::Running {
+                            println!("{:?} {:#?}", entry.status, entry.body);
+                        }
+                        if entry.status == EntryStatus::Waiting {
+                            let reply = match &entry.body {
+                                Body::Question { questions, .. } => Reply::Answer {
+                                    answers: questions
+                                        .iter()
+                                        .map(|q| (q.id.clone(), vec!["You choose".to_owned()]))
+                                        .collect(),
+                                },
+                                _ => Reply::Decide {
+                                    decision: dar_agent_protocol::Decision::Once,
+                                    message: String::new(),
+                                },
+                            };
+                            setup.order(Order::Reply(entry.id, reply));
+                        }
+                    }
+                    ThreadChange::State(state) if state.status == ThreadStatus::Idle => {
+                        println!("{state:#?}");
+                        session = state.sessions.get(provider.id()).cloned();
+                        break 'turn;
+                    }
+                    ThreadChange::State(_) => {}
+                }
+            }
+        }
+        if !var("DAR_LIVE_AGAIN").is_empty() {
+            setup.host.threads.forget(THREAD);
+        }
+    }
+}

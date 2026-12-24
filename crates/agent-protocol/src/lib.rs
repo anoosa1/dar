@@ -63,27 +63,32 @@ impl Permission {
     }
 }
 
-/// The program that runs a model. Claude Code's models are `claude/<alias>`.
+/// The program that runs a model. Models are `claude/<alias>`, `antigravity/<name>`, or Codex's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Provider {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Provider {
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Antigravity];
+
     pub fn of(model: &str) -> Self {
-        if model.starts_with("claude/") {
-            Self::Claude
-        } else {
-            Self::Codex
-        }
+        let named = |p: &Self| model.split_once('/').is_some_and(|(id, _)| id == p.id());
+        Self::ALL.into_iter().find(named).unwrap_or(Self::Codex)
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
     }
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -91,6 +96,15 @@ impl Provider {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    /// The command that starts it.
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy",
+            _ => self.id(),
         }
     }
 }

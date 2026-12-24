@@ -258,10 +258,8 @@ async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<Value
         }
         Request::Limits {} => Ok(host.providers.limits().await),
         Request::Commands { place, provider } => {
-            let provider = match provider.as_str() {
-                "claude" => Provider::Claude,
-                "codex" => Provider::Codex,
-                _ => return fail("invalidInput", "This agent is not known."),
+            let Some(provider) = Provider::from_id(&provider) else {
+                return fail("invalidInput", "This agent is not known.");
             };
             host.providers.commands(provider, &work(&place)?).await
         }

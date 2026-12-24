@@ -1,7 +1,7 @@
 # Agents on your PCs (`dar-runner`)
 
-Dar's Agent can work in the real folders of your PCs. `dar-runner` runs there as you, starts your own Claude Code
-or Codex with your sign-in, tools and settings, and connects to Dar. Dar keeps the conversation; the PC keeps the code.
+Dar's Agent can work in the real folders of your PCs. `dar-runner` runs there as you, starts your own Claude Code,
+Codex or Antigravity with your sign-in, tools and settings, and connects to Dar. Dar keeps the conversation; the PC keeps the code.
 Threads on the server's isolated copies ([Claude Code](claude-code.md), [Codex](codex.md)) work as before.
 
 ## Connect a PC
@@ -11,7 +11,7 @@ Threads on the server's isolated copies ([Claude Code](claude-code.md), [Codex](
 3. In Agent, add a project **On a PC** and choose its folder.
 
 `dar-runner status` shows the connection, the agents it found and the limits. Sign in to an agent with its own command
-(`claude`, `codex login`) in a terminal. `dar-runner disconnect` forgets the server; remove the PC in Agent settings too.
+(`claude`, `codex login`, `agy login`) in a terminal. `dar-runner disconnect` forgets the server; remove the PC in Agent settings too.
 A new version replaces the runner when the service restarts, which ends running turns.
 
 ## What may happen on a PC
@@ -26,12 +26,14 @@ A new version replaces the runner when the service restarts, which ends running 
 - Permission modes: **Supervised** asks before every edit and command, **Auto-accept edits** before commands,
   **Auto in workspace** (the default) works freely in the thread's folder and asks for anything outside it, **Full access**
   never asks. Auto in workspace uses the agents' own sandboxes; for Claude Code the package brings bubblewrap and socat.
+  Antigravity's sandbox does not start on NixOS, so there this mode edits freely and asks before each new command.
 - The PC opens the connection, so it needs no open port. Dar stores only a digest of its token.
 
 ## How it works
 
 - `crates/agent-protocol`: the types that the module, runtime, runner and client share.
-- `crates/runner`: one actor per thread (`thread.rs`), one `Dialect` per agent (`claude.rs`, `codex.rs`), Git, files and
+- `crates/runner`: one actor per thread (`thread.rs`), one `Dialect` per agent (`claude.rs`, `codex.rs`,
+  `acp.rs` for the Agent Client Protocol), Git, files and
   terminals. Agents run while a thread works and some minutes after.
 - `crates/runtime/src/agent/pc/`: connections of runners (`WS /api/v1/agent/runner`) and pages (`WS /api/v1/agent/live`).
 - `crates/module/src/agent_pc.rs`: tables `agent_runners`, `agent_pc_threads`, `agent_entries`.
@@ -51,6 +53,8 @@ works in the same place, asks before every change, and its first message carries
 
 With notifications on, each browser also gives Dar its Web Push address (`push.rs`, one private file beside Dar's other
 keys). Dar sends an encrypted message there when a thread needs the user or ends, until that browser signs out.
+
+To talk to a real agent of this PC without Dar, see the ignored test `live` in `thread_tests.rs`.
 
 Tests: `cargo test -p dar-runner -p dar-agent-protocol`, `cargo test --lib -p dar-module` and
 `cargo xtask verify --only agent-pc`, which connects the real runner with a stand-in for Claude Code, through the API

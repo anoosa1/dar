@@ -29,7 +29,7 @@ use crate::agent::surfaces::{
     SurfaceKind, scripts_patch,
 };
 use crate::agent::terminal::{MultiTerminalDrawer, ScriptLaunch};
-use dar_agent_protocol::{ChangeScope, PC_SOURCE, ThreadStatus};
+use dar_agent_protocol::{ChangeScope, PC_SOURCE, Provider, ThreadStatus};
 
 use crate::api::{self, BrowserSession, Req, RequestError};
 use crate::dates::{local_date_time, local_time};
@@ -55,19 +55,13 @@ const AGENT_ATTACHMENT_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const AGENT_MESSAGE_MAX_BYTES: usize = 16384;
 
 fn provider_of(model: &str) -> &'static str {
-    if model.starts_with("claude/") {
-        "claude"
-    } else {
-        "codex"
-    }
+    Provider::of(model).id()
 }
 
 fn provider_display_name(provider: &str) -> &'static str {
-    if provider == "claude" {
-        "Claude Code"
-    } else {
-        "Codex"
-    }
+    Provider::from_id(provider)
+        .unwrap_or(Provider::Codex)
+        .name()
 }
 
 pub(super) fn provider_name(model: &str) -> &'static str {
@@ -1623,13 +1617,13 @@ pub(super) fn ModelPicker(
         models.with(|all| all.iter().find(|m| m.id == current).cloned())
     });
 
-    let grouped = Memo::new(move |_| {
+    let providers = Memo::new(move |_| {
         models.with(|all| {
-            let set: HashSet<&str> = all
-                .iter()
-                .map(|m| m.provider.as_deref().unwrap_or("codex"))
-                .collect();
-            set.len() > 1
+            let has = |p: &Provider| {
+                all.iter()
+                    .any(|m| m.provider.as_deref().unwrap_or("codex") == p.id())
+            };
+            Provider::ALL.into_iter().filter(has).collect::<Vec<_>>()
         })
     });
 
@@ -1777,7 +1771,7 @@ pub(super) fn ModelPicker(
             {move || open.get().then(|| {
                 let many = models.with(|m| m.len() > 6);
                 let items = shown.get();
-                let is_grouped = grouped.get();
+                let is_grouped = providers.with(|p| p.len() > 1);
                 let current_val = value.get();
                 let cur_active = active.get();
                 let activedesc = items.get(cur_active).map(|_| format!("agent-model-{cur_active}"));
@@ -1788,7 +1782,7 @@ pub(super) fn ModelPicker(
                     <div node_ref=popover class="agent-model-popover" role="dialog" aria-label="Model and reasoning" on:keydown=on_keydown>
                         {is_grouped.then(|| view! {
                             <div class="agent-model-tabs" role="tablist" aria-label="Providers">
-                                {[("all", "All"), ("codex", "Codex"), ("claude", "Claude Code")].into_iter().map(|(k, lbl)| view! {
+                                {std::iter::once(("all", "All")).chain(providers.get().into_iter().map(|p| (p.id(), p.name()))).map(|(k, lbl)| view! {
                                     <button type="button" role="tab" aria-selected=move || (provider_tab.get() == k).to_string()
                                         on:click=move |_| { provider_tab.set(k); active.set(0); }>{lbl}</button>
                                 }).collect_view()}
