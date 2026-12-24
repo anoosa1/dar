@@ -2,7 +2,7 @@
 //! arrives changes one view and nothing around it.
 
 use dar_agent_protocol::{
-    Body, Change, Decision, Entry, EntryStatus, FileEdit, Outcome, TodoState,
+    Body, Change, Decision, Entry, EntryStatus, FileEdit, Outcome, Queued, TodoState,
 };
 use leptos::html;
 use leptos::prelude::*;
@@ -10,7 +10,7 @@ use leptos::task::spawn_local;
 use serde_json::{Value, json};
 
 use super::store::{Kind, Pcs, Row};
-use crate::agent::workspace::{duration, iso_string, tokens, write_clipboard};
+use crate::agent::workspace::{AgentThread, duration, iso_string, tokens, write_clipboard};
 use crate::dates::local_time;
 use crate::git::diff::{Diff, DiffStat};
 use crate::icons::Icon;
@@ -26,7 +26,10 @@ pub struct Conversation {
     pub agent: Memo<String>,
     pub active: Memo<bool>,
     /// Shows what a turn changed.
-    pub review: Callback<String>,
+    pub review: Option<Callback<String>>,
+    /// The entry that find is at.
+    pub found: RwSignal<Option<String>>,
+    pub forked: Callback<AgentThread>,
     /// Leaves plan mode and carries out the last plan.
     pub carry_out: Callback<()>,
 }
@@ -211,7 +214,7 @@ fn Message(row: Row) -> impl IntoView {
     }
 }
 
-fn text_of(entry: &Entry) -> String {
+pub fn text_of(entry: &Entry) -> String {
     match &entry.body {
         Body::User { text, .. }
         | Body::Text { text }
@@ -232,7 +235,14 @@ fn status(entry: RwSignal<Entry>) -> Memo<EntryStatus> {
 
 /// Copy and the time, under a message.
 #[component]
-fn Meta(at: f64, text: Callback<(), String>, label: &'static str) -> impl IntoView {
+fn Meta(
+    at: f64,
+    text: Callback<(), String>,
+    label: &'static str,
+    /// More buttons.
+    #[prop(optional)]
+    children: Option<Children>,
+) -> impl IntoView {
     let copied = RwSignal::new(false);
     let time = local_time(at, &[("hour", "numeric"), ("minute", "2-digit")]);
     let copy = move |_| {
@@ -251,7 +261,121 @@ fn Meta(at: f64, text: Callback<(), String>, label: &'static str) -> impl IntoVi
             <button type="button" class="icon-button" aria-label=label title="Copy" on:click=copy>
                 {move || view! { <Icon name=if copied.get() { "check" } else { "copy" }/> }}
             </button>
+            {children.map(|c| c())}
         </div>
+    }
+}
+
+/// Marks the entry that find is at.
+fn is_found(entry: RwSignal<Entry>) -> Memo<Option<&'static str>> {
+    let thread = expect_context::<Conversation>();
+    let id = entry.with_untracked(|e| e.id.clone());
+    Memo::new(move |_| {
+        thread
+            .found
+            .with(|f| f.as_ref() == Some(&id))
+            .then_some("true")
+    })
+}
+
+/// Changes an earlier message: everything after it goes, and the agent answers the new one.
+#[component]
+fn EditMessage(entry: RwSignal<Entry>, on_close: Callback<()>) -> impl IntoView {
+    let thread = expect_context::<Conversation>();
+    let old = entry.get_untracked();
+    let draft = RwSignal::new(text_of(&old));
+    let undo = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(String::new());
+    // Files can go back when their state before this message was saved and something changed.
+    let changed = thread.pcs.rows.with_untracked(|rows| {
+        let mut saved = false;
+        let mut files = 0;
+        for row in rows.iter().filter(|r| r.kind == Kind::Turn) {
+            row.entry.with_untracked(|e| {
+                if let Body::Turn { changed, .. } = &e.body
+                    && e.sequence > old.sequence
+                {
+                    saved |= e.turn_id == old.id && changed.checkpoint;
+                    files += changed.files;
+                }
+            });
+        }
+        saved && files > 0
+    });
+    let next_id = crate::random_uuid();
+    let id = StoredValue::new(old.id.clone());
+    let attachments = match old.body {
+        Body::User { attachments, .. } => attachments,
+        _ => Vec::new(),
+    };
+    let send = Callback::new(move |()| {
+        let content = draft.get_untracked().trim().to_owned();
+        if content.is_empty() || busy.get_untracked() {
+            return;
+        }
+        let message = Queued {
+            id: next_id.clone(),
+            content,
+            settings: thread.pcs.state.with_untracked(|s| s.settings.clone()),
+            attachments: attachments.clone(),
+        };
+        busy.set(true);
+        error.set(String::new());
+        spawn_local(async move {
+            let old = id.get_value();
+            let answer = async {
+                if undo.get_untracked() {
+                    let params = json!({ "turnId": old });
+                    thread.pcs.ask_thread::<Value>("restore", params).await?;
+                }
+                thread.pcs.replace(&old, message).await
+            };
+            // On success this message is gone, and this form with it.
+            if let Err(e) = answer.await {
+                busy.try_set(false);
+                if e.code != "cancelled" {
+                    error.try_set(e.message);
+                }
+            }
+        });
+    });
+    let field = NodeRef::<html::Textarea>::new();
+    Effect::new(move |_| {
+        if let Some(field) = field.get() {
+            let _ = field.focus();
+        }
+    });
+    view! {
+        <form class="pc-edit" aria-label="Edit message" on:submit=move |e| { e.prevent_default(); send.run(()); }>
+            <textarea node_ref=field aria-label="Message" prop:value=draft disabled=busy
+                rows=draft.with_untracked(|d| d.lines().count().clamp(2, 12)).to_string()
+                on:input=move |e| draft.set(event_target_value(&e))
+                on:keydown=move |e| {
+                    if e.key() == "Escape" {
+                        e.prevent_default();
+                        e.stop_propagation();
+                        on_close.run(());
+                    } else if e.key() == "Enter" && (e.ctrl_key() || e.meta_key()) {
+                        e.prevent_default();
+                        send.run(());
+                    }
+                }/>
+            {changed.then(|| view! {
+                <label class="pc-check">
+                    <input type="checkbox" prop:checked=undo disabled=busy on:change=move |e| undo.set(event_target_checked(&e))/>
+                    "Also put the files back to how they were before this message"
+                </label>
+            })}
+            {move || { let e = error.get(); (!e.is_empty()).then(|| view! { <p class="error" role="alert">{e}</p> }) }}
+            <footer>
+                <span>"Everything after this message is removed."</span>
+                <button type="button" class="secondary-button" disabled=busy on:click=move |_| on_close.run(())>"Cancel"</button>
+                <button class="primary-button" disabled=move || busy.get() || thread.active.get() || draft.with(|d| d.trim().is_empty())>
+                    {move || if busy.get() { "Sending\u{2026}" } else { "Send" }}
+                </button>
+            </footer>
+        </form>
     }
 }
 
@@ -259,6 +383,8 @@ fn Meta(at: f64, text: Callback<(), String>, label: &'static str) -> impl IntoVi
 fn User(entry: RwSignal<Entry>) -> impl IntoView {
     let thread = expect_context::<Conversation>();
     let text = text(entry);
+    let editing = RwSignal::new(false);
+    let found = is_found(entry);
     let id = entry.with_untracked(|e| e.id.clone());
     let sending = Memo::new(move |_| {
         thread
@@ -304,9 +430,15 @@ fn User(entry: RwSignal<Entry>) -> impl IntoView {
         })
     };
     let steered = move || entry.with(|e| matches!(&e.body, Body::User { steered: true, .. }));
+    // A message in the middle of a turn has no state to go back to.
+    let fixed = entry.with_untracked(|e| matches!(&e.body, Body::User { steered: true, .. }));
     view! {
-        <article class="agent-message agent-message-user">
-            {move || (!text.with(String::is_empty)).then(|| view! { <div class="agent-message-body"><p>{text.get()}</p></div> })}
+        <article class="agent-message agent-message-user" data-match=found data-entry=entry.with_untracked(|e| e.id.clone())>
+            {move || if editing.get() {
+                Some(view! { <EditMessage entry=entry on_close=Callback::new(move |()| editing.set(false))/> }.into_any())
+            } else {
+                (!text.with(String::is_empty)).then(|| view! { <div class="agent-message-body"><p>{text.get()}</p></div> }.into_any())
+            }}
             {attached}
             {move || if sending.get() {
                 Some("Sending\u{2026}")
@@ -315,7 +447,12 @@ fn User(entry: RwSignal<Entry>) -> impl IntoView {
             } else {
                 None
             }.map(|label| view! { <small class="agent-saved-label">{label}</small> })}
-            <Meta at=entry.with_untracked(|e| e.created_at) text=Callback::new(move |()| text.get_untracked()) label="Copy message"/>
+            <Meta at=entry.with_untracked(|e| e.created_at) text=Callback::new(move |()| text.get_untracked()) label="Copy message">
+                {(!fixed).then(|| view! {
+                    <button type="button" class="icon-button" aria-label="Edit message" title="Edit and send again"
+                        disabled=move || thread.active.get() || editing.get() on:click=move |_| editing.set(true)><Icon name="pencil"/></button>
+                })}
+            </Meta>
         </article>
     }
 }
@@ -323,8 +460,9 @@ fn User(entry: RwSignal<Entry>) -> impl IntoView {
 #[component]
 fn Text(entry: RwSignal<Entry>) -> impl IntoView {
     let text = text(entry);
+    let found = is_found(entry);
     view! {
-        <article class="agent-message agent-message-assistant">
+        <article class="agent-message agent-message-assistant" data-match=found data-entry=entry.with_untracked(|e| e.id.clone())>
             <div class="agent-message-body">{move || view! { <Markdown source=text.get()/> }}</div>
         </article>
     }
@@ -696,7 +834,7 @@ fn Plan(entry: RwSignal<Entry>) -> impl IntoView {
             })
     });
     view! {
-        <section class="pc-plan" aria-label="Plan">
+        <section class="pc-plan" aria-label="Plan" data-entry=entry.with_untracked(|e| e.id.clone())>
             <header><Icon name="list"/><strong>"Plan"</strong></header>
             <div class="agent-message">{move || view! { <Markdown source=text.get()/> }}</div>
             {move || ready.get().then(|| view! {
@@ -717,6 +855,19 @@ fn Turn(entry: RwSignal<Entry>) -> impl IntoView {
     let busy = RwSignal::new(false);
     let result: RwSignal<std::result::Result<String, String>> = RwSignal::new(Ok(String::new()));
     let turn_id = StoredValue::new(entry.with_untracked(|e| e.turn_id.clone()));
+    let sequence = entry.with_untracked(|e| e.sequence);
+    let fork = move |_| {
+        busy.set(true);
+        spawn_local(async move {
+            match thread.pcs.fork::<AgentThread>(sequence).await {
+                Ok(row) => thread.forked.run(row),
+                Err(e) => {
+                    result.try_set(Err(e.message));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
     let undo = move |_| {
         busy.set(true);
         spawn_local(async move {
@@ -764,7 +915,7 @@ fn Turn(entry: RwSignal<Entry>) -> impl IntoView {
             view! {
                 <span>{format!("\u{b7} {} {files}", changed.files)}</span>
                 <DiffStat added=changed.added as usize removed=changed.removed as usize/>
-                <button type="button" class="text-button" on:click=move |_| thread.review.run(turn_id.get_value())>"Review"</button>
+                {thread.review.map(|review| view! { <button type="button" class="text-button" on:click=move |_| review.run(turn_id.get_value())>"Review"</button> })}
                 {changed.checkpoint.then(|| view! {
                     <button type="button" class="text-button" disabled=move || thread.active.get() || busy.get()
                         on:click=move |_| asking.set(true)>"Undo"</button>
@@ -789,7 +940,9 @@ fn Turn(entry: RwSignal<Entry>) -> impl IntoView {
         });
         view! {
             <div class="pc-turn">
-                <div class="pc-turn-line"><span>{words}</span>{usage}{changes}<Meta at=e.created_at text=answer label="Copy response"/></div>
+                <div class="pc-turn-line"><span>{words}</span>{usage}{changes}<Meta at=e.created_at text=answer label="Copy response">
+                    <button type="button" class="icon-button" aria-label="Fork from here" title="Go on from here in a new thread" disabled=busy on:click=fork><Icon name="branch"/></button>
+                </Meta></div>
                 {(!error.is_empty()).then(|| view! { <p class="error">{error.clone()}</p> })}
                 {move || asking.get().then(|| view! {
                     <div class="pc-confirm" role="group" aria-label="Undo this turn">

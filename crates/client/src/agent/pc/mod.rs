@@ -4,15 +4,20 @@
 mod ask;
 mod composer;
 mod entries;
+mod export;
+mod find;
 mod project;
 mod review;
 mod runners;
+mod side;
 mod store;
 mod thread;
 
 pub use composer::{AgentCommand, Habits};
+pub use export::markdown;
 pub use project::{PcFolder, PcFolderPicker, source};
 pub use review::{PcReview, WorkTree};
 pub use runners::{AddPc, PairSheet, PasswordSheet, PcSettings};
+pub use side::SideChats;
 pub use store::{Heard, Pcs};
 pub use thread::{PcDetails, PcDraft, PcThread};

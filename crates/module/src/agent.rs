@@ -793,9 +793,10 @@ pub fn agent_operation(
                     if let Some(r) = runs.first() {
                         v["runStatus"] = json!(r.status);
                     }
-                    if let Some((status, waiting)) = crate::agent_pc::list_status(ctx, &t.id) {
-                        v["runStatus"] = json!(status);
-                        v["waiting"] = json!(waiting);
+                    if let Some(status) = crate::agent_pc::list_status(ctx, &t.id) {
+                        v["runStatus"] = json!(status.run_status);
+                        v["waiting"] = json!(status.waiting);
+                        v["sideOf"] = json!(status.side_of);
                     }
                     v
                 })
@@ -997,16 +998,26 @@ pub fn agent_operation(
         }
         "forkThread" => {
             // Copies messages up to a sequence into a new thread. Its first run starts a new provider thread.
-            keys(p, &["threadId", "id", "sequence"])?;
+            // With `side`, a side chat starts instead, which knows everything said so far.
+            keys(p, &["threadId", "id", "sequence", "side"])?;
             let fork_id = id(p.get("id"))?;
-            let Some(sequence) = p.get("sequence").and_then(Value::as_f64).filter(|s| {
-                s.fract() == 0.0
-                    && if is_pc(ctx, &current) {
-                        (1.0..=4_294_967_295.0).contains(s)
-                    } else {
-                        *s >= 2.0 && *s <= current.revision as f64
-                    }
-            }) else {
+            let side = p.get("side") == Some(&json!(true));
+            if side && !is_pc(ctx, &current) {
+                return fail("invalidInput");
+            }
+            let Some(sequence) = p
+                .get("sequence")
+                .and_then(Value::as_f64)
+                .filter(|s| {
+                    s.fract() == 0.0
+                        && if is_pc(ctx, &current) {
+                            (1.0..=4_294_967_295.0).contains(s)
+                        } else {
+                            *s >= 2.0 && *s <= current.revision as f64
+                        }
+                })
+                .or(side.then_some(1.0))
+            else {
                 return fail("invalidInput");
             };
             if let Some(old) = ctx.db.agent_threads().id().find(fork_id.clone()) {
@@ -1029,10 +1040,12 @@ pub fn agent_operation(
             if owner_messages() + copied.len() > MESSAGES {
                 return fail("quotaExceeded");
             }
-            let title: String = format!("Fork: {}", current.title)
-                .chars()
-                .take(60)
-                .collect();
+            let title: String = if side {
+                crate::agent_pc::SIDE_TITLE.into()
+            } else {
+                let title = format!("Fork: {}", current.title);
+                title.chars().take(60).collect()
+            };
             let created = AgentThread {
                 id: fork_id.clone(),
                 owner_id: user_id.into(),
@@ -1043,7 +1056,9 @@ pub fn agent_operation(
                 modified_at: at,
             };
             ctx.db.agent_threads().insert(created.clone());
-            if is_pc(ctx, &current) {
+            if side {
+                crate::agent_pc::side_chat(ctx, &current.id, &created)?;
+            } else if is_pc(ctx, &current) {
                 crate::agent_pc::fork(ctx, &current.id, &created, sequence as u32)?;
             }
             for (index, message) in copied.into_iter().enumerate() {

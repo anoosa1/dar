@@ -10,6 +10,7 @@ pub const SUITE: Suite = Suite {
     name: "agent-pc-browser",
     cases: &[
         case!(a_pc_from_its_code_to_a_commit),
+        case!(a_thread_is_searched_edited_and_forked),
         case!(a_phone_can_do_it_too),
     ],
 };
@@ -289,6 +290,87 @@ async fn a_pc_from_its_code_to_a_commit(t: &Ctx) -> Result<()> {
     turns(&page, 6).await?;
     page.get_by_text("Are you there").last().wait_for().await?;
 
+    let errors = errors.lock().unwrap().clone();
+    ensure!(errors.is_empty(), "errors on the page: {errors:?}");
+    context.close().await?;
+    Ok(())
+}
+
+async fn a_thread_is_searched_edited_and_forked(t: &Ctx) -> Result<()> {
+    let instance = t.fixture().await?;
+    let browser = Browser::shared().await?;
+    let context = browser.new_context_sized(1440, 900).await?;
+    let page = context.new_page().await?;
+    let errors = page.collect_errors(|m| m.contains("Failed to load resource"));
+    let mut pc = Pc::new(t)?;
+    connect(t, &page, &instance.base, &mut pc, "again").await?;
+    send(&page, "What is this project about").await?;
+    turns(&page, 1).await?;
+    send(&page, "edit something").await?;
+    turns(&page, 2).await?;
+    ensure!(pc.work.join("made.txt").exists());
+
+    // A side chat, while the thread stays as it is.
+    page.get_by_role("button", "Open surface").click().await?;
+    page.get_by_role("menuitem", "Side chat").click().await?;
+    let side = page.locator(".pc-side");
+    side.get_by_role("button", "Start a side chat")
+        .click()
+        .await?;
+    side.get_by_label("Message").fill("where is it").await?;
+    side.get_by_role("button", "Send").click().await?;
+    side.locator(".pc-turn").wait_for().await?;
+    side.get_by_text(contains("/work"))
+        .last()
+        .wait_for()
+        .await?;
+    look(t, &page, "desktop-side").await?;
+    ensure!(page.locator(".agent-center .pc-turn").count().await? == 2);
+    // The list shows only the thread it belongs to.
+    let list = page.locator(".agent-thread-list");
+    ensure!(list.get_by_text("where is it").count().await? == 0);
+
+    // Find.
+    let main = page.locator(".agent-center");
+    page.get_by_role("button", "Thread actions").click().await?;
+    page.get_by_role("menuitem", "Find in thread")
+        .click()
+        .await?;
+    page.get_by_label("Find in thread").fill("about").await?;
+    page.get_by_text("2 / 2").wait_for().await?;
+    main.locator("[data-match]").wait_for().await?;
+    look(t, &page, "desktop-find").await?;
+    page.get_by_role("button", "Close find").click().await?;
+
+    // Edit the second message, and take back what it did.
+    let second = main.locator(".agent-message-user").last();
+    second.get_by_role("button", "Edit message").click().await?;
+    let form = page.get_by_role("form", "Edit message");
+    form.get_by_label("Message").fill("only talk").await?;
+    form.get_by_text(contains("Also put the files back"))
+        .click()
+        .await?;
+    look(t, &page, "desktop-edit").await?;
+    form.get_by_role("button", "Send").click().await?;
+    main.get_by_text("only talk").first().wait_for().await?;
+    turns(&page, 2).await?;
+    ensure!(!pc.work.join("made.txt").exists());
+    ensure!(main.get_by_text("edit something").count().await? == 0);
+
+    // Go on from the first answer in another thread.
+    main.locator(".pc-turn")
+        .first()
+        .get_by_role("button", "Fork from here")
+        .click()
+        .await?;
+    page.get_by_role("heading", contains("Fork: "))
+        .wait_for()
+        .await?;
+    main.get_by_text("What is this project about")
+        .first()
+        .wait_for()
+        .await?;
+    ensure!(main.get_by_text("only talk").count().await? == 0);
     let errors = errors.lock().unwrap().clone();
     ensure!(errors.is_empty(), "errors on the page: {errors:?}");
     context.close().await?;

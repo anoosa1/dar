@@ -20,7 +20,7 @@ use crate::agent::pages::{
 };
 use crate::agent::pc::{
     AddPc, AgentCommand, Habits, Heard, PairSheet, PasswordSheet, PcDetails, PcDraft, PcFolder,
-    PcFolderPicker, PcReview, PcThread, Pcs, WorkTree, source,
+    PcFolderPicker, PcReview, PcThread, Pcs, SideChats, WorkTree, markdown as pc_markdown, source,
 };
 use crate::agent::surfaces::{
     AgentScheduleEntry, ContextChip, FilesSurface, PreviewSurface, ProjectScript,
@@ -204,7 +204,7 @@ pub(super) fn focus_prevent_scroll(el: &web_sys::HtmlElement) {
     let _ = el.focus_with_options(&opts);
 }
 
-fn scroll_into_view_block(el: &web_sys::Element, block: web_sys::ScrollLogicalPosition) {
+pub(super) fn scroll_into_view_block(el: &web_sys::Element, block: web_sys::ScrollLogicalPosition) {
     let opts = web_sys::ScrollIntoViewOptions::new();
     opts.set_block(block);
     el.scroll_into_view_with_scroll_into_view_options(&opts);
@@ -225,7 +225,7 @@ pub(super) fn iso_string(ms: f64) -> String {
         .unwrap_or_default()
 }
 
-fn locale_string(ms: f64) -> String {
+pub(super) fn locale_string(ms: f64) -> String {
     let date = js_sys::Date::new(&JsValue::from_f64(ms));
     let Ok(func) = js_sys::Reflect::get(&date, &JsValue::from_str("toLocaleString")) else {
         return iso_string(ms);
@@ -550,6 +550,9 @@ pub struct AgentThread {
     /// The agent waits for the user.
     #[serde(default)]
     pub(super) waiting: bool,
+    /// The thread this one is a side chat of.
+    #[serde(default)]
+    pub(super) side_of: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2913,6 +2916,7 @@ pub(super) fn PromptInput(
     /// Paste any file, not only images.
     #[prop(optional)]
     any_file: bool,
+    #[prop(default = "agent-message")] id: &'static str,
 ) -> impl IntoView {
     let caret = RwSignal::new(0usize);
     let active = RwSignal::new(0usize);
@@ -3216,14 +3220,14 @@ pub(super) fn PromptInput(
                 let has_tid = thread_id.is_some_and(|t| !t.with(String::is_empty));
                 let files_none = files.with(|f| f.as_ref().is_some_and(|(_, r)| r.source == "none"));
                 open.then(|| view! {
-                    <div class="agent-suggestions" role="listbox" id="agent-suggestions" aria-label=heading.clone()>
+                    <div class="agent-suggestions" role="listbox" id=format!("{id}-suggestions") aria-label=heading.clone()>
                         <div class="agent-suggestions-heading">{heading.clone()}</div>
                         {suggestions.iter().enumerate().map(|(index, item)| {
                             let is_act = index == cur_active;
                             let apply = item.apply;
                             let detail = item.detail.clone();
                             view! {
-                                <div id=format!("agent-suggestion-{index}") role="option" aria-selected=is_act.to_string() data-active=is_act.then_some("true")
+                                <div id=format!("{id}-suggestion-{index}") role="option" aria-selected=is_act.to_string() data-active=is_act.then_some("true")
                                     on:pointerdown=move |e| e.prevent_default()
                                     on:pointerenter=move |_| active.set(index)
                                     on:click=move |_| apply.run(())>
@@ -3240,19 +3244,19 @@ pub(super) fn PromptInput(
                     </div>
                 })
             }}
-            <label class="sr-only" for="agent-message">"Message"</label>
-            <textarea id="agent-message" node_ref=input_ref
+            <label class="sr-only" for=id>"Message"</label>
+            <textarea id=id node_ref=input_ref
                 prop:value=move || value.get()
                 disabled=move || disabled.get()
                 placeholder=move || placeholder.get()
                 role="combobox"
                 aria-expanded=move || { let (_, h, _, _) = compute(); (!h.is_empty()).to_string() }
-                aria-controls=move || { let (_, h, _, _) = compute(); (!h.is_empty()).then_some("agent-suggestions") }
+                aria-controls=move || { let (_, h, _, _) = compute(); (!h.is_empty()).then(|| format!("{id}-suggestions")) }
                 aria-autocomplete="list"
                 aria-activedescendant=move || {
                     let (_, h, suggestions, _) = compute();
                     let cur = active.get();
-                    (!h.is_empty() && cur < suggestions.len()).then(|| format!("agent-suggestion-{cur}"))
+                    (!h.is_empty() && cur < suggestions.len()).then(|| format!("{id}-suggestion-{cur}"))
                 }
                 on:input=move |e| {
                     history_index.with_value(|h| *h.borrow_mut() = -1);
@@ -6414,6 +6418,30 @@ fn dispatch_agent_special(thread_id: &str, mode: &str) {
     }
 }
 
+/// Copies a thread's text, or saves it as a file.
+async fn hand_over(text: String, mode: &str, title: &str, error: RwSignal<String>) {
+    if mode == "copy" {
+        if write_clipboard(&text).await.is_err() {
+            error.try_set("The request could not be completed.".into());
+        }
+        return;
+    }
+    let parts = js_sys::Array::of1(&JsValue::from_str(&text));
+    let bag = web_sys::BlobPropertyBag::new();
+    bag.set_type("text/markdown");
+    if let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&parts, &bag)
+        && let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob)
+        && let Ok(link_el) = document().create_element("a")
+        && let Ok(link) = link_el.dyn_into::<web_sys::HtmlAnchorElement>()
+    {
+        link.set_href(&url);
+        link.set_download(&format!("{}.md", sanitize_filename(title)));
+        link.click();
+        crate::sleep(1000).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+    }
+}
+
 fn sanitize_filename(title: &str) -> String {
     let cleaned: String = title
         .chars()
@@ -7343,7 +7371,20 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                 })
             })
             .unwrap_or_else(|| "Project".into());
+        let is_pc = on_pc(&row.project_id);
         spawn_local(async move {
+            if is_pc {
+                match pcs.history(&row.id).await {
+                    Ok(entries) => {
+                        let text = pc_markdown(&row.title, &project_name, &entries);
+                        hand_over(text, mode, &row.title, thread_error).await;
+                    }
+                    Err(e) => {
+                        thread_error.try_set(e.message);
+                    }
+                }
+                return;
+            }
             let mut items: Vec<AgentMessage> = Vec::new();
             let mut before: Option<u64> = None;
             loop {
@@ -7376,29 +7417,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                 }
             }
             let text = markdown_thread(&row, &project_name, &items);
-            if mode == "copy" {
-                if write_clipboard(&text).await.is_err() {
-                    thread_error.try_set("The request could not be completed.".into());
-                }
-            } else {
-                let parts = js_sys::Array::of1(&JsValue::from_str(&text));
-                let bag = web_sys::BlobPropertyBag::new();
-                bag.set_type("text/markdown");
-                if let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&parts, &bag)
-                    && let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob)
-                    && let Ok(link_el) = document().create_element("a")
-                    && let Ok(link) = link_el.dyn_into::<web_sys::HtmlAnchorElement>()
-                {
-                    link.set_href(&url);
-                    link.set_download(&format!("{}.md", sanitize_filename(&row.title)));
-                    link.click();
-                    let url_revoke = url.clone();
-                    spawn_local(async move {
-                        crate::sleep(1000).await;
-                        let _ = web_sys::Url::revoke_object_url(&url_revoke);
-                    });
-                }
-            }
+            hand_over(text, mode, &row.title, thread_error).await;
         });
     });
 
@@ -7844,6 +7863,30 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         open_review.run(());
     });
 
+    let add_thread = move |row: AgentThread| {
+        threads.update(|cur| {
+            let list = cur.get_or_insert_default();
+            list.retain(|t| t.id != row.id);
+            list.insert(0, row);
+        });
+    };
+    let open_new = Callback::new(move |row: AgentThread| {
+        let (rid, pid) = (row.id.clone(), row.project_id.clone());
+        add_thread(row);
+        thread_id.set(rid);
+        project_id.set(pid);
+        view.set(View::Conversation);
+    });
+    let side_chats = Memo::new(move |_| {
+        let open = pc_thread.get();
+        threads.with(|list| {
+            let all = list.iter().flatten();
+            all.filter(|t| open.is_some() && t.side_of == open)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+
     let open_surface = Callback::new(move |kind: SurfaceKind| {
         active_surface.set(kind);
         review.set(true);
@@ -8203,7 +8246,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                             MenuAction::new(if settled_now { "Restore thread" } else { "Settle thread" }, "check").disabled(settling.get_untracked() || !loaded_now || working_now).run(move || settle.run(row_set.clone())),
                             MenuAction::new("Copy thread link", "share").run(move || copy_thread.run(row_copy.clone())),
                             snooze_action,
-                            MenuAction::new("Export as Markdown", "download").disabled(on_pc(&row_exp.project_id)).run(move || export_thread.run((row_exp.clone(), "download"))),
+                            MenuAction::new("Export as Markdown", "download").run(move || export_thread.run((row_exp.clone(), "download"))),
                             MenuAction::new(if archived_now { "Unarchive thread" } else { "Archive thread" }, "archive").disabled(!loaded_now || working_now).run(move || toggle_archive.run(id_arch.clone())),
                             MenuAction::new("Delete thread", "trash").disabled(working_now).run(move || { delete_error.set(String::new()); deleting.set(Some(row_del.clone())); }),
                         ]
@@ -8436,6 +8479,8 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                             let sf = sidebar_filter.get();
                             let filtered: Vec<AgentThread> = all_threads
                                 .iter()
+                                // A side chat is found beside its thread, as long as that exists.
+                                .filter(|row| !row.side_of.as_ref().is_some_and(|main| all_threads.iter().any(|t| t.id == *main)))
                                 .filter(|row| {
                                     let pname = proj_list.iter().find(|p| p.id == row.project_id).map(|p| p.name.as_str()).unwrap_or("");
                                     let text_ok = format!("{} {pname}", row.title).to_lowercase().contains(&needle);
@@ -8580,6 +8625,9 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                     let row_del = row.clone();
                                     if on_pc(&row.project_id) {
                                         return vec![
+                                            MenuAction::new("Find in thread", "search").run(move || find_open.set(true)),
+                                            MenuAction::new("Copy as Markdown", "copy").run(move || export_thread.run((row_copy_md.clone(), "copy"))),
+                                            MenuAction::new("Export as Markdown", "download").run(move || export_thread.run((row_dl_md.clone(), "download"))),
                                             MenuAction::new("Rename thread", "pencil").run(move || { nav.set(true); start_rename.run(row_ren.clone()); }),
                                             MenuAction::new(if pinned_now { "Unpin thread" } else { "Pin thread" }, "pin").disabled(!loaded_now).run(move || toggle_pin.run(id_pin.clone())),
                                             MenuAction::new(if settled_now { "Restore thread" } else { "Settle thread" }, "check").disabled(settling.get_untracked() || !loaded_now || working_now).run(move || settle.run(row_set.clone())),
@@ -8609,6 +8657,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                             return vec![
                                                 MenuAction::new("Changes", "diff").run(move || open_surface.run(SurfaceKind::Diff)),
                                                 MenuAction::new("Files", "folder").run(move || open_surface.run(SurfaceKind::Files)),
+                                                MenuAction::new("Side chat", "chat").run(move || open_surface.run(SurfaceKind::SideChat)),
                                                 MenuAction::new("Terminal", "terminal").run(move || terminal.set(true)),
                                             ];
                                         }
@@ -8809,20 +8858,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                             incoming_draft=incoming_draft
                                             commands=slash_commands
                                             initial_files=init_files
-                                            on_forked=Callback::new(move |row: AgentThread| {
-                                                let rid = row.id.clone();
-                                                let pid = row.project_id.clone();
-                                                threads.update(|cur| {
-                                                    let mut next = vec![row];
-                                                    if let Some(existing) = cur.take() {
-                                                        next.extend(existing.into_iter().filter(|i| i.id != rid));
-                                                    }
-                                                    *cur = Some(next);
-                                                });
-                                                thread_id.set(rid);
-                                                project_id.set(pid);
-                                                view.set(View::Conversation);
-                                            })
+                                            on_forked=open_new
                                         />
                                     }.into_any()
                                 }
@@ -8837,6 +8873,8 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                         incoming=incoming_draft
                                         chips=context_chips
                                         review=review_turn
+                                        on_forked=open_new
+                                        find_open=find_open
                                     />
                                 }.into_any(),
                                 ChatSlot::PcDraft(pid) => {
@@ -9124,7 +9162,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                         <div class="agent-surface-tabs" role="tablist" aria-label="Workspace surfaces">
                             {SurfaceKind::all().into_iter().map(|surf| {
                                 view! {
-                                    <button type="button" role="tab" hidden=move || is_pc.get() && !matches!(surf, SurfaceKind::Diff | SurfaceKind::Files)
+                                    <button type="button" role="tab" hidden=move || is_pc.get() && !matches!(surf, SurfaceKind::Diff | SurfaceKind::Files | SurfaceKind::SideChat)
                                         class=move || if active_surface.get() == surf { "agent-surface-tab is-active" } else { "agent-surface-tab" }
                                         aria-selected=move || (active_surface.get() == surf).to_string()
                                         on:click=move |_| active_surface.set(surf)>
@@ -9170,6 +9208,20 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                         preview_file.set(Some(path));
                                         active_surface.set(SurfaceKind::Preview);
                                     })
+                                />
+                            }.into_any(),
+                            SurfaceKind::SideChat if is_pc.get() => view! {
+                                <SideChats
+                                    pcs=pcs
+                                    session=session_sv.get_value()
+                                    runner=pc_runner
+                                    thread=pc_thread
+                                    chats=side_chats
+                                    habits=habits
+                                    own_commands=pc_commands
+                                    on_created=Callback::new(add_thread)
+                                    on_open=open_new
+                                    on_delete=Callback::new(move |row| { delete_error.set(String::new()); deleting.set(Some(row)); })
                                 />
                             }.into_any(),
                             SurfaceKind::SideChat => view! {

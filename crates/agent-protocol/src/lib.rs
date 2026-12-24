@@ -601,6 +601,17 @@ pub struct ThreadState {
     /// The queue waits for the user, because the last turn did not end well.
     pub held: bool,
     pub sessions: BTreeMap<String, Session>,
+    /// The thread this one is a side chat of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<SideOf>,
+}
+
+/// A side chat knows what was said in another thread up to an entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideOf {
+    pub thread_id: String,
+    pub sequence: u32,
 }
 
 /// Cuts text to a number of bytes at a character boundary, keeping the start.

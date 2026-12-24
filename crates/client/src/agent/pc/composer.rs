@@ -117,6 +117,9 @@ pub fn Composer(
     /// Set to leave plan mode and carry out the plan.
     #[prop(optional)]
     carry_out: Option<RwSignal<bool>>,
+    /// Shown beside the main thread, which has a field of its own.
+    #[prop(optional)]
+    side: bool,
 ) -> impl IntoView {
     let key = StoredValue::new(draft_key);
     let is_new = new.is_some();
@@ -537,6 +540,7 @@ pub fn Composer(
                 }}
                 <PromptInput
                     input_ref=field
+                    id=if side { "agent-side-message" } else { "agent-message" }
                     value=draft
                     on_change=Callback::new(move |v| draft.set(v))
                     on_submit=Callback::new(move |()| send(None, queue_first()))

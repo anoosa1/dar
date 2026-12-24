@@ -341,6 +341,71 @@ fn threads_fork_list_and_delete() {
 }
 
 #[test]
+fn an_earlier_message_can_be_replaced() {
+    let pc = Pc::new();
+    let replace = |n: u32, old: u32| {
+        pc.page(
+            "send",
+            json!({ "threadId": THREAD, "id": uuid(n), "content": "Better", "replaces": uuid(old),
+                "settings": { "model": "claude/haiku", "permission": "workspace", "plan": false } }),
+        )
+    };
+    pc.send(1, "One", false);
+    assert_eq!(replace(5, 1).unwrap_err(), "conflict");
+    pc.accept(1);
+    pc.text(10, "Done", "completed");
+    pc.finish("completed");
+    pc.send(2, "Two", false);
+    pc.accept(2);
+    pc.text(11, "Done again", "completed");
+    pc.finish("completed");
+    // Only the user's own messages.
+    assert_eq!(replace(5, 11).unwrap_err(), "notFound");
+    let sent = replace(5, 2).unwrap();
+    assert_eq!(sent["removed"], 3);
+    let message = &sent["deliver"][0];
+    assert_eq!(message["session"], Value::Null);
+    assert_eq!(message["missed"], "User:\nOne\n\nAssistant:\nDone");
+    let now = pc.page("entries", json!({ "threadId": THREAD })).unwrap();
+    assert_eq!(texts(&now), ["One", "Done", "Better"]);
+    // The same request again changes nothing.
+    assert_eq!(replace(5, 2).unwrap()["removed"], Value::Null);
+}
+
+#[test]
+fn a_side_chat_knows_the_thread_it_is_beside() {
+    let pc = Pc::new();
+    pc.send(1, "One", false);
+    pc.accept(1);
+    pc.text(10, "Done", "completed");
+    // Also while the agent works.
+    tx(&pc.test, |ctx| {
+        old_api(
+            ctx,
+            "forkThread",
+            json!({ "threadId": THREAD, "id": uuid(20), "side": true }),
+        )
+    })
+    .unwrap();
+    pc.text(11, "Later", "completed");
+    let threads = tx(&pc.test, |ctx| old_api(ctx, "threads", json!({}))).unwrap();
+    let side = threads["items"].as_array().unwrap();
+    let side = side.iter().find(|t| t["id"] == uuid(20)).unwrap();
+    assert_eq!(side["sideOf"], THREAD);
+    let sent = pc
+        .page(
+            "send",
+            json!({ "threadId": uuid(20), "id": uuid(2), "content": "Why?",
+                "settings": { "model": "claude/haiku", "permission": "supervised", "plan": false } }),
+        )
+        .unwrap();
+    assert_eq!(sent["title"], "Why?");
+    assert_eq!(texts(&sent), ["Why?"]);
+    let missed = sent["deliver"][0]["missed"].as_str().unwrap();
+    assert!(missed.starts_with("User:\nOne\n\nAssistant:\nDone\n\n[This is a side chat"));
+}
+
+#[test]
 fn backups_bring_back_history_but_not_access() {
     let pc = Pc::new();
     pc.send(1, "One", false);

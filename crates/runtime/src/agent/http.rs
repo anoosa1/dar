@@ -168,10 +168,15 @@ pub async fn handle_http(
         && *method == Method::POST
     {
         let mut input = body_object(body, MAX_JSON_BODY, headers).await?;
-        if input.keys().any(|k| k != "id" && k != "sequence") {
+        if input
+            .keys()
+            .any(|k| !["id", "sequence", "side"].contains(&k.as_str()))
+        {
             return Err(AppError::invalid());
         }
         input.insert("threadId".into(), json!(thread_id));
+        // The copy has what the agent is writing right now.
+        agent.pc.flush(thread_id).await;
         let value = call_agent(runtime, session_id, "forkThread", Value::Object(input)).await?;
         return Ok(json_response(&value, StatusCode::CREATED));
     }

@@ -27,6 +27,7 @@ fn answer(change: &Change) -> Value {
     json!({
         "threadId": change.thread_id, "revision": change.revision, "title": change.title,
         "modifiedAt": change.modified_at, "state": change.state, "entries": change.entries,
+        "removed": change.removed,
     })
 }
 
@@ -432,6 +433,10 @@ async fn shared(
                 .await?;
             // Its worktree and checkpoints go too, if the PC is there to do it.
             if let Some(runner) = hub.runner(&thread.runner_id) {
+                let mut place = place;
+                if thread.shared {
+                    place.workspace = Default::default();
+                }
                 tokio::spawn(async move {
                     let _ = runner.request(Request::Forget { place }).await;
                 });

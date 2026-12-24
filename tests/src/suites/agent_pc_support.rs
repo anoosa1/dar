@@ -229,6 +229,10 @@ impl Page {
                     None => self.entries.push(entry),
                 }
             }
+            Some("removed") => {
+                let from = event["from"].as_u64();
+                self.entries.retain(|e| e["sequence"].as_u64() < from);
+            }
             Some("append") => {
                 let entry = self
                     .entries

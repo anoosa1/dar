@@ -7,8 +7,9 @@
 
 use dar_agent_protocol::{
     Body, Entry, EntryStatus, MAX_ATTACHMENTS, MAX_ENTRY_BYTES, MAX_MESSAGE_BYTES, MAX_QUEUE,
-    Message, Outcome, PC_SOURCE, Provider, QueueChange, Queued, RunnerInfo, RunnerState,
-    SendRequest, Session, Settings, ThreadState, ThreadStatus, Workspace, is_id,
+    Message, Outcome, PC_SOURCE, Permission, Provider, QueueChange, Queued, RunnerInfo,
+    RunnerState, SendRequest, Session, Settings, SideOf, ThreadState, ThreadStatus, Workspace,
+    is_id,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -19,6 +20,13 @@ use crate::app_settings::app_enabled;
 use crate::tables::*;
 use crate::{Res, fail, now, row};
 
+/// Titles that the first message replaces.
+const NEW_TITLE: &str = "New thread";
+pub const SIDE_TITLE: &str = "Side chat";
+/// Told to the agent of a side chat after what was said in the main thread.
+const SIDE_NOTE: &str = "[This is a side chat beside that conversation. Another agent may be \
+    working in the same folder at the same time. Answer the user here, and change files only \
+    when they ask for it.]";
 const RUNNERS: usize = 16;
 const PAGE: u32 = 100;
 /// The most an agent is told about what it missed.
@@ -81,6 +89,8 @@ struct Open {
     row: AgentPcThread,
     state: ThreadState,
     folder: String,
+    /// Entries from this number on were removed.
+    removed: Option<u32>,
 }
 
 /// Opens a thread; its state is created the first time, with the runner of its project.
@@ -114,6 +124,7 @@ fn open(ctx: &ReducerContext, thread: AgentThread) -> Res<Open> {
         thread,
         row,
         state,
+        removed: None,
     })
 }
 
@@ -160,7 +171,7 @@ impl Open {
 
     /// Puts a message in the conversation and on its way to the runner.
     fn say(&mut self, ctx: &ReducerContext, message: Queued, steered: bool) -> Entry {
-        if self.row.sequence == 0 && self.thread.title == "New thread" {
+        if self.row.sequence == 0 && [NEW_TITLE, SIDE_TITLE].contains(&self.thread.title.as_str()) {
             let words: Vec<&str> = message.content.split_whitespace().collect();
             let title: String = words.join(" ").chars().take(50).collect();
             if !title.is_empty() {
@@ -228,6 +239,39 @@ impl Open {
         Ok(closed)
     }
 
+    /// Removes a message and everything after it. An agent that knows any of it starts a new
+    /// conversation, which is told what was said before.
+    fn cut(&mut self, ctx: &ReducerContext, message_id: &str) -> Res<()> {
+        if self.state.status.active() {
+            return fail("conflict");
+        }
+        let from = ctx
+            .db
+            .agent_entries()
+            .id()
+            .find(message_id.to_owned())
+            .filter(|e| e.thread_id == self.row.thread_id)
+            .filter(|e| {
+                parse::<Entry>(&e.document).is_ok_and(|e| matches!(e.body, Body::User { .. }))
+            })
+            .ok_or("notFound")?
+            .sequence;
+        let gone: Vec<AgentEntry> = ctx
+            .db
+            .agent_entries()
+            .by_thread_sequence()
+            .filter((self.row.thread_id.as_str(), from..))
+            .collect();
+        for entry in gone {
+            ctx.db.agent_entries().id().delete(entry.id);
+        }
+        self.row.sequence = from - 1;
+        self.state.sessions.retain(|_, s| s.sequence < from);
+        self.state.context = Default::default();
+        self.removed = Some(from);
+        Ok(())
+    }
+
     /// The provider that works in this thread knows everything up to this entry.
     fn seen(&mut self, sequence: u32) {
         let provider = Provider::of(&self.state.settings.model).id();
@@ -237,37 +281,21 @@ impl Open {
     }
 
     /// What was said that the provider's session does not know, oldest first.
-    fn missed(&self, ctx: &ReducerContext, after: u32, before: u32) -> String {
-        let mut parts = Vec::new();
-        let mut bytes = 0;
-        for sequence in (after + 1..before).rev() {
-            let Some(r) = ctx
-                .db
-                .agent_entries()
-                .by_thread_sequence()
-                .filter((self.row.thread_id.as_str(), sequence))
-                .next()
-            else {
-                continue;
-            };
-            let Ok(entry) = parse::<Entry>(&r.document) else {
-                continue;
-            };
-            let line = match entry.body {
-                Body::User { text, .. } => format!("User:\n{text}"),
-                Body::Text { text } if entry.parent.is_none() => format!("Assistant:\n{text}"),
-                Body::Plan { text } => format!("Assistant proposed this plan:\n{text}"),
-                _ => continue,
-            };
-            bytes += line.len();
-            if bytes > MISSED_BYTES {
-                parts.push("[Earlier messages were left out.]".to_owned());
-                break;
+    fn missed(&self, ctx: &ReducerContext, session: Option<&Session>, before: u32) -> String {
+        let after = session.map_or(0, |s| s.sequence);
+        let own = said(ctx, &self.row.thread_id, after, before);
+        match &self.state.side_of {
+            Some(side) if session.is_none() => {
+                let main = said(ctx, &side.thread_id, 0, side.sequence.saturating_add(1));
+                let mut text = format!("{main}\n\n{SIDE_NOTE}");
+                if !own.is_empty() {
+                    text.push_str("\n\n");
+                    text.push_str(&own);
+                }
+                text
             }
-            parts.push(line);
+            _ => own,
         }
-        parts.reverse();
-        parts.join("\n\n")
     }
 
     /// Everything the runner has not confirmed, ready to be sent.
@@ -295,7 +323,7 @@ impl Open {
                     attachments: m.attachments.clone(),
                     workspace: self.state.workspace.clone(),
                     session: session.map(|s| s.id.clone()),
-                    missed: self.missed(ctx, session.map_or(0, |s| s.sequence), sequence),
+                    missed: self.missed(ctx, session, sequence),
                 }
             })
             .collect()
@@ -314,9 +342,56 @@ impl Open {
             "modifiedAt": self.thread.modified_at,
             "state": self.state,
             "entries": entries,
+            "removed": self.removed,
             "deliver": self.deliveries(ctx),
         })
     }
+
+    /// Whether another thread works in this one's worktree.
+    fn shares_worktree(&self, ctx: &ReducerContext) -> bool {
+        let path = self.state.workspace.path.as_deref();
+        path.is_some()
+            && ctx
+                .db
+                .agent_pc_threads()
+                .runner_id()
+                .filter(self.row.runner_id.as_str())
+                .filter(|r| r.thread_id != self.row.thread_id)
+                .filter_map(|r| parse::<ThreadState>(&r.document).ok())
+                .any(|state| state.workspace.path.as_deref() == path)
+    }
+}
+
+/// The messages of a thread between two entries, oldest first.
+fn said(ctx: &ReducerContext, thread_id: &str, after: u32, before: u32) -> String {
+    let mut rows: Vec<AgentEntry> = ctx
+        .db
+        .agent_entries()
+        .by_thread_sequence()
+        .filter((thread_id, after + 1..before.max(after + 1)))
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.sequence));
+    let mut parts = Vec::new();
+    let mut bytes = 0;
+    for r in rows {
+        let Ok(entry) = parse::<Entry>(&r.document) else {
+            continue;
+        };
+        let line = match entry.body {
+            Body::User { text, .. } => format!("User:\n{text}"),
+            Body::Text { text } if entry.parent.is_none() => format!("Assistant:\n{text}"),
+            Body::Plan { text } => format!("Assistant proposed this plan:\n{text}"),
+            _ => continue,
+        };
+        bytes += line.len();
+        if bytes > MISSED_BYTES {
+            parts.push("[Earlier messages were left out.]".to_owned());
+            break;
+        }
+        parts.push(line);
+    }
+    parts.reverse();
+    parts.join("\n\n")
 }
 
 fn check_message(message: &Queued) -> Res<()> {
@@ -474,7 +549,10 @@ pub fn page_operation(
         }
         "open" => {
             let p: ThreadId = parse(document)?;
-            Ok(own_thread(ctx, user_id, &p.thread_id)?.result(ctx, Vec::new()))
+            let thread = own_thread(ctx, user_id, &p.thread_id)?;
+            let mut result = thread.result(ctx, Vec::new());
+            result["shared"] = json!(thread.shares_worktree(ctx));
+            Ok(result)
         }
         "entries" => {
             let p: Entries = parse(document)?;
@@ -509,6 +587,9 @@ pub fn page_operation(
             }
             if thread.state.queue.iter().any(|q| q.id == message.id) {
                 return Ok(thread.result(ctx, Vec::new()));
+            }
+            if let Some(old) = &p.request.replaces {
+                thread.cut(ctx, old)?;
             }
             let active = thread.state.status.active();
             if active && p.request.queue {
@@ -919,8 +1000,15 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
     }
 }
 
-/// What the thread list shows as the run's status, and whether it waits for the user.
-pub fn list_status(ctx: &ReducerContext, thread_id: &str) -> Option<(String, bool)> {
+/// What the thread list shows about a thread on a PC.
+pub struct ListStatus {
+    pub run_status: String,
+    /// It waits for the user.
+    pub waiting: bool,
+    pub side_of: Option<String>,
+}
+
+pub fn list_status(ctx: &ReducerContext, thread_id: &str) -> Option<ListStatus> {
     let r = ctx
         .db
         .agent_pc_threads()
@@ -932,7 +1020,37 @@ pub fn list_status(ctx: &ReducerContext, thread_id: &str) -> Option<(String, boo
         ThreadStatus::Waiting => "running",
         other => other.id(),
     };
-    Some((status.to_owned(), state.status == ThreadStatus::Waiting))
+    Some(ListStatus {
+        run_status: status.to_owned(),
+        waiting: state.status == ThreadStatus::Waiting,
+        side_of: state.side_of.map(|s| s.thread_id),
+    })
+}
+
+/// Makes a side chat: a thread in the same place that knows what was said in another up to now,
+/// and asks before it changes anything.
+pub fn side_chat(ctx: &ReducerContext, from: &str, to: &AgentThread) -> Res<()> {
+    let source = ctx
+        .db
+        .agent_threads()
+        .id()
+        .find(from.to_owned())
+        .ok_or("notFound")?;
+    let source = open(ctx, source)?;
+    let mut target = open(ctx, to.clone())?;
+    target.state.settings = source.state.settings.clone();
+    target.state.settings.permission = Permission::Supervised;
+    target.state.settings.plan = false;
+    // A thread without a worktree yet would make another one for itself.
+    if source.state.workspace.path.is_some() {
+        target.state.workspace = source.state.workspace.clone();
+    }
+    target.state.side_of = Some(SideOf {
+        thread_id: from.to_owned(),
+        sequence: source.row.sequence,
+    });
+    target.save(ctx);
+    Ok(())
 }
 
 /// Copies a conversation up to an entry into a thread that works in the same place.

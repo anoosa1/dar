@@ -373,6 +373,11 @@ pub enum LiveEvent {
         text: String,
         modified_at: f64,
     },
+    /// Entries from this number on are gone; an earlier message was replaced.
+    Removed {
+        thread_id: String,
+        from: u32,
+    },
     Runner {
         runner: Box<Runner>,
     },
@@ -454,4 +459,7 @@ pub struct SendRequest {
     /// While the agent works: wait for the turn to end, instead of joining it.
     #[serde(default)]
     pub queue: bool,
+    /// An earlier message that this one replaces. It and everything after it is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }

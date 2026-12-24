@@ -200,6 +200,7 @@ impl Actor {
                     let provider = agent.provider.id().to_owned();
                     // An empty name tells Dar that the conversation is gone.
                     self.sessions.insert(provider, session.unwrap_or_default());
+                    self.report();
                 }
             }
             Event::Context(context) => {
@@ -448,9 +449,24 @@ impl Actor {
         }
         let mut settings = message.settings.clone();
         settings.permission = settings.permission.min(self.host.highest());
+        self.agree(&message);
         self.start_turn(message.id.clone(), settings.clone());
         if let Err(e) = self.begin(message, settings).await {
             self.failed(Outcome::Failed, e.message).await;
+        }
+    }
+
+    /// Dar decides which conversation goes on. After an earlier message was replaced it is none,
+    /// or an older one.
+    fn agree(&mut self, message: &Message) {
+        let provider = Provider::of(&message.settings.model);
+        let session = message.session.clone().unwrap_or_default();
+        let own = self.sessions.insert(provider.id().into(), session.clone());
+        if own.unwrap_or_default() != session
+            && let Some(agent) = self.agent.take_if(|a| a.provider == provider)
+        {
+            agent.program.end();
+            self.close_open(EntryStatus::Cancelled);
         }
     }
 
@@ -484,8 +500,7 @@ impl Actor {
         let work = crate::files::workspace(&self.host.paths, &policy, &place)?;
         self.save(work.clone()).await;
         let say = self.say(&message, settings.clone()).await?;
-        self.ready(&settings, &work, message.session.as_deref())
-            .await?;
+        self.ready(&settings, &work).await?;
         self.unstarted.push(message.id);
         self.tell(|dialect, out| dialect.say(say, out)).await;
         if let Some(agent) = &mut self.agent {
@@ -501,8 +516,8 @@ impl Actor {
             text.push_str("<earlier-messages>\n");
             text.push_str(&message.missed);
             text.push_str(
-                "\n</earlier-messages>\n\nThe above was said in this conversation with another \
-                 agent. The user now writes:\n\n",
+                "\n</earlier-messages>\n\nThe above was said in this conversation before you \
+                 joined it. The user now writes:\n\n",
             );
         }
         text.push_str(&message.content);
@@ -540,12 +555,7 @@ impl Actor {
     }
 
     /// Makes sure the right program runs, in the right place, with the right conversation.
-    async fn ready(
-        &mut self,
-        settings: &Settings,
-        work: &Path,
-        session: Option<&str>,
-    ) -> Result<()> {
+    async fn ready(&mut self, settings: &Settings, work: &Path) -> Result<()> {
         let provider = Provider::of(&settings.model);
         if let Some(agent) = &self.agent {
             let same = agent.provider == provider
@@ -559,8 +569,8 @@ impl Actor {
             self.agent = None;
             self.close_open(EntryStatus::Cancelled);
         }
-        let own = self.sessions.get(provider.id()).map(String::as_str);
-        let session = own.or(session).filter(|s| !s.is_empty()).map(str::to_owned);
+        let session = self.sessions.get(provider.id());
+        let session = session.filter(|s| !s.is_empty()).cloned();
         let path = self.host.providers.program(provider).ok_or_else(|| {
             failure(
                 "notInstalled",

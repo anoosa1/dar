@@ -30,6 +30,25 @@
 .pc-file-chip:hover{background:var(--hover)}
 .pc-file-chip .icon{width:14px;height:14px;flex:none;color:var(--muted)}
 .pc-file-chip span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pc-edit{display:flex;flex-direction:column;gap:8px;width:100%;padding:12px;border:1px solid var(--border);border-radius:14px;background:var(--surface-soft);font-size:13px}
+.pc-edit textarea{width:100%;min-height:64px;padding:8px 10px;border:1px solid var(--control-border);border-radius:9px;background:var(--raised);color:var(--ink);font:inherit;line-height:1.6;resize:vertical}
+.pc-edit .pc-check{display:flex;flex-direction:row;align-items:center;gap:8px;margin:0;font-size:13px;font-weight:450;text-align:left}
+.pc-edit p{margin:0}
+.pc-edit footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.pc-edit footer>span{flex:1 1 180px;color:var(--muted);font-size:12px}
+.pc-edit footer button{min-height:32px;padding:4px 14px;font-size:12.5px}
+
+/* Side chat */
+.pc-side{display:flex;flex-direction:column;flex:1;height:100%;min-height:0;min-width:0;background:var(--panel)}
+.pc-side-bar{display:flex;align-items:center;gap:2px;padding:6px 10px;border-bottom:1px solid var(--border);flex:none}
+.pc-side-bar .ui-menu{flex:1;min-width:0}
+.pc-side-bar .ui-menu-trigger{gap:6px;max-width:100%;min-height:30px;padding:3px 8px;border-radius:8px;color:var(--text);font-size:12.5px}
+.pc-side-bar .ui-menu-trigger:hover{background:var(--hover)}
+.pc-side-bar .ui-menu-trigger>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pc-side-bar .ui-menu-trigger>.icon{width:10px;height:10px;flex:none;transform:rotate(90deg)}
+.pc-side .agent-conversation{padding:16px}
+.pc-side .agent-composer-area{padding:0 12px 12px}
+.pc-side .agent-composer-controls{flex-wrap:wrap;row-gap:4px}
 
 /* Steps */
 .agent-work-entries .agent-step>span{flex:1;min-width:0}
@@ -76,6 +95,7 @@
 .pc-file>span{max-width:100%;overflow:hidden;color:var(--muted);font-size:11px;text-overflow:ellipsis;white-space:nowrap}
 .pc-file>.icon{width:18px;height:18px;color:var(--muted)}
 .pc-up .icon{transform:rotate(-90deg)}
+.pc-down .icon{transform:rotate(90deg)}
 .pc-held>span{white-space:normal}
 .pc-where{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;margin:8px 6px 0;color:var(--muted);font-size:12px}
 .pc-where>span{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%}
@@ -125,6 +145,8 @@
   .pc-composer .agent-model-trigger{max-width:150px}
   .pc-waiting .agent-question-actions button{min-height:42px}
   .pc-approval .agent-question-actions input{flex-basis:100%;font-size:16px}
+  .pc-edit textarea{font-size:16px}
+  .pc-edit footer button{min-height:40px}
   .pc-turn .text-button,.pc-where .ui-menu-trigger{min-height:36px}
   .pc-git>button,.pc-git .ui-menu-trigger{min-height:38px}
   .pc-git-form textarea,.pc-git-form input:not([type=checkbox]),.pc-code-row input{font-size:16px}

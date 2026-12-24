@@ -129,6 +129,9 @@ struct Changed {
     modified_at: f64,
     state: ThreadState,
     entries: Vec<Entry>,
+    /// Entries from this number on are gone.
+    #[serde(default)]
+    removed: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -170,7 +173,23 @@ enum Signal {
 impl Pcs {
     /// Connects, until the component that called this goes away.
     pub fn new(session: &BrowserSession) -> Self {
-        let pcs = Self::unconnected(&session.csrf_token);
+        Self::unconnected(&session.csrf_token).connected()
+    }
+
+    /// A second open thread on the same page. It shares the PCs and the password sheet.
+    pub fn beside(main: Self, session: &BrowserSession) -> Self {
+        Self {
+            runners: main.runners,
+            asking: main.asking,
+            confirmed: main.confirmed,
+            waiting: main.waiting,
+            ..Self::unconnected(&session.csrf_token)
+        }
+        .connected()
+    }
+
+    fn connected(self) -> Self {
+        let pcs = self;
         let stop = Rc::new(Cell::new(false));
         spawn_local(pcs.run(stop.clone()));
         let stop = send_wrapper::SendWrapper::new(stop);
@@ -382,7 +401,8 @@ impl Pcs {
         let this = match &event {
             LiveEvent::State { thread_id, .. }
             | LiveEvent::Entry { thread_id, .. }
-            | LiveEvent::Append { thread_id, .. } => open(thread_id),
+            | LiveEvent::Append { thread_id, .. }
+            | LiveEvent::Removed { thread_id, .. } => open(thread_id),
             _ => false,
         };
         if this
@@ -450,7 +470,8 @@ impl Pcs {
                     list.retain(|r| r.id != id);
                 }
             }),
-            LiveEvent::Entry { .. } | LiveEvent::Append { .. } => {}
+            LiveEvent::Removed { from, .. } if this => self.cut(from),
+            LiveEvent::Entry { .. } | LiveEvent::Append { .. } | LiveEvent::Removed { .. } => {}
         }
     }
 
@@ -468,6 +489,12 @@ impl Pcs {
             Some(row) => row.entry.set(entry),
             None => self.rows.update(|rows| put(rows, entry)),
         }
+    }
+
+    /// Forgets entries from a number on.
+    fn cut(self, from: u32) {
+        self.rows
+            .update(|rows| rows.retain(|r| r.entry.with_untracked(|e| e.sequence < from)));
     }
 
     fn show_runner(self, runner: Runner) {
@@ -653,6 +680,9 @@ impl Pcs {
             .thread
             .with_untracked(|t| t.as_ref() == Some(&changed.thread_id))
         {
+            if let Some(from) = changed.removed {
+                self.cut(from);
+            }
             for entry in changed.entries {
                 self.show(entry);
             }
@@ -671,8 +701,55 @@ impl Pcs {
     /// Starts a turn. While the agent works it joins the turn, or with `queue` waits for the
     /// next one. The same message with the same ID is only sent once, so it can be repeated.
     pub async fn send(self, message: Queued, queue: bool) -> Result<()> {
-        let request = SendRequest { message, queue };
+        let request = SendRequest {
+            message,
+            queue,
+            replaces: None,
+        };
         self.change("POST", "/send", json!(request)).await
+    }
+
+    /// Sends a message in place of an earlier one. That one and everything after it is removed.
+    pub async fn replace(self, old: &str, message: Queued) -> Result<()> {
+        let request = SendRequest {
+            message,
+            queue: false,
+            replaces: Some(old.to_owned()),
+        };
+        self.change("POST", "/send", json!(request)).await
+    }
+
+    /// Copies the open thread up to an entry into a new one.
+    pub async fn fork<T: DeserializeOwned>(self, sequence: u32) -> Result<T> {
+        let body = json!({ "id": crate::random_uuid(), "sequence": sequence });
+        self.request("POST", &self.route("/fork")?, Some(body))
+            .await
+    }
+
+    /// Makes a thread that knows what was said in another one so far.
+    pub async fn side_chat<T: DeserializeOwned>(self, from: &str, id: &str) -> Result<T> {
+        let body = json!({ "id": id, "side": true });
+        self.request("POST", &format!("{BASE}/threads/{from}/fork"), Some(body))
+            .await
+    }
+
+    /// Every entry of any thread, oldest first.
+    pub async fn history(self, thread_id: &str) -> Result<Vec<Entry>> {
+        let route = format!("{BASE}/threads/{thread_id}/entries");
+        let mut pages: Vec<Vec<Entry>> = Vec::new();
+        let mut before = None;
+        loop {
+            let route = match before {
+                Some(n) => format!("{route}?before={n}"),
+                None => route.clone(),
+            };
+            let page: Loaded = self.request("GET", &route, None).await?;
+            pages.push(page.entries);
+            before = page.next_before;
+            if before.is_none() {
+                return Ok(pages.into_iter().rev().flatten().collect());
+            }
+        }
     }
 
     pub async fn change_queue(self, change: QueueChange) -> Result<()> {

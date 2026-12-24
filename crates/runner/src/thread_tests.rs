@@ -12,9 +12,16 @@ const THREAD: &str = "00000000-0000-4000-8000-0000000000aa";
 /// Answers like Claude Code: every message is one turn; "wait" waits for an interrupt, "crash"
 /// ends the program.
 const STAND_IN: &str = r#"#!/bin/sh
+all="$*"
+case "$all" in *--resume*) resumed="${all##*--resume }"; resumed="${resumed%% *}" ;; esac
 while read -r line; do
   case "$line" in
     *interrupt*) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"usage":{}}' ;;
+    *"which program"*)
+      id=${line##*\"uuid\":\"}; id=${id%%\"*}
+      echo "{\"type\":\"command_lifecycle\",\"state\":\"started\",\"command_uuid\":\"$id\"}"
+      echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$$ $resumed\"}]}}"
+      echo '{"type":"result","subtype":"success","usage":{"output_tokens":3}}' ;;
     *'"type":"user"'*)
       id=${line##*\"uuid\":\"}; id=${id%%\"*}
       echo "{\"type\":\"command_lifecycle\",\"state\":\"started\",\"command_uuid\":\"$id\"}"
@@ -74,6 +81,10 @@ fn setup() -> Setup {
 
 impl Setup {
     fn send(&self, id: &str, content: &str) {
+        self.send_in(id, content, None);
+    }
+
+    fn send_in(&self, id: &str, content: &str, session: Option<&str>) {
         let message = Message {
             thread_id: THREAD.into(),
             id: id.into(),
@@ -85,7 +96,7 @@ impl Setup {
             },
             attachments: Vec::new(),
             workspace: Workspace::default(),
-            session: None,
+            session: session.map(str::to_owned),
             missed: String::new(),
         };
         self.order(Order::Send(Box::new(message)));
@@ -168,6 +179,28 @@ async fn a_message_becomes_a_turn_once() {
     let (entries, state) = setup.finish().await;
     assert!(entries.is_empty());
     assert_eq!(state.outcome, Some(Outcome::Completed));
+}
+
+#[tokio::test]
+async fn dar_decides_which_conversation_goes_on() {
+    let setup = setup();
+    let ask = async |n: u32, session: Option<&str>| {
+        setup.send_in(&message_id(n), "which program", session);
+        let (entries, _) = setup.finish().await;
+        let Body::Text { text } = &entries[0].body else {
+            panic!("{entries:?}");
+        };
+        text.clone()
+    };
+    setup.send(&message_id(1), "go");
+    setup.finish().await;
+    let first = ask(2, Some("s")).await;
+    assert_eq!(ask(3, Some("s")).await, first);
+    // An earlier message was replaced: the program that knew the later ones ends.
+    let second = ask(4, None).await;
+    assert_ne!(second, first);
+    assert!(second.ends_with(' '), "{second}");
+    assert!(ask(5, Some("older")).await.ends_with(" older"));
 }
 
 #[tokio::test]

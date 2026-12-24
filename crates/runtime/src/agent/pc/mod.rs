@@ -51,6 +51,12 @@ struct Change {
     state: ThreadState,
     entries: Vec<Entry>,
     deliver: Vec<Message>,
+    /// Entries from this number on were removed.
+    #[serde(default)]
+    removed: Option<u32>,
+    /// Another thread works in the same worktree.
+    #[serde(default)]
+    shared: bool,
 }
 
 impl Change {
@@ -223,6 +229,16 @@ impl Hub {
 
     /// Tells pages about a change and gives the runner its messages.
     fn announce(&self, change: &Change, publish: impl Fn(&Entry) -> bool) {
+        if let Some(from) = change.removed {
+            self.tell(
+                &change.owner_id,
+                Some(&change.thread_id),
+                &LiveEvent::Removed {
+                    thread_id: change.thread_id.clone(),
+                    from,
+                },
+            );
+        }
         for entry in change.entries.iter().filter(|e| publish(e)) {
             self.tell(
                 &change.owner_id,

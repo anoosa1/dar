@@ -10,12 +10,13 @@ use wasm_bindgen::closure::Closure;
 use super::ask::Waiting;
 use super::composer::{Composer, Habits, NewThread};
 use super::entries::{Conversation, Entries, outcome};
+use super::find::Find;
 use super::review::WorkTree;
 use super::store::{Kind, Pcs};
 use crate::agent::surfaces::ContextChip;
 use crate::agent::workspace::{
     AgentProject, AgentThread, ProjectMark, SlashCommand, duration, effort_label, provider_name,
-    request_animation_frame, tokens, use_now,
+    request_animation_frame, scroll_into_view_block, tokens, use_now,
 };
 use crate::git::diff::DiffStat;
 use crate::icons::Icon;
@@ -33,8 +34,16 @@ pub fn PcThread(
     #[prop(into)] own_commands: Signal<Vec<SlashCommand>>,
     incoming: RwSignal<Option<String>>,
     chips: RwSignal<Vec<ContextChip>>,
-    review: Callback<String>,
+    /// Shows what a turn changed.
+    #[prop(optional)]
+    review: Option<Callback<String>>,
+    on_forked: Callback<AgentThread>,
+    #[prop(optional)] find_open: Option<RwSignal<bool>>,
+    /// Shown beside the main thread.
+    #[prop(optional)]
+    side: bool,
 ) -> impl IntoView {
+    let found = RwSignal::new(None::<String>);
     let active = Memo::new(move |_| pcs.state.with(|s| s.status.active()));
     let agent = Memo::new(move |_| {
         pcs.state
@@ -46,6 +55,8 @@ pub fn PcThread(
         agent,
         active,
         review,
+        found,
+        forked: on_forked,
         carry_out: Callback::new(move |()| carry_out.set(true)),
     });
 
@@ -69,6 +80,15 @@ pub fn PcThread(
             following.set(true);
         }
         now
+    });
+    Effect::new(move |_| {
+        let (Some(id), Some(viewport)) = (found.get(), viewport.get_untracked()) else {
+            return;
+        };
+        following.set(viewport.scroll_height() - viewport.client_height() < NEAR);
+        if let Ok(Some(el)) = viewport.query_selector(&format!("[data-entry=\"{id}\"]")) {
+            scroll_into_view_block(&el, web_sys::ScrollLogicalPosition::Center);
+        }
     });
     // Stay at the end while the user reads there.
     Effect::new(move |_| {
@@ -116,6 +136,9 @@ pub fn PcThread(
     });
 
     view! {
+        {find_open.map(|open| move || open.get().then(|| view! {
+            <Find pcs=pcs found=found on_close=Callback::new(move |()| open.set(false))/>
+        }))}
         <div class="agent-timeline-wrap">
             <div node_ref=viewport class="agent-conversation" aria-label="Conversation" aria-busy=move || pcs.loading.get().to_string()
                 on:scroll=move |_| {
@@ -144,10 +167,14 @@ pub fn PcThread(
                         </button>
                     })}
                     {move || { let e = earlier_error.get(); (!e.is_empty()).then(|| view! { <p class="error" role="alert">{e}</p> }) }}
-                    {move || empty.get().then(|| view! {
-                        <div class="agent-empty agent-hero">
-                            <h2>"What should we do in "<strong>{project_name}</strong>"?"</h2>
-                        </div>
+                    {move || empty.get().then(|| if side {
+                        view! { <p class="pc-notice">"This side chat knows the main thread up to when it started. Ask away."</p> }.into_any()
+                    } else {
+                        view! {
+                            <div class="agent-empty agent-hero">
+                                <h2>"What should we do in "<strong>{project_name}</strong>"?"</h2>
+                            </div>
+                        }.into_any()
                     })}
                     <Entries/>
                     <Progress runner=runner/>
@@ -163,7 +190,7 @@ pub fn PcThread(
         </div>
         <Waiting/>
         <Composer pcs=pcs runner=runner draft_key=draft_key habits=habits own_commands=own_commands
-            incoming=incoming chips=chips carry_out=carry_out/>
+            incoming=incoming chips=chips carry_out=carry_out side=side/>
     }
 }
 

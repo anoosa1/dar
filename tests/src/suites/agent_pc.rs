@@ -14,6 +14,7 @@ pub const SUITE: Suite = Suite {
         case!(changes_are_reviewed_committed_and_undone),
         case!(lost_connections_lose_nothing),
         case!(files_terminals_and_worktrees),
+        case!(threads_are_edited_forked_and_talked_about),
     ],
 };
 
@@ -346,6 +347,69 @@ async fn changes_are_reviewed_committed_and_undone(t: &Ctx) -> Result<()> {
     assert_eq!(status["branch"], "try/it", "{status}");
     let pushed = desk.pc.git(&["ls-remote", "origin", "try/it"])?;
     assert!(pushed.starts_with(&desk.pc.git(&["rev-parse", "HEAD"])?));
+    Ok(())
+}
+
+async fn threads_are_edited_forked_and_talked_about(t: &Ctx) -> Result<()> {
+    let desk = Desk::new(t).await?;
+    let thread = desk.thread().await?;
+    let mut page = Page::open(&desk.session, &thread.id).await?;
+    let made = desk.pc.work.join("made.txt");
+    thread.send("First", json!({})).await?;
+    page.turns(1).await?;
+    let sent = thread.send("edit", json!({})).await?;
+    let old = sent["entries"][0]["id"].clone();
+    page.turns(2).await?;
+    assert!(made.exists());
+
+    // Another message in place of the second: the files go back, and the agent forgets.
+    thread.ask("restore", json!({ "turnId": old })).await?;
+    assert!(!made.exists());
+    thread.send("Other", json!({ "replaces": old })).await?;
+    page.until(|p| p.of("turn").len() == 1).await?;
+    page.turns(2).await?;
+    let answer = page.texts()[1].to_owned();
+    assert!(answer.starts_with("[new] <earlier-messages>"), "{answer}");
+    assert!(answer.contains("User:\nFirst") && answer.ends_with("Other"));
+    assert!(!answer.contains("made a file"));
+    let stored = Page::open(&desk.session, &thread.id).await?;
+    assert_eq!(whole(&stored.entries), whole(&page.entries));
+
+    let fork = async |body: Value| -> Result<Thread<'_>> {
+        let id = uuid();
+        let mut body = body;
+        body["id"] = json!(id);
+        let route = thread.route("/fork");
+        desk.session.post(&route, &body).await?.expect(201)?;
+        Ok(Thread {
+            session: &desk.session,
+            id,
+        })
+    };
+    // A side chat starts while the thread works, and both go on.
+    thread.send("wait", json!({})).await?;
+    page.until(|p| p.texts().last() == Some(&"Waiting for you."))
+        .await?;
+    let side = fork(json!({ "side": true })).await?;
+    let mut beside = Page::open(&desk.session, &side.id).await?;
+    assert_eq!(beside.state["sideOf"]["threadId"], thread.id.as_str());
+    side.send("What is this about?", json!({})).await?;
+    beside.turns(1).await?;
+    let answer = beside.texts()[0];
+    assert!(answer.contains("User:\nFirst") && answer.contains("Waiting for you."));
+    assert!(answer.contains("This is a side chat"), "{answer}");
+    assert_eq!(page.state["status"], "running");
+    thread.send("enough", json!({})).await?;
+    page.turns(3).await?;
+
+    let first = page.of("turn")[0]["sequence"].clone();
+    let copy = fork(json!({ "sequence": first })).await?;
+    let mut copied = Page::open(&desk.session, &copy.id).await?;
+    assert_eq!(copied.texts(), ["[new] First"]);
+    copy.send("Go on", json!({})).await?;
+    copied.turns(2).await?;
+    assert!(copied.texts()[1].contains("User:\nFirst"));
+    assert_eq!(page.of("turn").len(), 3);
     Ok(())
 }
 

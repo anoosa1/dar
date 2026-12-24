@@ -74,7 +74,7 @@ impl Hub {
     }
 
     /// Stores what a thread's runner has reported so far.
-    pub(super) async fn flush(&self, thread_id: &str) -> bool {
+    pub(in crate::agent) async fn flush(&self, thread_id: &str) -> bool {
         let done = {
             let feeds = self.0.feeds.lock().expect("feeds");
             let Some(feed) = feeds.get(thread_id) else {
