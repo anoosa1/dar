@@ -40,6 +40,7 @@
         sample-app = pkgs.callPackage ./nix/sample-app.nix { runtime = runtimeFor system; };
         default = self.packages.${system}.dar;
         dar-desktop = self.packages.${system}.dar.desktop;
+        dar-runner = self.packages.${system}.dar.runner;
       } // desktopApps { inherit pkgs; desktop = self.packages.${system}.dar-desktop; });
       apps = eachSystem (system: { default = { type = "app"; program = "${self.packages.${system}.dar}/bin/dar"; }; });
       devShells = eachSystem (system: let pkgs = pkgsFor system; runtime = runtimeFor system; in {

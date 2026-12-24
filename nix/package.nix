@@ -1,4 +1,4 @@
-{ lib, stdenv, stdenvNoCC, fetchurl, runCommand, buildNpmPackage, rustPlatform, pkg-config, openssl, cargo, rustc, lld, wasm-bindgen-cli, binaryen, brotli, gzip, bash, coreutils, gnugrep, curl, cacert, git, exiftool, vips, ffmpeg-headless, libarchive, makeWrapper, runtime, chatBridge }:
+{ lib, stdenv, stdenvNoCC, fetchurl, runCommand, buildNpmPackage, rustPlatform, pkg-config, openssl, cargo, rustc, lld, wasm-bindgen-cli, binaryen, brotli, gzip, bash, coreutils, gnugrep, curl, cacert, git, exiftool, vips, ffmpeg-headless, libarchive, makeWrapper, bubblewrap, socat, gh, runtime, chatBridge }:
 let
   fs = lib.fileset;
   wasmSplit = import ./wasm-split.nix { inherit rustPlatform fetchurl; };
@@ -88,7 +88,7 @@ let
   darModule = stdenv.mkDerivation {
     pname = "dar-module";
     version = "0.1.0";
-    src = workspaceSource [ ../crates/module ];
+    src = workspaceSource [ ../crates/module ../crates/agent-protocol ];
     cargoDeps = workspaceDeps;
     nativeBuildInputs = [ rustPlatform.cargoSetupHook cargo rustc lld ];
     buildPhase = ''
@@ -108,7 +108,7 @@ let
     pname = "dar-client";
     version = "0.1.0";
     src = workspaceSource [
-      ../crates/client ../crates/bindings ../crates/notes ../crates/pdf ../crates/pdf-worker
+      ../crates/client ../crates/agent-protocol ../crates/bindings ../crates/notes ../crates/pdf ../crates/pdf-worker
       ../sdk/react/global-search.css
     ];
     cargoDeps = workspaceDeps;
@@ -143,7 +143,7 @@ let
     # The native SpacetimeDB SDK uses native-tls.
     nativeBuildInputs = [ pkg-config ];
     buildInputs = [ openssl ];
-    src = workspaceSource [ ../crates/runtime ../crates/bindings ../crates/dav ../crates/oidc ../crates/notes ../crates/pdf ];
+    src = workspaceSource [ ../crates/runtime ../crates/agent-protocol ../crates/bindings ../crates/dav ../crates/oidc ../crates/notes ../crates/pdf ];
     cargoLock.lockFile = ../Cargo.lock;
     preBuild = prepareWorkspace + ''
       DAR_MODULE_WASM=${darModule}/dar_module.wasm DAR_SPACETIME_BIN=${runtime.spacetime}/bin/spacetime $XTASK bindings
@@ -183,6 +183,37 @@ let
       WantedBy=default.target
       EOF
     '';
+  };
+
+  # Runs coding agents on a PC. The agents themselves are the user's own, from the login shell's PATH.
+  runner = rustPlatform.buildRustPackage {
+    pname = "dar-runner";
+    version = "0.1.0";
+    src = workspaceSource [ ../crates/runner ../crates/agent-protocol ];
+    cargoLock.lockFile = ../Cargo.lock;
+    preBuild = prepareWorkspace;
+    # bubblewrap and socat: Claude Code's sandbox. They follow the user's own PATH.
+    DAR_RUNNER_PATH = lib.makeBinPath [ bubblewrap socat git gh ];
+    cargoBuildFlags = [ "-p" "dar-runner" ];
+    cargoTestFlags = [ "-p" "dar-runner" "-p" "dar-agent-protocol" ];
+    nativeCheckInputs = [ git ];
+    postInstall = ''
+      mkdir -p $out/lib/systemd/user
+      cat >$out/lib/systemd/user/dar-runner.service <<EOF
+      [Unit]
+      Description=Coding agents on this PC for Dar
+
+      [Service]
+      ExecStart=$out/bin/dar-runner serve
+      UMask=0077
+      Restart=on-failure
+      RestartSec=5
+
+      [Install]
+      WantedBy=default.target
+      EOF
+    '';
+    meta.mainProgram = "dar-runner";
   };
 in
 stdenvNoCC.mkDerivation {
@@ -243,7 +274,7 @@ EOF
     runtime = darRuntime;
     module = darModule;
     client = darClient;
-    inherit jsAssets desktop;
+    inherit jsAssets desktop runner;
   };
   meta = {
     description = "Self-hosted personal cloud with SpacetimeDB";
