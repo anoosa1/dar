@@ -77,6 +77,9 @@ async fn connect(t: &Ctx, page: &Page, base: &str, pc: &mut Pc, name: &str) -> R
     look(t, page, &format!("{name}-folder")).await?;
     editor.get_by_role("button", "Add project").click().await?;
     page.get_by_text("On Desk").wait_for().await?;
+    // The field moves up when these come.
+    page.get_by_text("Fixture").first().wait_for().await?;
+    page.get_by_text("This folder").first().wait_for().await?;
     Ok(())
 }
 
