@@ -699,7 +699,13 @@ async fn a_phone_can_do_it_too(t: &Ctx) -> Result<()> {
     page.get_by_role("button", contains(format!("localhost:{port}").as_str()))
         .click()
         .await?;
-    picture(&page, "c.width > 300").await?;
+    // Fitted to the phone, and with the page in it: before that a tap meets nothing.
+    let drawn = "[...c.getContext('2d').getImageData(0, 0, c.width, 90).data].some((v, i, all) => i % 4 < 3 && Math.abs(v - all[i % 4]) > 100)";
+    picture(
+        &page,
+        &format!("c.width > 300 && c.width < c.height && {drawn}"),
+    )
+    .await?;
     let shown = page.locator(".pc-preview canvas").bounding_box().await?;
     let shown = shown.context("a picture")?;
     page.evaluate_with(
