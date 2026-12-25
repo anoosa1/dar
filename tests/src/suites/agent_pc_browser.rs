@@ -77,7 +77,10 @@ async fn connect(t: &Ctx, page: &Page, base: &str, pc: &mut Pc, name: &str) -> R
     look(t, page, &format!("{name}-folder")).await?;
     editor.get_by_role("button", "Add project").click().await?;
     page.get_by_text("On Desk").wait_for().await?;
-    // The field moves up when these come.
+    // Until now it may be the project of another case. The field moves up when the rest comes.
+    page.get_by_text(pc.work.display().to_string().as_str())
+        .wait_for()
+        .await?;
     page.get_by_text("Fixture").first().wait_for().await?;
     page.get_by_text("This folder").first().wait_for().await?;
     Ok(())
@@ -413,6 +416,8 @@ async fn keys(page: &Page) -> Result<()> {
     page.get_by_role("button", "Queue").click().await?;
     let waiting = page.get_by_role("group", "Queued messages");
     waiting.get_by_text("later").wait_for().await?;
+    let sent = "() => { const f = document.activeElement; return f?.tagName === 'TEXTAREA' && !f.disabled && !f.value; }";
+    page.wait_for_function(sent).await?;
     field.press("Alt+ArrowUp").await?;
     waiting.wait_for_state(State::Hidden).await?;
     ensure!(field.input_value().await? == "later", "nothing came back");

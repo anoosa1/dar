@@ -378,8 +378,12 @@ pub fn Composer(
                     error.try_set(e.message);
                 }
             }
-            // The field was disabled while it was sent.
-            if let Some(field) = field.try_get_untracked().flatten() {
+            // The field was disabled while it was sent, and still is until the page follows
+            // `busy`. On a phone the keyboard stays away.
+            if let Some(field) = field.try_get_untracked().flatten()
+                && !super::preview::media("(pointer: coarse)")
+            {
+                field.set_disabled(false);
                 focus_prevent_scroll(&field);
             }
         });

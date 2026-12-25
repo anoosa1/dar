@@ -51,7 +51,7 @@ impl Size {
     }
 }
 
-fn media(query: &str) -> bool {
+pub(super) fn media(query: &str) -> bool {
     let list = window().match_media(query).ok().flatten();
     list.is_some_and(|m| m.matches())
 }
