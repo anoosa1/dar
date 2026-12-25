@@ -18,12 +18,12 @@ use super::store::{Failure, Pcs};
 use crate::agent::surfaces::ContextChip;
 use crate::agent::workspace::{
     AgentModel, AgentThread, AttachButton, ContextMeter, ModelPicker, PromptInput, SlashCommand,
-    files_from_list, focus_prevent_scroll, local_storage, session_storage, storage_get,
+    files_from_list, focus_prevent_scroll, local_storage, long_text, session_storage, storage_get,
     storage_remove, storage_set,
 };
 use crate::icons::Icon;
 use crate::random_uuid;
-use crate::ui::{ActionMenu, MenuAction};
+use crate::ui::{ActionMenu, MenuAction, document, listen};
 
 /// The settings last used in any thread, for the next new one.
 const LAST_USED: &str = "dar.agent.pc.settings";
@@ -403,13 +403,73 @@ pub fn Composer(
             }
         });
     };
-    let stop = move |_| {
+    let stop = move || {
         spawn_local(async move {
             if let Err(e) = pcs.stop().await {
                 error.try_set(e.message);
             }
         });
     };
+
+    let on_key = move |e: web_sys::KeyboardEvent| {
+        let inside = field.get_untracked().is_some_and(|f| is_focused(&f));
+        if !inside || e.default_prevented() || !draft.with_untracked(String::is_empty) {
+            return;
+        }
+        if e.key() == "Escape" && active.get_untracked() {
+            e.prevent_default();
+            stop();
+        } else if e.key() == "ArrowUp" && e.alt_key() {
+            let last = state.with_untracked(|s| s.queue.iter().rfind(|q| editable(q)).cloned());
+            if let Some(last) = last {
+                e.prevent_default();
+                draft.set(last.content);
+                act(QueueChange::Remove { id: last.id });
+            }
+        }
+    };
+    // What is typed or pasted with nothing else in use belongs in the message.
+    if !side {
+        listen(&document(), "keydown", false, move |e| {
+            let Ok(e) = e.dyn_into::<web_sys::KeyboardEvent>() else {
+                return;
+            };
+            let held = e.ctrl_key() || e.meta_key() || e.alt_key() || e.is_composing();
+            let key = e.key();
+            let typed = key.chars().count() == 1 && key != " ";
+            if typed && !held && !e.default_prevented() && nothing_in_use() {
+                // The character itself arrives once the field has the focus.
+                if let Some(field) = field.try_get_untracked().flatten() {
+                    focus_prevent_scroll(&field);
+                }
+            }
+        });
+        listen(&document(), "paste", false, move |e| {
+            let Ok(e) = e.dyn_into::<web_sys::ClipboardEvent>() else {
+                return;
+            };
+            let Some(data) = e.clipboard_data() else {
+                return;
+            };
+            if e.default_prevented() || !nothing_in_use() {
+                return;
+            }
+            let mut pasted = files_from_list(data.files(), false);
+            pasted.extend(pasted.is_empty().then(|| long_text(&data)).flatten());
+            let text = data.get_data("text/plain").unwrap_or_default();
+            if !pasted.is_empty() {
+                add.run(pasted);
+            } else if !text.is_empty() {
+                draft.update(|d| d.push_str(&text));
+            } else {
+                return;
+            }
+            e.prevent_default();
+            if let Some(field) = field.try_get_untracked().flatten() {
+                focus_prevent_scroll(&field);
+            }
+        });
+    }
 
     // The agent's own commands, once a command is typed.
     let commands: RwSignal<Vec<AgentCommand>> = RwSignal::new(Vec::new());
@@ -492,7 +552,7 @@ pub fn Composer(
     };
 
     view! {
-        <form class="agent-composer-area pc-composer" on:submit=move |e| {
+        <form class="agent-composer-area pc-composer" on:keydown=on_key on:submit=move |e| {
             e.prevent_default();
             send(None, queue_first());
         }>
@@ -600,7 +660,7 @@ pub fn Composer(
                         view! { <button type="button" class="agent-queue-button" title=title disabled=busy on:click=move |_| send(None, !queue)>{label}</button> }
                     })}
                     {move || if active.get() && empty.get() {
-                        view! { <button type="button" class="agent-send agent-stop" aria-label="Stop" title="Stop" on:click=stop><span aria-hidden="true"/></button> }.into_any()
+                        view! { <button type="button" class="agent-send agent-stop" aria-label="Stop" title="Stop" on:click=move |_| stop()><span aria-hidden="true"/></button> }.into_any()
                     } else {
                         let label = move || {
                             if !active.get() { "Send" } else if habits.follow_up.get() == "queue" { "Queue" } else { "Send into the running turn" }
@@ -663,6 +723,25 @@ fn mark_drop(event: &web_sys::DragEvent, on: bool) {
     }
 }
 
+fn is_focused(el: &web_sys::Element) -> bool {
+    document().active_element().as_ref() == Some(el)
+}
+
+/// Whether no field, button, menu or dialog would take what is typed.
+fn nothing_in_use() -> bool {
+    let free = document().active_element().is_none_or(|el| {
+        el.matches("body,main,article,section,button")
+            .unwrap_or(false)
+    });
+    let open = document().query_selector("dialog[open],[data-editor-pane],[role=menu]");
+    free && matches!(open, Ok(None))
+}
+
+/// Whether a message that waits can go back into the field.
+fn editable(message: &Queued) -> bool {
+    message.attachments.is_empty() && message.origin.is_none()
+}
+
 /// Messages that are sent after this turn.
 #[component]
 fn Waiting(
@@ -691,7 +770,7 @@ fn Waiting(
                         let before = i.checked_sub(1).map(|i| list[i].id.clone());
                         let files = item.attachments.len();
                         let from = item.origin.as_ref().map(from_words);
-                        let typed = from.is_none();
+                        let can_edit = editable(item);
                         view! {
                             <div class="agent-queued">
                                 <Icon name="clock"/>
@@ -707,7 +786,7 @@ fn Waiting(
                                 <button type="button" class="text-button" on:click=move |_| act.run(QueueChange::SendNow { id: id.get_value() })>
                                     {move || if active.get() { "Join turn" } else { "Send now" }}
                                 </button>
-                                {(files == 0 && typed).then(|| view! {
+                                {can_edit.then(|| view! {
                                     <button type="button" class="icon-button" aria-label="Edit" title="Edit" disabled=move || !draft.with(String::is_empty)
                                         on:click=move |_| {
                                             draft.set(text.get_value());

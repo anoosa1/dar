@@ -373,9 +373,74 @@ async fn a_thread_is_searched_edited_and_forked(t: &Ctx) -> Result<()> {
         .wait_for()
         .await?;
     ensure!(main.get_by_text("only talk").count().await? == 0);
+    keys(&page).await?;
     let errors = errors.lock().unwrap().clone();
     ensure!(errors.is_empty(), "errors on the page: {errors:?}");
     context.close().await?;
+    Ok(())
+}
+
+/// What the keyboard does in a thread that has one turn.
+async fn keys(page: &Page) -> Result<()> {
+    // Typed with nothing in use: it goes to the message.
+    let field = page.get_by_label("Message");
+    let leave = "() => document.activeElement.blur()";
+    page.evaluate(leave).await?;
+    page.keyboard().press("w").await?;
+    page.keyboard().press("a").await?;
+    field.press("End").await?;
+    ensure!(field.input_value().await? == "wa", "typing does not reach");
+    field.fill("").await?;
+
+    // A long text becomes a file, wherever it is pasted.
+    page.evaluate(leave).await?;
+    page.evaluate(
+        "() => { const d = new DataTransfer(); d.setData('text/plain', 'line\\n'.repeat(8000)); \
+         document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); }",
+    )
+    .await?;
+    page.get_by_role("button", "Remove pasted-text.txt")
+        .click()
+        .await?;
+
+    // The last message that waits comes back, and Escape stops the turn.
+    send(page, "wait").await?;
+    page.get_by_text("Waiting for you.").wait_for().await?;
+    field.fill("later").await?;
+    page.get_by_role("button", "Queue").click().await?;
+    let waiting = page.get_by_role("group", "Queued messages");
+    waiting.get_by_text("later").wait_for().await?;
+    field.press("Alt+ArrowUp").await?;
+    waiting.wait_for_state(State::Hidden).await?;
+    ensure!(field.input_value().await? == "later", "nothing came back");
+    field.fill("").await?;
+    field.press("Escape").await?;
+    turns(page, 2).await?;
+
+    // The next thread in the list, or the one before, and the way back.
+    let open = "() => document.querySelector('.agent-thread-select[aria-current]')?.title";
+    let changed = "t => { const now = document.querySelector('.agent-thread-select[aria-current]')?.title; return now && now !== t; }";
+    let first = page.evaluate(open).await?;
+    let at_top = page
+        .evaluate(
+            "() => document.querySelector('.agent-thread-select').hasAttribute('aria-current')",
+        )
+        .await?;
+    let (there, back) = if at_top == true {
+        ("]", "[")
+    } else {
+        ("[", "]")
+    };
+    page.keyboard()
+        .press(&format!("Control+Shift+{there}"))
+        .await?;
+    page.wait_for_function_with(changed, first.clone()).await?;
+    let second = page.evaluate(open).await?;
+    page.keyboard()
+        .press(&format!("Control+Shift+{back}"))
+        .await?;
+    page.wait_for_function_with(changed, second).await?;
+    ensure!(page.evaluate(open).await? == first, "not back");
     Ok(())
 }
 

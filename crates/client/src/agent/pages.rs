@@ -844,14 +844,17 @@ pub fn AgentSettingsModal(
                                                 <dt>"Ctrl / Cmd P"</dt><dd>"Command palette: actions, threads, surfaces and projects"</dd>
                                                 <dt>"Ctrl / Cmd Shift O"</dt><dd>"New thread"</dd>
                                                 <dt>"Ctrl / Cmd B"</dt><dd>"Show or hide threads"</dd>
+                                                <dt>"Ctrl / Cmd Shift ["</dt><dd>"Previous thread; with ] the next one"</dd>
+                                                <dt>"Ctrl / Cmd J"</dt><dd>"Show or hide the terminal of a thread on a PC"</dd>
                                                 <dt>"Ctrl / Cmd F"</dt><dd>"Find in loaded thread messages"</dd>
                                                 <dt>{if sk == "enter" { "Enter" } else { "Ctrl / Cmd Enter" }}</dt><dd>"Run with the selected agent when connected; while running, follow up"</dd>
                                                 <dt>{if sk == "enter" { "Shift Enter" } else { "Enter" }}</dt><dd>"Insert a new line"</dd>
                                                 <dt>"/"</dt><dd>"Commands at the start of a message"</dd>
                                                 <dt>"@"</dt><dd>"Mention a workspace file"</dd>
                                                 <dt>"Up / Down"</dt><dd>"Previous prompts in an empty composer"</dd>
+                                                <dt>"Alt Up"</dt><dd>"Edit the last queued message of a thread on a PC"</dd>
                                                 <dt>"F2 / double-click"</dt><dd>"Rename the focused thread"</dd>
-                                                <dt>"Escape"</dt><dd>"Close menus; return from a phone panel"</dd>
+                                                <dt>"Escape"</dt><dd>"Close menus; return from a phone panel; in an empty field, stop the agent on a PC"</dd>
                                             </dl>
                                         </section>
                                     </div>

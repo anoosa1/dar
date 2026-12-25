@@ -53,6 +53,7 @@ const AGENT_IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "im
 const AGENT_ATTACHMENT_MAX_COUNT: usize = 4;
 const AGENT_ATTACHMENT_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const AGENT_MESSAGE_MAX_BYTES: usize = 16384;
+const LONG_PASTE_BYTES: usize = 32 * 1024;
 
 fn provider_of(model: &str) -> &'static str {
     Provider::of(model).id()
@@ -203,6 +204,25 @@ pub(super) fn scroll_into_view_block(el: &web_sys::Element, block: web_sys::Scro
     let opts = web_sys::ScrollIntoViewOptions::new();
     opts.set_block(block);
     el.scroll_into_view_with_scroll_into_view_options(&opts);
+}
+
+/// Opens the thread after or before the open one, in the order of the list.
+fn step_thread(next: bool) {
+    let Ok(rows) = document().query_selector_all(".agent-thread-select") else {
+        return;
+    };
+    let rows: Vec<web_sys::HtmlElement> = (0..rows.length())
+        .filter_map(|i| rows.item(i)?.dyn_into().ok())
+        .collect();
+    let open = rows.iter().position(|r| r.has_attribute("aria-current"));
+    let wanted = match (open, next) {
+        (None, _) => Some(0),
+        (Some(i), true) => i.checked_add(1),
+        (Some(i), false) => i.checked_sub(1),
+    };
+    if let Some(row) = wanted.and_then(|i| rows.get(i)) {
+        row.click();
+    }
 }
 
 fn is_narrow() -> bool {
@@ -2895,6 +2915,18 @@ struct ThreadFilesResult {
     items: Vec<String>,
 }
 
+/// Pasted text that is better read from a file.
+pub(super) fn long_text(data: &web_sys::DataTransfer) -> Option<web_sys::File> {
+    let text = data.get_data("text/plain").ok()?;
+    if text.len() < LONG_PASTE_BYTES {
+        return None;
+    }
+    let kind = web_sys::FilePropertyBag::new();
+    kind.set_type("text/plain");
+    let parts = js_sys::Array::of1(&JsValue::from_str(&text));
+    web_sys::File::new_with_str_sequence_and_options(&parts, "pasted-text.txt", &kind).ok()
+}
+
 #[component]
 pub(super) fn PromptInput(
     input_ref: NodeRef<html::Textarea>,
@@ -3139,6 +3171,7 @@ pub(super) fn PromptInput(
         let cur_val = value.get_untracked();
         let prompt_list = prompts.get_untracked();
         if key == "ArrowUp"
+            && !event.alt_key()
             && !prompt_list.is_empty()
             && sel_start == 0
             && sel_end == 0
@@ -3276,6 +3309,9 @@ pub(super) fn PromptInput(
                         if !pasted.is_empty() {
                             e.prevent_default();
                             cb.run(pasted);
+                        } else if any_file && let Some(file) = long_text(&dt) {
+                            e.prevent_default();
+                            cb.run(vec![file]);
                         }
                     }
                 }/>
@@ -6738,6 +6774,13 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         } else if key == "b" && !ke.shift_key() {
             ke.prevent_default();
             nav.update(|v| *v = !*v);
+        } else if key == "j" && !ke.shift_key() && is_pc.get_untracked() {
+            ke.prevent_default();
+            drawer_tab.set("shell");
+            terminal.update(|v| *v = !*v);
+        } else if ke.shift_key() && matches!(ke.code().as_str(), "BracketLeft" | "BracketRight") {
+            ke.prevent_default();
+            step_thread(ke.code() == "BracketRight");
         } else if key == "f"
             && !is_pc.get_untracked()
             && !thread_id.with_untracked(String::is_empty)
@@ -8126,6 +8169,12 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                 run: Callback::new(move |_| open_surface.run(SurfaceKind::Preview)),
             },
             SlashCommand {
+                name: "side".into(),
+                hint: "Ask something beside this thread".into(),
+                argument: None,
+                run: Callback::new(move |_| open_surface.run(SurfaceKind::SideChat)),
+            },
+            SlashCommand {
                 name: "prs".into(),
                 hint: "Open Dar Git pull requests & issues".into(),
                 argument: None,
@@ -8205,9 +8254,9 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     };
     // What the page itself can do for a thread on a PC; the agent there adds its own commands.
     let pc_commands = Signal::derive(move || {
-        const NAMES: [&str; 10] = [
-            "new", "model", "changes", "files", "preview", "shell", "rename", "settle", "settings",
-            "usage",
+        const NAMES: [&str; 11] = [
+            "new", "model", "changes", "files", "preview", "side", "shell", "rename", "settle",
+            "settings", "usage",
         ];
         let mut list = slash_commands.run(SlashControls {
             set_effort: Callback::new(|_| {}),
