@@ -7,7 +7,7 @@ use spacetimedb::{
     ViewContext,
 };
 
-use crate::scopes::{password_allows, valid_password_scope};
+use crate::scopes::{password_allows, repository_of, valid_password_scope};
 use crate::tables::*;
 use crate::{
     EnvAccess, Res, active_user, fail, from_session, now, opaque_id, run, service, unused_uuid,
@@ -396,7 +396,7 @@ pub fn insert_app_password(
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     if label.is_empty()
         || label.encode_utf16().count() > 100
-        || !valid_password_scope(scope)
+        || !(valid_password_scope(scope) || repository_of(scope).is_some())
         || !hex64
     {
         return fail("invalidInput");
@@ -476,6 +476,12 @@ pub fn service_revoke_app_password(ctx: &ReducerContext, sessionId: String, id: 
         .find(id)
         .filter(|p| p.user_id == user.id)
         .ok_or("notFound")?;
+    revoke_app_password(ctx, password);
+    crate::desktop::reset(ctx, &user.id);
+    Ok(())
+}
+
+pub(crate) fn revoke_app_password(ctx: &ReducerContext, password: AppPassword) {
     if let Some(session) = ctx.db.sessions().id().find(password.session_id.clone()) {
         ctx.db.sessions().id().update(Session {
             active: false,
@@ -486,8 +492,6 @@ pub fn service_revoke_app_password(ctx: &ReducerContext, sessionId: String, id: 
         revoked: true,
         ..password
     });
-    crate::desktop::reset(ctx, &user.id);
-    Ok(())
 }
 
 /// The live app password with this digest, for `username`.
@@ -533,6 +537,42 @@ pub fn service_protocol_authenticate(
             "files",
             if write { "write" } else { "read" },
         ) {
+            return fail("forbidden");
+        }
+        Ok(json!({ "sessionId": password.session_id, "username": user.username }).to_string())
+    })
+}
+
+/// Git over HTTPS: an app password with Files access, or a paired PC's password for one
+/// repository. `service_git` keeps the latter to its repository.
+#[spacetimedb::procedure]
+pub fn service_git_authenticate(
+    ctx: &mut ProcedureContext,
+    username: String,
+    digest: String,
+    write: bool,
+) -> String {
+    run(ctx, |tx| {
+        service(tx)?;
+        let (password, user) = protocol_password(tx, Some(&username), &digest)?;
+        let permission = if write { "write" } else { "read" };
+        if repository_of(&password.scope).is_some() {
+            // A paired PC stays paired, so its password does not run out while it is used.
+            let year = 365.0 * 86_400_000.0;
+            if password.expires_at < now(tx) + year / 2.0
+                && let Some(session) = tx.db.sessions().id().find(password.session_id.clone())
+            {
+                let expires_at = now(tx) + year;
+                tx.db.sessions().id().update(Session {
+                    expires_at,
+                    ..session
+                });
+                tx.db.app_passwords().id().update(AppPassword {
+                    expires_at,
+                    ..password.clone()
+                });
+            }
+        } else if !password_allows(&password.scope, "files", permission) {
             return fail("forbidden");
         }
         Ok(json!({ "sessionId": password.session_id, "username": user.username }).to_string())

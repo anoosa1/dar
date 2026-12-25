@@ -56,6 +56,17 @@ impl Git {
         index: Option<&Path>,
         input: Option<Vec<u8>>,
     ) -> Result<Vec<u8>> {
+        self.within(TIMEOUT, folder, args, index, input).await
+    }
+
+    async fn within(
+        &self,
+        limit: Duration,
+        folder: &Path,
+        args: &[&str],
+        index: Option<&Path>,
+        input: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
         let mut command = tokio::process::Command::new("git");
         command
             .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
@@ -86,7 +97,7 @@ impl Git {
             }
         };
         let run = async { tokio::join!(feed, child.wait_with_output()).1 };
-        let output = tokio::time::timeout(TIMEOUT, run)
+        let output = tokio::time::timeout(limit, run)
             .await
             .map_err(|_| failure("gitFailed", "Git took too long."))?
             .map_err(|e| failure("gitFailed", e.to_string()))?;
@@ -101,9 +112,46 @@ impl Git {
         }
     }
 
-    async fn run(&self, folder: &Path, args: &[&str]) -> Result<String> {
+    pub async fn run(&self, folder: &Path, args: &[&str]) -> Result<String> {
         let bytes = self.bytes(folder, args, None, None).await?;
         Ok(String::from_utf8_lossy(&bytes).trim_end().to_owned())
+    }
+
+    /// Runs what downloads a whole repository.
+    pub async fn download(&self, folder: &Path, args: &[&str]) -> Result<()> {
+        let limit = Duration::from_secs(30 * 60);
+        self.within(limit, folder, args, None, None).await?;
+        Ok(())
+    }
+
+    /// Brings a clone of a repository in Dar up to date before a new thread works on it.
+    /// Answers the commit to start from when the checked out files are behind.
+    pub async fn renew(&self, project: &Path) -> Option<String> {
+        self.run(project, &["config", "--get", crate::clone::MARK])
+            .await
+            .ok()?;
+        self.run(project, &["fetch", "-q", "origin"]).await.ok()?;
+        // Commits that are only here stay where they are.
+        self.run(
+            project,
+            &["merge-base", "--is-ancestor", "HEAD", "@{upstream}"],
+        )
+        .await
+        .ok()?;
+        let newest = self.run(project, &["rev-parse", "@{upstream}"]).await;
+        newest.ok()
+    }
+
+    /// The same for a thread that works in the clone itself: only when nothing there changed.
+    pub async fn renew_files(&self, project: &Path) {
+        let clean = self.run(project, &["status", "--porcelain"]).await;
+        if clean.is_ok_and(|s| s.is_empty())
+            && let Some(newest) = self.renew(project).await
+        {
+            let _ = self
+                .run(project, &["merge", "-q", "--ff-only", &newest])
+                .await;
+        }
     }
 
     /// The top folder of the repository a folder is in.
@@ -202,7 +250,12 @@ impl Git {
             .map_err(|e| failure("notWritable", format!("{}: {e}", root.display())))?;
         let branch = format!("dar/{short}");
         let target = path.to_string_lossy().into_owned();
-        let base = workspace.base.as_deref().unwrap_or("HEAD");
+        let newest = match &workspace.base {
+            None => self.renew(project).await,
+            Some(_) => None,
+        };
+        let base = workspace.base.as_deref().or(newest.as_deref());
+        let base = base.unwrap_or("HEAD");
         if base.starts_with('-') {
             return fail("invalidInput", "This is not a branch.");
         }

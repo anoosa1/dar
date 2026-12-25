@@ -400,7 +400,7 @@ pub async fn scan(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
                 return Err(AppError::with(
                     "workspaceTooLarge",
                     413,
-                    "This workspace exceeds 200 files, 1 MiB per file or 8 MiB total.",
+                    "This workspace exceeds 200 files, 1 MiB per file or 8 MiB total. Choose Add project, Repository in Dar, to work on it on a PC without these limits.",
                 ));
             }
             let mut file = tokio::fs::OpenOptions::new()

@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error, Message};
 use url::Url;
 
+use crate::clone;
 use crate::files;
 use crate::host::Host;
 use crate::preview;
@@ -91,6 +92,7 @@ fn info(host: &Host, providers: Vec<dar_agent_protocol::ProviderInfo>) -> Runner
         highest: policy.highest,
         terminal: policy.terminal,
         preview: policy.preview && preview::browser(&host.git.environment).is_some(),
+        repositories: true,
         providers,
     }
 }
@@ -262,6 +264,7 @@ pub async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<V
     match request {
         Request::Folders { path } => files::folders(&host.paths, &policy, &path),
         Request::Inspect { path } => files::inspect(&host.paths, &policy, &host.git, &path).await,
+        Request::Clone(repository) => clone::clone(host, &policy, repository).await,
         Request::Refresh {} => {
             let info = info(host, host.providers.detect().await);
             host.send(FromRunner::Info { info: info.clone() });

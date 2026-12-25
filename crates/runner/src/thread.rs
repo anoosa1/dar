@@ -631,6 +631,9 @@ impl Actor {
                 .add_worktree(&project, &root, &self.id, &workspace)
                 .await?;
             self.report_with(&workspace);
+        } else if !workspace.worktree && self.workspace.is_none() {
+            let project = crate::files::allowed(&self.host.paths, &policy, &message.folder)?;
+            self.host.git.renew_files(&project).await;
         }
         let place = Place {
             thread_id: self.id.clone(),

@@ -72,7 +72,8 @@ API at `/api/v1/git/repositories/<folderId>/conversion`. There is no new UI.
 - **Permanent:** `/dav/git/<folderId>.git`, unchanged by renames and moves.
 
 Both sign in with the username and an app password with Files access (read to clone and
-fetch, write to push).
+fetch, write to push). A PC with `dar-runner` gets its own password for each repository its
+[agents](agent-runner.md) work on.
 
 [Dar desktop](desktop.md#projects) uses the permanent address under
 `~/Dar/Projects`. It keeps the whole checkout outside file sync. Optional

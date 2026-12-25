@@ -4,7 +4,8 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use dar_agent_protocol::{
-    Attachment, PairingRequest, Reply, Request, Schedule, SendRequest, ToRunner, is_id,
+    Attachment, CloneRepository, PairingRequest, Reply, Request, Schedule, SendRequest, ToRunner,
+    is_id,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -285,6 +286,39 @@ async fn runners(r: &Api<'_>, segments: &[&str], body: Body) -> Result<Response>
                 return Err(AppError::invalid());
             }
             ok(hub.own_runner(r.user_id(), id)?.request(request).await?)
+        }
+        (&Method::POST, ["runners", id, "repository"]) => {
+            hub.check(session)?;
+            let body = r.body(body, 8192).await?;
+            let text = |name: &str| body.get(name).and_then(Value::as_str).map(str::to_owned);
+            let folder_id = text("folderId").ok_or_else(AppError::invalid)?;
+            let runner = hub.own_runner(r.user_id(), id)?;
+            let (password, digest) = auth::opaque_token();
+            let password_id = auth::uuid();
+            let document = json!({
+                "id": password_id, "runnerId": id, "folderId": folder_id, "digest": digest,
+            });
+            let lent = hub.page(session, "lendRepository", document).await?;
+            let request = Request::Clone(CloneRepository {
+                folder_id: folder_id.clone(),
+                name: lent["name"].as_str().unwrap_or_default().to_owned(),
+                username: r.username().to_owned(),
+                password,
+                path: text("path"),
+            });
+            let cloned = runner.request(request).await;
+            // After a lost connection the PC may have the new password, so both keep working.
+            let unknown = cloned
+                .as_ref()
+                .is_err_and(|e| matches!(e.code.as_str(), "runnerOffline" | "runnerTimeout"));
+            if !unknown {
+                let document = json!({
+                    "id": password_id, "runnerId": id, "folderId": folder_id,
+                    "arrived": cloned.is_ok(),
+                });
+                hub.page(session, "lentRepository", document).await?;
+            }
+            ok(cloned?)
         }
         _ => Err(AppError::not_found()),
     }

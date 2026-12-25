@@ -8,11 +8,20 @@ Threads on the server's isolated copies ([Claude Code](claude-code.md), [Codex](
 
 1. Install the package `dar-runner` and enable its user service (`lib/systemd/user/dar-runner.service`).
 2. Run `dar-runner connect https://your.dar` and open the address it prints. Check the code and type your password.
-3. In Agent, add a project **On a PC** and choose its folder.
+3. In Agent, add a project: a **Repository in Dar** or a **Folder on a PC**.
 
 `dar-runner status` shows the connection, the agents it found and the limits. Sign in to an agent with its own command
 (`claude`, `codex login`, `agy login`) in a terminal. `dar-runner disconnect` forgets the server; remove the PC in Agent settings too.
 A new version replaces the runner when the service restarts, which ends running turns.
+
+## Repositories in Dar
+
+The PC clones the repository (to `~/dar-repos/<name>`, or where you say) and the clone becomes the project. It is an
+ordinary clone: agents and you commit there and push to Dar. A new thread first fetches, so it starts from what Dar has.
+A clone that is already in that folder is used again.
+
+Dar makes a password for each repository and PC that opens nothing else. It is in `~/.local/state/dar-runner/repositories`,
+and among the app passwords in your account settings. A new clone replaces it, and removing the PC ends it.
 
 ## What may happen on a PC
 

@@ -39,6 +39,8 @@ const CONFIRMED: Duration = Duration::from_secs(24 * 3600);
 const PAIRING: Duration = Duration::from_secs(600);
 const PAIRINGS: usize = 200;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(100);
+/// A clone downloads a whole repository.
+const CLONE_TIMEOUT: Duration = Duration::from_secs(31 * 60);
 /// Events a slow page may fall behind before it must load again.
 const PAGE_EVENTS: usize = 2048;
 
@@ -519,8 +521,12 @@ impl Connection {
         if self.end.is_cancelled() {
             return Err(offline());
         }
+        let limit = match request {
+            Request::Clone(_) => CLONE_TIMEOUT,
+            _ => REQUEST_TIMEOUT,
+        };
         self.send(ToRunner::Request { id, request });
-        match tokio::time::timeout(REQUEST_TIMEOUT, answer).await {
+        match tokio::time::timeout(limit, answer).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(offline()),
             Err(_) => Err(AppError::with(

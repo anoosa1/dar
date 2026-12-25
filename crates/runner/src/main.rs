@@ -4,6 +4,7 @@ mod acp;
 mod app;
 mod cdp;
 mod claude;
+mod clone;
 mod codex;
 mod dialect;
 mod files;

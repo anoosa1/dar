@@ -19,9 +19,9 @@ use crate::agent::pages::{
     PageThreadInfo, PullRequestsPage, UsagePage,
 };
 use crate::agent::pc::{
-    AddPc, AgentCommand, AutomationsPage, Habits, Heard, PairSheet, PasswordSheet, PcDetails,
-    PcDraft, PcFolder, PcFolderPicker, PcPreview, PcReview, PcThread, Pcs, SideChats, WorkTree,
-    markdown as pc_markdown, push, source,
+    AddPc, AgentCommand, AutomationsPage, Failure, Habits, Heard, PairSheet, PasswordSheet,
+    PcDetails, PcDraft, PcFolder, PcFolderPicker, PcPreview, PcRepository, PcReview, PcThread, Pcs,
+    RepositoryPicker, SideChats, WorkTree, markdown as pc_markdown, push, source,
 };
 use crate::agent::surfaces::{
     AgentScheduleEntry, ContextChip, FilesSurface, PreviewSurface, ProjectScript,
@@ -33,7 +33,6 @@ use dar_agent_protocol::{ChangeScope, PC_SOURCE, Provider, ThreadStatus};
 
 use crate::api::{self, BrowserSession, Req, RequestError};
 use crate::dates::{local_date_time, local_time};
-use crate::files::types::FileTile;
 use crate::git::diff::{Diff, DiffStat, count_lines, unified_hunks};
 use crate::git::parts::HistoryBranch;
 use crate::history::history_failure;
@@ -961,28 +960,6 @@ struct ScrollPosition {
     following: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-struct PickerSelection {
-    id: String,
-    name: String,
-    kind: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-struct PickerCrumb {
-    id: String,
-    name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PickerPage {
-    folder: Option<PickerSelection>,
-    ancestors: Vec<PickerCrumb>,
-    items: Vec<PickerSelection>,
-    next_cursor: Option<String>,
-}
-
 // Agent preferences helpers (stored inside `shared::Preferences::rest`)
 fn pref_string_vec(prefs: &Option<Preferences>, key: &str) -> Vec<String> {
     prefs
@@ -1107,7 +1084,7 @@ struct SlashControls {
 }
 
 // ---------------------------------------------------------------------------
-// ProjectMark, AgentFolderPicker, ProjectEditor, ThreadChooser
+// ProjectMark, ProjectEditor, ThreadChooser
 // ---------------------------------------------------------------------------
 
 #[component]
@@ -1125,249 +1102,8 @@ pub(super) fn ProjectMark(#[prop(into)] name: String) -> impl IntoView {
     view! { <span class="agent-project-mark" data-tint=(hash % 5).to_string() aria-hidden="true">{initial}</span> }
 }
 
-/// Inline Files folder picker (`DarFilePicker` with `mode="folder"` and `allowRoot=false`).
-#[component]
-fn AgentFolderPicker(
-    #[prop(into)] disabled: Signal<bool>,
-    on_change: Callback<Option<PickerSelection>>,
-) -> impl IntoView {
-    let parent = RwSignal::new(String::new());
-    let cursor = RwSignal::new(String::new());
-    let previous: RwSignal<Vec<String>> = RwSignal::new(Vec::new());
-    let page: RwSignal<Option<PickerPage>> = RwSignal::new(None);
-    let error = RwSignal::new(String::new());
-    let attempt = RwSignal::new(0u32);
-    let query = RwSignal::new(String::new());
-    let selected: RwSignal<Option<PickerSelection>> = RwSignal::new(None);
-    let abort_ctrl: StoredValue<RefCell<Option<web_sys::AbortController>>, LocalStorage> =
-        StoredValue::new_local(RefCell::new(None));
-
-    let here = |value: &Option<PickerPage>| -> Option<PickerSelection> {
-        value
-            .as_ref()
-            .and_then(|p| p.folder.clone())
-            .map(|f| PickerSelection {
-                kind: "folder".into(),
-                ..f
-            })
-    };
-
-    Effect::new(move |_| {
-        attempt.track();
-        let p = parent.get();
-        let c = cursor.get();
-        abort_ctrl.with_value(|cell| {
-            if let Some(prev) = cell.borrow_mut().take() {
-                prev.abort();
-            }
-        });
-        let controller = web_sys::AbortController::new().expect("AbortController");
-        let signal = controller.signal();
-        abort_ctrl.with_value(|cell| *cell.borrow_mut() = Some(controller));
-        page.set(None);
-        error.set(String::new());
-        selected.set(None);
-        {
-            on_change.try_run(None);
-        };
-        let url = format!(
-            "/api/v1/files/picker?parentId={}&cursor={}&kind=folder",
-            encode_uri(&p),
-            encode_uri(&c)
-        );
-        spawn_local(async move {
-            match api::request::<PickerPage>(
-                &url,
-                Req {
-                    signal: Some(signal.clone()),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                Ok(value) => {
-                    if signal.aborted() {
-                        return;
-                    }
-                    let dest = value.folder.clone().map(|f| PickerSelection {
-                        kind: "folder".into(),
-                        ..f
-                    });
-                    page.try_set(Some(value));
-                    {
-                        on_change.try_run(dest);
-                    };
-                }
-                Err(e) => {
-                    if !signal.aborted() {
-                        error.try_set(if e.message.is_empty() {
-                            "Folders could not be loaded.".into()
-                        } else {
-                            e.message
-                        });
-                    }
-                }
-            }
-        });
-    });
-
-    on_cleanup(move || {
-        abort_ctrl.with_value(|cell| {
-            if let Some(prev) = cell.borrow_mut().take() {
-                prev.abort();
-            }
-        });
-    });
-
-    let browse = move |id: String| {
-        parent.set(id);
-        cursor.set(String::new());
-        previous.set(Vec::new());
-        query.set(String::new());
-    };
-
-    let choose = move |item: PickerSelection| {
-        let next = if selected.with_untracked(|s| s.as_ref().is_some_and(|cur| cur.id == item.id)) {
-            None
-        } else {
-            Some(item)
-        };
-        selected.set(next.clone());
-        {
-            on_change.try_run(next.or_else(|| page.with_untracked(|p| here(p))));
-        };
-    };
-
-    let items = Memo::new(move |_| {
-        let needle = query.get().trim().to_lowercase();
-        page.with(|p| {
-            p.as_ref()
-                .map(|p| {
-                    p.items
-                        .iter()
-                        .filter(|item| item.name.to_lowercase().contains(&needle))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        })
-    });
-
-    let up = move || -> Option<String> {
-        page.with(|p| {
-            p.as_ref().and_then(|p| {
-                p.folder
-                    .as_ref()
-                    .map(|_| p.ancestors.last().map(|a| a.id.clone()).unwrap_or_default())
-            })
-        })
-    };
-
-    let destination = move || selected.get().or_else(|| page.with(|p| here(p)));
-
-    view! {
-        <section class="dar-file-picker" aria-label="Dar folder picker" aria-busy=move || (page.with(Option::is_none) && error.with(String::is_empty)).to_string()>
-            <div class="dar-picker-head">
-                <button type="button" class="icon-button" aria-label="Up one folder" title="Up one folder" disabled=move || disabled.get() || up().is_none() on:click=move |_| if let Some(id) = up() { browse(id); }><Icon name="back"/></button>
-                <nav class="dar-picker-path" aria-label="Folder path">
-                    {move || {
-                        let current = page.get();
-                        let has_folder = current.as_ref().and_then(|p| p.folder.as_ref()).is_some();
-                        view! {
-                            {if has_folder {
-                                view! { <button type="button" disabled=move || disabled.get() on:click=move |_| browse(String::new())>"All files"</button> }.into_any()
-                            } else {
-                                view! { <strong aria-current="location">"All files"</strong> }.into_any()
-                            }}
-                            {current.as_ref().map(|p| p.ancestors.iter().map(|part| {
-                                let id = part.id.clone();
-                                let name = part.name.clone();
-                                view! { <span><Icon name="chevron"/><button type="button" disabled=move || disabled.get() on:click=move |_| browse(id.clone())>{name}</button></span> }
-                            }).collect_view())}
-                            {current.as_ref().and_then(|p| p.folder.as_ref()).map(|folder| {
-                                let name = folder.name.clone();
-                                view! { <span><Icon name="chevron"/><strong aria-current="location">{name}</strong></span> }
-                            })}
-                        }
-                    }}
-                </nav>
-            </div>
-            <div class="dar-picker-search">
-                <Icon name="search"/>
-                <input type="search" aria-label="Filter folders in this folder" placeholder="Filter folders" prop:value=move || query.get() disabled=move || disabled.get() || page.with(Option::is_none)
-                    on:input=move |e| query.set(event_target_value(&e))
-                    on:keydown=move |e| if e.key() == "Enter" { e.prevent_default(); }/>
-            </div>
-            {move || {
-                if !error.with(String::is_empty) {
-                    view! { <div class="dar-picker-state" role="alert"><p class="error">{error.get()}</p><button type="button" class="secondary-button" on:click=move |_| attempt.update(|n| *n += 1)>"Retry"</button></div> }.into_any()
-                } else if page.with(Option::is_none) {
-                    view! { <p class="dar-picker-state muted" role="status">"Loading folders\u{2026}"</p> }.into_any()
-                } else {
-                    let list_label = page.with(|p| p.as_ref().and_then(|p| p.folder.as_ref()).map(|f| f.name.clone()).unwrap_or_else(|| "All files".into()));
-                    let next_cursor = page.with(|p| p.as_ref().and_then(|p| p.next_cursor.clone()));
-                    let list_items = items.get();
-                    let is_empty = list_items.is_empty();
-                    view! {
-                        <ul class="dar-picker-list" aria-label=list_label>
-                            {list_items.into_iter().map(|item| {
-                                let pressed = selected.with(|s| s.as_ref().is_some_and(|cur| cur.id == item.id));
-                                let is_folder = item.kind == "folder";
-                                let id_dbl = item.id.clone();
-                                let id_key = item.id.clone();
-                                let id_open = item.id.clone();
-                                let item_choose = item.clone();
-                                let name_label = item.name.clone();
-                                view! {
-                                    <li class=if pressed { "is-selected" } else { "" }>
-                                        <button type="button" class="dar-picker-row" disabled=move || disabled.get() aria-pressed=pressed.to_string()
-                                            on:click=move |_| choose(item_choose.clone())
-                                            on:dblclick=move |_| if is_folder { browse(id_dbl.clone()); }
-                                            on:keydown=move |e| if is_folder && (e.key() == "ArrowRight" || (e.key() == "Enter" && e.shift_key())) { e.prevent_default(); browse(id_key.clone()); }>
-                                            <FileTile kind=item.kind.clone() name=item.name.clone() media_type=""/>
-                                            <span>{item.name.clone()}</span>
-                                            {pressed.then(|| view! { <Icon name="check"/> })}
-                                        </button>
-                                        {is_folder.then(|| view! {
-                                            <button type="button" class="icon-button dar-picker-open" aria-label=format!("Open {name_label}") title="Open folder" disabled=move || disabled.get() on:click=move |_| browse(id_open.clone())><Icon name="chevron"/></button>
-                                        })}
-                                    </li>
-                                }
-                            }).collect_view()}
-                        </ul>
-                        {is_empty.then(|| view! { <p class="dar-picker-state muted">{if query.with(String::is_empty) { "No folders here." } else { "No matching folders here." }}</p> })}
-                        {(previous.with(|v| !v.is_empty()) || next_cursor.is_some()).then(|| {
-                            let has_next = next_cursor.is_some();
-                            let next_c = next_cursor.clone();
-                            view! {
-                                <div class="dar-picker-pages">
-                                    <button type="button" class="text-button" disabled=move || disabled.get() || previous.with(Vec::is_empty) on:click=move |_| {
-                                        let prev_val = previous.with_untracked(|v| v.last().cloned().unwrap_or_default());
-                                        cursor.set(prev_val);
-                                        previous.update(|v| { v.pop(); });
-                                    }>"Previous"</button>
-                                    <button type="button" class="text-button" disabled=move || disabled.get() || !has_next on:click=move |_| {
-                                        if let Some(ref nc) = next_c {
-                                            let cur = cursor.get_untracked();
-                                            previous.update(|v| v.push(cur));
-                                            cursor.set(nc.clone());
-                                        }
-                                    }>"Next"</button>
-                                </div>
-                            }
-                        })}
-                    }.into_any()
-                }
-            }}
-            <p class="dar-picker-selection" role="status">
-                {move || match destination() {
-                    Some(dest) => view! { <Icon name=if dest.kind == "folder" { "folder" } else { "file" }/><span>"Destination: "<strong>{dest.name}</strong></span> }.into_any(),
-                    None => view! { <span>"Open a folder to use it."</span> }.into_any(),
-                }}
-            </p>
-        </section>
-    }
-}
+/// Added as a project on a PC once the PC has cloned it.
+const REPOSITORY: &str = "repository";
 
 #[component]
 fn ProjectEditor(
@@ -1377,16 +1113,12 @@ fn ProjectEditor(
     on_created: Callback<AgentProject>,
     on_close: Callback<()>,
 ) -> impl IntoView {
-    // A connected PC is where most projects are.
-    let has_pc = pcs
-        .runners
-        .with_untracked(|l| l.as_ref().is_some_and(|l| !l.is_empty()));
     // A memo, so that news about a PC does not start the folder picker anew.
     let no_pc = Memo::new(move |_| pcs.runners.with(|l| l.as_ref().is_some_and(Vec::is_empty)));
-    let kind = RwSignal::new(if has_pc { PC_SOURCE } else { "files" }.to_owned());
+    let kind = RwSignal::new(REPOSITORY.to_owned());
+    let dar_repository: RwSignal<Option<PcRepository>> = RwSignal::new(None);
     let pc_folder: RwSignal<Option<PcFolder>> = RwSignal::new(None);
     let repository = RwSignal::new(String::new());
-    let folder: RwSignal<Option<PickerSelection>> = RwSignal::new(None);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(String::new());
     let id = StoredValue::new(random_uuid());
@@ -1398,8 +1130,8 @@ fn ProjectEditor(
     let name = Memo::new(move |_| {
         if kind.get() == PC_SOURCE {
             pc_folder.get().map(|f| f.name()).unwrap_or_default()
-        } else if kind.get() == "files" {
-            folder.get().map(|f| f.name).unwrap_or_default()
+        } else if kind.get() == REPOSITORY {
+            dar_repository.get().map(|r| r.name).unwrap_or_default()
         } else {
             let trimmed = repository.get();
             let trimmed = trimmed.trim().trim_end_matches('/');
@@ -1416,13 +1148,25 @@ fn ProjectEditor(
         error.set(String::new());
         let k = kind.get_untracked();
         let n = name.get_untracked();
-        if k == PC_SOURCE {
-            let Some(chosen) = pc_folder.get_untracked() else {
-                return busy.set(false);
-            };
+        if k == PC_SOURCE || k == REPOSITORY {
+            let folder = pc_folder.get_untracked().filter(|_| k == PC_SOURCE);
+            let repository = dar_repository.get_untracked().filter(|_| k == REPOSITORY);
             let id = id.get_value();
             spawn_local(async move {
-                let made = pcs.create_project(&id, &n, &chosen.runner, &chosen.path);
+                let made = async {
+                    let folder = match (folder, repository) {
+                        (Some(folder), _) => folder,
+                        (None, Some(repository)) => pcs.clone_repository(repository).await?,
+                        (None, None) => {
+                            return Err(Failure {
+                                code: "invalidInput".into(),
+                                message: "Choose what the project is.".into(),
+                            });
+                        }
+                    };
+                    pcs.create_project(&id, &n, &folder.runner, &folder.path)
+                        .await
+                };
                 match made.await {
                     Ok(project) => {
                         on_created.try_run(project);
@@ -1435,16 +1179,11 @@ fn ProjectEditor(
             });
             return;
         }
-        let source_ref = if k == "git" {
-            repository.get_untracked()
-        } else {
-            folder.get_untracked().map(|f| f.id).unwrap_or_default()
-        };
         let body = json!({
             "id": id.get_value(),
             "name": n,
             "sourceType": k,
-            "sourceRef": source_ref,
+            "sourceRef": repository.get_untracked(),
         })
         .to_string();
         let signal = controller.with_value(|c| c.signal());
@@ -1482,17 +1221,19 @@ fn ProjectEditor(
                 <label>
                     "Project source"
                     <Select
-                        options=vec![(PC_SOURCE.into(), "Folder on a PC".into()), ("files".into(), "Dar Files folder".into()), ("git".into(), "Git repository".into())]
+                        options=vec![(REPOSITORY.into(), "Repository in Dar".into()), (PC_SOURCE.into(), "Folder on a PC".into()), ("git".into(), "Public Git repository".into())]
                         value=kind
                     />
                 </label>
-                {move || if kind.get() == PC_SOURCE {
+                {move || if kind.get() != "git" {
                     if no_pc.get() {
                         view! { <AddPc on_code=on_pair/> }.into_any()
+                    } else if kind.get() == REPOSITORY {
+                        view! { <RepositoryPicker pcs=pcs disabled=busy chosen=dar_repository/> }.into_any()
                     } else {
                         view! { <PcFolderPicker pcs=pcs disabled=busy chosen=pc_folder/> }.into_any()
                     }
-                } else if kind.get() == "git" {
+                } else {
                     view! {
                         <label>
                             "Repository URL"
@@ -1501,10 +1242,6 @@ fn ProjectEditor(
                                 on:input=move |e| repository.set(event_target_value(&e))/>
                         </label>
                         <p class="muted small">"Use a public HTTPS repository on an administrator-enabled host."</p>
-                    }.into_any()
-                } else {
-                    view! {
-                        <AgentFolderPicker disabled=Signal::derive(move || busy.get()) on_change=Callback::new(move |sel| folder.set(sel))/>
                     }.into_any()
                 }}
                 {move || {
@@ -1517,8 +1254,8 @@ fn ProjectEditor(
                 }}
                 <div class="dialog-actions">
                     <button type="button" class="secondary-button" on:click=move |_| { on_close.try_run(()); } disabled=move || busy.get()>"Cancel"</button>
-                    <button class="primary-button" disabled=move || busy.get() || name.with(String::is_empty) || (kind.get() == "files" && folder.with(Option::is_none))>
-                        {move || if busy.get() { "Adding\u{2026}" } else { "Add project" }}
+                    <button class="primary-button" disabled=move || busy.get() || name.with(String::is_empty)>
+                        {move || if busy.get() && kind.get() == REPOSITORY { "Cloning\u{2026}" } else if busy.get() { "Adding\u{2026}" } else { "Add project" }}
                     </button>
                 </div>
             </form>

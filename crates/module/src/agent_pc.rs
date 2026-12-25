@@ -79,6 +79,23 @@ fn own_runner(ctx: &ReducerContext, user_id: &str, id: &str) -> Res<AgentRunner>
         .ok_or_else(|| "notFound".to_owned())
 }
 
+/// The passwords with which a PC reaches repositories in Dar: one of them, or all.
+fn repository_passwords(
+    ctx: &ReducerContext,
+    user_id: &str,
+    folder_id: Option<&str>,
+    runner_id: &str,
+) -> Vec<AppPassword> {
+    let mut found: Vec<AppPassword> = ctx.db.app_passwords().user_id().filter(user_id).collect();
+    found.retain(|p| {
+        !p.revoked
+            && crate::scopes::repository_of(&p.scope).is_some_and(|(folder, runner)| {
+                runner == runner_id && folder_id.is_none_or(|id| id == folder)
+            })
+    });
+    found
+}
+
 fn runner_json(r: &AgentRunner) -> Value {
     json!({
         "id": r.id, "name": r.name, "online": false, "createdAt": r.created_at, "seenAt": r.seen_at,
@@ -433,6 +450,24 @@ struct AddRunner {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LendRepository {
+    id: String,
+    runner_id: String,
+    folder_id: String,
+    digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LentRepository {
+    id: String,
+    runner_id: String,
+    folder_id: String,
+    arrived: bool,
+}
+
+#[derive(Deserialize)]
 struct RenameRunner {
     id: String,
     name: String,
@@ -567,8 +602,43 @@ pub fn page_operation(
             let p: Id = parse(document)?;
             let old = own_runner(ctx, user_id, &p.id)?;
             let changed = interrupt(ctx, &old.id, &[], "This PC was removed from Dar.")?;
+            for password in repository_passwords(ctx, user_id, None, &old.id) {
+                crate::auth::revoke_app_password(ctx, password);
+            }
             ctx.db.agent_runners().id().delete(old.id.clone());
             Ok(json!({ "id": old.id, "threads": changed }))
+        }
+        // A repository in Dar that a PC gets to clone and push. The password that worked before
+        // is replaced only once the PC has the new one.
+        "lendRepository" => {
+            let p: LendRepository = parse(document)?;
+            valid_id(&p.id)?;
+            let runner = own_runner(ctx, user_id, &p.runner_id)?;
+            let info: RunnerInfo = parse(&runner.document)?;
+            if !info.repositories {
+                return fail("invalidInput");
+            }
+            let folder = ctx.db.file_entries().id().find(p.folder_id.clone());
+            let folder = folder.filter(|f| {
+                crate::files::access(ctx, f, user_id, crate::files::Unlock::Nobody).is_some()
+                    && ctx.db.file_repos().id().find(f.id.clone()).is_some()
+            });
+            let folder = folder.ok_or("notFound")?;
+            let scope = crate::scopes::repository_scope(&folder.id, &runner.id);
+            let label: String = format!("{} on {}", folder.name, runner.name);
+            let label: String = label.chars().take(50).collect();
+            crate::auth::insert_app_password(ctx, user_id, &p.id, &p.digest, &label, &scope)?;
+            Ok(json!({ "name": folder.name }))
+        }
+        "lentRepository" => {
+            let p: LentRepository = parse(document)?;
+            let runner = own_runner(ctx, user_id, &p.runner_id)?;
+            for password in repository_passwords(ctx, user_id, Some(&p.folder_id), &runner.id) {
+                if (password.id == p.id) != p.arrived {
+                    crate::auth::revoke_app_password(ctx, password);
+                }
+            }
+            Ok(json!({}))
         }
         "open" => {
             let p: ThreadId = parse(document)?;

@@ -61,6 +61,9 @@ pub fn password_allows(scope: &str, app: &str, permission: &str) -> bool {
 }
 
 pub fn password_scope_label(scope: &str) -> String {
+    if scope.starts_with("repository:") {
+        return "One Git repository, for the agents on a PC".into();
+    }
     let parts: Vec<String> = PASSWORD_APPS
         .iter()
         .filter_map(|&app| {

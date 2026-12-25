@@ -302,7 +302,7 @@ fn bounded(data: &AgentRunDocument) -> AgentRunDocument {
 /// Why a run stopped itself, in words the run owner can act on.
 fn stop_reason(error: &AppError) -> String {
     match error.code.as_str() {
-        "workspaceTooLarge" => "The working copy grew past Dar's limits (200 files, 1 MiB per file, 8 MiB total), so the run was stopped. Remove generated files such as dependencies or build output, then retry.".into(),
+        "workspaceTooLarge" => "The working copy grew past Dar's limits (200 files, 1 MiB per file, 8 MiB total), so the run was stopped. Remove generated files such as dependencies or build output, then retry. For a larger project, add its repository in Dar to a PC.".into(),
         "unsafeWorkspace" => "The working copy now contains a symbolic link or special file, so the run was stopped. Remove it, then retry.".into(),
         "workspaceChanged" => "A working copy file kept changing while Dar checked it, so the run was stopped. Retry when the command has finished.".into(),
         "unauthenticated" => "Your session ended while the run was working, so it was stopped. Sign in again and retry.".into(),

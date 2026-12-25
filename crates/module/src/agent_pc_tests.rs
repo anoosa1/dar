@@ -649,3 +649,54 @@ fn a_program_on_the_pc_uses_only_its_threads() {
         "invalidInput"
     );
 }
+
+#[test]
+fn a_pc_gets_a_password_for_one_repository() {
+    let pc = Pc::new();
+    let live = |scope: &str| {
+        let scope = scope.to_owned();
+        tx(&pc.test, move |ctx| {
+            use crate::tables::app_passwords;
+            use spacetimedb::Table;
+            let passwords = ctx.db.app_passwords();
+            let mine = passwords.iter().filter(|p| p.scope == scope && !p.revoked);
+            Ok(mine.count())
+        })
+        .unwrap()
+    };
+    let folder = uuid(50);
+    let lend = |n: u32| {
+        pc.page(
+            "lendRepository",
+            json!({ "id": uuid(n), "runnerId": RUNNER, "folderId": folder, "digest": format!("{n:064x}") }),
+        )
+    };
+    // Its runner must know how, and the folder must be a repository the user can open.
+    assert_eq!(lend(1).unwrap_err(), "invalidInput");
+    let hello = json!({ "info": { "protocol": 1, "repositories": true }, "active": [] });
+    pc.runner("hello", hello).unwrap();
+    assert_eq!(lend(1).unwrap_err(), "notFound");
+    tx(&pc.test, |ctx| {
+        crate::tests::own_repository(ctx, &folder);
+        Ok(())
+    })
+    .unwrap();
+    assert!(lend(1).is_ok());
+    let scope = crate::scopes::repository_scope(&folder, RUNNER);
+    let settle = |n: u32, arrived: bool| {
+        let document =
+            json!({ "id": uuid(n), "runnerId": RUNNER, "folderId": folder, "arrived": arrived });
+        pc.page("lentRepository", document).unwrap()
+    };
+    settle(1, true);
+    // One that did not arrive leaves the old one, one that did replaces it.
+    lend(2).unwrap();
+    settle(2, false);
+    assert_eq!(live(&scope), 1);
+    lend(3).unwrap();
+    assert_eq!(live(&scope), 2);
+    settle(3, true);
+    assert_eq!(live(&scope), 1);
+    pc.page("removeRunner", json!({ "id": RUNNER })).unwrap();
+    assert_eq!(live(&scope), 0);
+}

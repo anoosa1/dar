@@ -302,17 +302,24 @@ async fn agent_browser_flow(ctx: &Ctx) -> Result<()> {
         page.get_by_label("Message").press("Shift+Enter").await?;
         ensure!(page.get_by_label("Message").input_value().await? == "First line\n");
 
+        // Repositories in Dar need a PC. Projects of a Files folder from earlier versions stay.
         page.get_by_role("button", "New thread").first().click().await?;
         page.get_by_role("button", regex("^Project: .*Change project$")).click().await?;
         page.get_by_role("complementary", "Choose project").get_by_role("button", "Add project").click().await?;
-        let picker = page.get_by_role("region", "Dar folder picker");
-        picker.locator(".dar-picker-row").first().click().await?;
-        page.get_by_text(regex("^Destination:")).wait_for().await?;
-        ensure!(page.get_by_role("button", "Choose this folder").count().await? == 0);
-        page.locator("[data-editor-pane]").get_by_role("button", "Add project").click().await?;
-        page.get_by_label("Message").wait_for().await?;
-        page.locator("[data-editor-pane]").wait_for_state(State::Hidden).await?;
-        ensure!(url_param(&page.url(), "thread").is_none());
+        let editor = page.locator("[data-editor-pane]");
+        editor.get_by_text(contains("dar-runner connect")).first().wait_for().await?;
+        editor.get_by_role("button", "Cancel").click().await?;
+        page.locator(".agent-project-choice").first().click().await?;
+        editor.wait_for_state(State::Hidden).await?;
+        let folders = page.request().get(&format!("{base}/api/v1/files/picker?parentId=&kind=folder")).await?.json()?;
+        let folder = &folders["items"][0];
+        page.request()
+            .post(
+                &format!("{base}/api/v1/agent/projects"),
+                &[("origin", base.as_str()), ("x-csrf-token", csrf.as_str())],
+                json!({ "id": uuid(), "name": folder["name"], "sourceType": "files", "sourceRef": folder["id"] }),
+            )
+            .await?;
 
         let projects = page.request().get(&format!("{base}/api/v1/agent/projects")).await?.json()?;
         let project_items = projects["items"].as_array().context("project items")?;

@@ -867,6 +867,20 @@ fn locked_folder_preferences_and_public_links() {
     );
 }
 
+/// A folder of the test account that keeps history.
+pub(crate) fn own_repository(ctx: &ReducerContext, id: &str) {
+    create_folder_for(ctx, ACCOUNT, id, "", "project", Unlock::Nobody).unwrap();
+    ctx.db.file_repos().insert(FileRepo {
+        id: id.into(),
+        owner_id: ACCOUNT.into(),
+        head_id: String::new(),
+        sequence: 0,
+        revision: 1,
+        created_at: crate::now(ctx),
+        modified_at: crate::now(ctx),
+    });
+}
+
 #[test]
 fn conversion_inspection_reports_dependencies_without_mutating_the_tree() {
     let test = setup();

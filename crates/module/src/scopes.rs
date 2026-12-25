@@ -48,6 +48,16 @@ pub fn valid_password_scope(scope: &str) -> bool {
         })
 }
 
+/// What a paired PC gets to clone and push one repository, and nothing else.
+pub fn repository_scope(folder_id: &str, runner_id: &str) -> String {
+    format!("repository:{folder_id}:{runner_id}")
+}
+
+/// The repository and the PC of such a password.
+pub fn repository_of(scope: &str) -> Option<(&str, &str)> {
+    scope.strip_prefix("repository:")?.split_once(':')
+}
+
 pub fn password_allows(scope: &str, app: &str, permission: &str) -> bool {
     password_grants(scope)
         .iter()
@@ -71,5 +81,9 @@ mod tests {
         assert!(valid_password_scope("v2 files:read contacts:write"));
         assert!(!valid_password_scope("v2 files:read files:read"));
         assert!(!valid_password_scope("v2 mail:read"));
+        let one = repository_scope("folder", "pc");
+        assert_eq!(repository_of(&one), Some(("folder", "pc")));
+        assert!(password_grants(&one).is_empty());
+        assert!(!valid_password_scope(&one));
     }
 }

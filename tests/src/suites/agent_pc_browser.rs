@@ -1,9 +1,10 @@
 //! Agents on the user's PCs in a real browser: connecting one, a whole thread, and a phone.
 
 use super::agent_git_support::sign_in_at;
-use super::agent_pc_support::Pc;
+use super::agent_pc_support::{Pc, repository};
 use dar_acceptance::browser::{ContextOptions, State, contains, regex};
 use dar_acceptance::prelude::*;
+use dar_acceptance::ui;
 use std::fs;
 
 pub const SUITE: Suite = Suite {
@@ -14,6 +15,7 @@ pub const SUITE: Suite = Suite {
         case!(agents_and_automations_are_seen),
         case!(a_web_page_on_the_pc_is_used),
         case!(a_phone_can_do_it_too),
+        case!(a_repository_in_dar_becomes_a_project),
     ],
 };
 
@@ -37,7 +39,7 @@ async fn look(t: &Ctx, page: &Page, name: &str) -> Result<()> {
 /// Opens the address the PC shows, gives the password and a name, and adds `work` as a project.
 async fn connect(t: &Ctx, page: &Page, base: &str, pc: &mut Pc, name: &str) -> Result<()> {
     sign_in_at(page, base, "admin", PASSWORD).await?;
-    page.get_by_text("No files").wait_for().await?;
+    ui::signed_in(page).await?;
     let (mut child, code) = pc.begin(base)?;
     page.goto(&format!("{base}/agent?connect={code}")).await?;
     let connect = page.get_by_role("dialog", "Connect a PC");
@@ -72,6 +74,8 @@ async fn connect(t: &Ctx, page: &Page, base: &str, pc: &mut Pc, name: &str) -> R
     pc.start()?;
 
     let editor = page.locator("[data-editor-pane]");
+    let source = editor.get_by_role("combobox", "Project source");
+    ui::choose(&source, ui::Choice::Value("pc")).await?;
     editor.get_by_role("button", regex("^work")).click().await?;
     editor.get_by_text("Selected: work").wait_for().await?;
     look(t, page, &format!("{name}-folder")).await?;
@@ -749,5 +753,53 @@ async fn a_phone_can_do_it_too(t: &Ctx) -> Result<()> {
     page.get_by_role("button", "New automation").click().await?;
     look(t, &page, "phone-automation").await?;
     context.close().await?;
+    Ok(())
+}
+
+async fn a_repository_in_dar_becomes_a_project(t: &Ctx) -> Result<()> {
+    let instance = t.fixture().await?;
+    let session = login(&instance.base).await?;
+    let name = format!("Big {}", &uuid()[..6]);
+    repository(t, &session, &name).await?;
+    let browser = Browser::shared().await?;
+    for (width, height, view) in [(1440, 900, "desktop"), (390, 844, "phone")] {
+        let context = browser.new_context_sized(width, height).await?;
+        let page = context.new_page().await?;
+        let errors = page.collect_errors(|m| m.contains("Failed to load resource"));
+        let mut pc = Pc::new(t)?;
+        connect(
+            t,
+            &page,
+            &instance.base,
+            &mut pc,
+            &format!("{view}-repository"),
+        )
+        .await?;
+        page.get_by_role("button", regex("^Project: .*Change project$"))
+            .click()
+            .await?;
+        page.get_by_role("complementary", "Choose project")
+            .get_by_role("button", "Add project")
+            .click()
+            .await?;
+        let editor = page.locator("[data-editor-pane]");
+        let list = editor.get_by_role("region", "Repositories in Dar");
+        list.get_by_role("button", contains(name.as_str()))
+            .click()
+            .await?;
+        look(t, &page, &format!("{view}-repositories")).await?;
+        editor.get_by_role("button", "Add project").click().await?;
+        page.get_by_role("button", regex(&format!("^Project: {name}")))
+            .wait_for()
+            .await?;
+        send(&page, "work please").await?;
+        turns(&page, 1).await?;
+        let clone = pc.home.join("dar-repos").join(name.replace(' ', "-"));
+        ensure!(clone.join("file-229.txt").exists());
+        look(t, &page, &format!("{view}-repository-turn")).await?;
+        let errors = errors.lock().unwrap().clone();
+        ensure!(errors.is_empty(), "errors on the page: {errors:?}");
+        context.close().await?;
+    }
     Ok(())
 }

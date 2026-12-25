@@ -1513,7 +1513,8 @@ fn target_of(path: &str) -> Result<Target> {
     })
 }
 
-/// `/dav/git/<folderId>.git`: Git's smart HTTP protocol, signed in with an app password with Files access.
+/// `/dav/git/<folderId>.git`: Git's smart HTTP protocol, signed in with an app password with
+/// Files access or with the one a paired PC got for this repository.
 pub async fn handle_http(
     runtime: crate::http::Shared,
     method: &Method,
@@ -1576,7 +1577,7 @@ pub async fn handle_http(
     let auth = runtime
         .db
         .read(
-            "service_protocol_authenticate",
+            "service_git_authenticate",
             json!([user, crate::auth::digest_token(secret), write]),
         )
         .await?;

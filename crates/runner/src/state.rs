@@ -122,6 +122,11 @@ impl Paths {
         self.state.join("attachments").join(thread_id)
     }
 
+    /// The password for a repository in Dar that this PC cloned, as Git reads it.
+    pub fn repository(&self, folder_id: &str) -> PathBuf {
+        self.state.join("repositories").join(folder_id)
+    }
+
     /// Values the user typed for an agent, while its turn runs.
     pub fn secrets(&self, thread_id: &str) -> PathBuf {
         self.state.join("secrets").join(thread_id)
@@ -146,7 +151,7 @@ impl Paths {
         })
     }
 
-    fn expand(&self, folder: &str) -> PathBuf {
+    pub fn expand(&self, folder: &str) -> PathBuf {
         let path = match folder.strip_prefix('~') {
             Some(rest) => self.home.join(rest.trim_start_matches('/')),
             None => PathBuf::from(folder),

@@ -24,6 +24,8 @@ pub struct RunnerInfo {
     pub terminal: bool,
     /// A browser is there for previews, and its owner allows them.
     pub preview: bool,
+    /// It can clone repositories of this Dar.
+    pub repositories: bool,
     pub providers: Vec<ProviderInfo>,
 }
 
@@ -245,6 +247,9 @@ pub enum Request {
     Inspect {
         path: String,
     },
+    /// Clones a repository of this Dar, or finds the clone that is already there. Answers its
+    /// `path`.
+    Clone(CloneRepository),
     /// Looks for the agents again.
     Refresh {},
     /// Usage limits of each provider.
@@ -374,6 +379,26 @@ pub enum GitAction {
     Discard {
         paths: Vec<String>,
     },
+}
+
+/// A repository in Dar for a PC to work on. Its address is `/dav/git/<folderId>.git`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloneRepository {
+    pub folder_id: String,
+    pub name: String,
+    pub username: String,
+    /// Opens only this repository.
+    pub password: String,
+    /// Where it goes; the runner chooses when there is none.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+impl std::fmt::Debug for CloneRepository {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CloneRepository({})", self.folder_id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1,8 +1,9 @@
 //! Agents on the user's PCs: the real `dar-runner` with a stand-in for Claude Code.
 
 use super::agent_git_support::create_user;
-use super::agent_pc_support::{Page, Pc, Program, Thread, as_program};
+use super::agent_pc_support::{Page, Pc, Program, Thread, as_program, repository};
 use dar_acceptance::prelude::*;
+use dar_acceptance::session::client;
 use std::fs;
 use std::path::Path;
 
@@ -14,6 +15,7 @@ pub const SUITE: Suite = Suite {
         case!(changes_are_reviewed_committed_and_undone),
         case!(lost_connections_lose_nothing),
         case!(files_terminals_and_worktrees),
+        case!(repositories_in_dar_are_cloned_and_pushed),
         case!(threads_are_edited_forked_and_talked_about),
         case!(agents_start_others_and_prompts_start_by_themselves),
         case!(a_program_on_the_pc_needs_no_page),
@@ -840,4 +842,110 @@ async fn files_terminals_and_worktrees(t: &Ctx) -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     bail!("the worktree of a deleted thread is still there")
+}
+
+async fn repositories_in_dar_are_cloned_and_pushed(t: &Ctx) -> Result<()> {
+    let desk = Desk::new(t).await?;
+    let id = repository(t, &desk.session, "Big project").await?;
+    let route = format!("/api/v1/agent/runners/{}/repository", desk.runner);
+    let clone = async |body: Value| desk.session.post(&route, &body).await;
+
+    assert_eq!(clone(json!({ "folderId": uuid() })).await?.status, 404);
+    let made = clone(json!({ "folderId": id })).await?.expect(200)?;
+    let made = made.json()?;
+    let path = made["path"].as_str().context("a path")?.to_owned();
+    let folder = Path::new(&path).to_owned();
+    assert_eq!(folder, desk.pc.home.join("dar-repos/Big-project"));
+    assert!(folder.join("file-229.txt").exists());
+    let git = |args: &[&str]| {
+        let mut all = vec!["-C", &path];
+        all.extend(args);
+        desk.pc.git(&all)
+    };
+
+    // The password is not in the clone, and opens nothing but this repository.
+    let config = fs::read_to_string(folder.join(".git/config"))?;
+    let file = desk.pc.home.join("state/dar-runner/repositories").join(&id);
+    let secret = fs::read_to_string(&file)?;
+    let secret = secret.lines().find_map(|l| l.strip_prefix("password="));
+    let secret = secret.context("a password")?.to_owned();
+    assert!(!config.contains(&secret));
+    let other = repository(t, &desk.session, "Other").await?;
+    let base = &desk.session.base;
+    let reach = async |path: &str| -> Result<u16> {
+        let request = client().get(format!("{base}{path}"));
+        let answer = request.basic_auth("admin", Some(&secret)).send().await?;
+        Ok(answer.status().as_u16())
+    };
+    let refs = "info/refs?service=git-upload-pack";
+    assert_eq!(reach(&format!("/dav/git/{id}.git/{refs}")).await?, 200);
+    assert_eq!(reach(&format!("/dav/git/{other}.git/{refs}")).await?, 403);
+    assert_eq!(reach("/dav/files/admin/").await?, 403);
+
+    // An agent works in it like in any folder, and its commit goes to Dar.
+    let project = uuid();
+    desk.session
+        .post(
+            "/api/v1/agent/projects",
+            &json!({
+                "id": project, "name": "Big project", "sourceType": "pc",
+                "sourceRef": format!("{}:{path}", desk.runner),
+            }),
+        )
+        .await?
+        .expect(201)?;
+    let thread = async || -> Result<Thread<'_>> {
+        let id = uuid();
+        let new = json!({ "id": id, "projectId": project });
+        let made = desk.session.post("/api/v1/agent/threads", &new).await?;
+        made.expect(201)?;
+        Ok(Thread {
+            session: &desk.session,
+            id,
+        })
+    };
+    let first = thread().await?;
+    let mut page = Page::open(&desk.session, &first.id).await?;
+    first.send("edit", json!({})).await?;
+    page.turns(1).await?;
+    let commit = json!({ "action": { "kind": "commit", "message": "By an agent" } });
+    first.ask("gitAction", commit).await?;
+    let push = json!({ "action": { "kind": "push" } });
+    first.ask("gitAction", push).await?;
+    let head = git(&["rev-parse", "HEAD"])?;
+    let remote = git(&["ls-remote", "origin", "refs/heads/main"])?;
+    assert!(remote.starts_with(&head), "{remote}");
+
+    // A new thread in its own worktree starts from what Dar has now.
+    git(&["reset", "-q", "--hard", "HEAD~1"])?;
+    let second = thread().await?;
+    let workspace = json!({ "workspace": { "worktree": true } });
+    desk.session
+        .patch(&second.route("/state"), &workspace)
+        .await?
+        .expect(200)?;
+    let mut page = Page::open(&desk.session, &second.id).await?;
+    second.send("Hello", json!({})).await?;
+    page.turns(1).await?;
+    let tree = page.state["workspace"]["path"].as_str().context("a path")?;
+    assert!(Path::new(tree).join("made.txt").exists());
+
+    // Again: the clone that is there is used, with a new password. The old one is over.
+    let again = clone(json!({ "folderId": id })).await?.expect(200)?;
+    assert_eq!(again.json()?["path"], json!(path));
+    assert_eq!(reach(&format!("/dav/git/{id}.git/{refs}")).await?, 401);
+    git(&["fetch", "-q"])?;
+    // Another folder's files are never replaced.
+    let taken = json!({ "folderId": id, "path": desk.pc.work });
+    assert_ne!(clone(taken).await?.status, 200);
+    let outside = json!({ "folderId": id, "path": "/tmp/dar-outside" });
+    assert_ne!(clone(outside).await?.status, 200);
+
+    // Without the PC its passwords are over too.
+    desk.session
+        .delete(&format!("/api/v1/agent/runners/{}", desk.runner))
+        .await?
+        .expect(200)?;
+    assert!(git(&["fetch", "-q"]).is_err());
+    Ok(())
 }

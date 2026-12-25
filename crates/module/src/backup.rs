@@ -115,7 +115,8 @@ pub fn service_history(
 }
 
 /// Git over HTTPS for tracked folders: app passwords with Files access (read to clone and fetch,
-/// write to push) and browser sessions (bundle downloads).
+/// write to push), a paired PC's password for one repository, and browser sessions (bundle
+/// downloads).
 #[spacetimedb::procedure]
 pub fn service_git(
     ctx: &mut ProcedureContext,
@@ -139,18 +140,20 @@ pub fn service_git(
         {
             return fail("forbidden");
         }
-        if password.is_some_and(|p| {
-            p.revoked
-                || p.expires_at <= now(tx)
-                || !crate::scopes::password_allows(
-                    &p.scope,
+        let p = object(&document, 64 * 1024 * 1024)?;
+        if password.is_some_and(|password| {
+            let allowed = match crate::scopes::repository_of(&password.scope) {
+                Some((folder, _)) => p.get("folderId").and_then(|v| v.as_str()) == Some(folder),
+                None => crate::scopes::password_allows(
+                    &password.scope,
                     "files",
                     if write { "write" } else { "read" },
-                )
+                ),
+            };
+            password.revoked || password.expires_at <= now(tx) || !allowed
         }) {
             return fail("forbidden");
         }
-        let p = object(&document, 64 * 1024 * 1024)?;
         let files = HistoryFiles {
             user_id: &user.id,
             unlock: Unlock::Session(&sessionId),

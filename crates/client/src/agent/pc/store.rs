@@ -20,6 +20,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::JsFuture;
 
+use super::project::PcFolder;
+use super::repository::PcRepository;
 use crate::api::{self, BrowserSession, Req};
 
 const BASE: &str = "/api/v1/agent";
@@ -671,6 +673,26 @@ impl Pcs {
         });
         self.request("POST", &format!("{BASE}/projects"), Some(body))
             .await
+    }
+
+    /// Repositories the user can open in Dar.
+    pub async fn repositories<T: DeserializeOwned>(self) -> Result<T> {
+        self.request("GET", "/api/v1/git/repositories", None).await
+    }
+
+    /// Clones a repository in Dar to a PC; answers the folder it is in.
+    pub async fn clone_repository(self, wanted: PcRepository) -> Result<PcFolder> {
+        #[derive(Deserialize)]
+        struct Cloned {
+            path: String,
+        }
+        let route = format!("{BASE}/runners/{}/repository", wanted.runner);
+        let body = json!({ "folderId": wanted.id, "path": wanted.folder });
+        let cloned: Cloned = self.request("POST", &route, Some(body)).await?;
+        Ok(PcFolder {
+            runner: wanted.runner,
+            path: cloned.path,
+        })
     }
 
     /// `Folders`, `Inspect`, `Refresh` or `Limits` of a PC.

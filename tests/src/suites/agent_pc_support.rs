@@ -1,6 +1,7 @@
 //! A PC for the `agent_pc` suites: the real `dar-runner` in its own home, with a stand-in for
 //! Claude Code, and a page's live connection.
 
+use super::agent_git_support::{create_app_password, run_git};
 use dar_acceptance::instance::fixture_command;
 use dar_acceptance::prelude::*;
 use dar_acceptance::session::client;
@@ -789,4 +790,45 @@ impl Stand {
             }
         }
     }
+}
+
+/// A tracked folder in Files with more files than a copy on the server may have.
+pub async fn repository(t: &Ctx, session: &Session, name: &str) -> Result<String> {
+    let id = uuid();
+    let db = session.connect().await?;
+    reducer(|done| {
+        db.reducers
+            .create_folder_then(id.clone(), String::new(), name.into(), done)
+    })
+    .await?;
+    let history = format!("/api/v1/files/history/{id}");
+    session
+        .post(&history, &json!({ "action": "track" }))
+        .await?
+        .expect(200)?;
+    let secret = create_app_password(session, "Test", "v2 files:read files:write").await?;
+    let folder = t.temp("seed")?;
+    let git = |args: &[&str]| {
+        run_git(
+            &folder,
+            &folder,
+            "Seed",
+            "seed@example.test",
+            "admin",
+            &secret,
+            args,
+            true,
+            None,
+        )
+    };
+    git(&["init", "-q"])?;
+    for n in 0..230 {
+        fs::write(folder.join(format!("file-{n}.txt")), format!("{n}\n"))?;
+    }
+    fs::write(folder.join("read.me"), "one\n")?;
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "Many files"])?;
+    let url = format!("{}/dav/git/{id}.git", session.base);
+    git(&["push", "-q", &url, "HEAD:main"])?;
+    Ok(id)
 }
