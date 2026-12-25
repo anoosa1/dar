@@ -85,7 +85,7 @@ fn due_key(at: f64) -> String {
     format!("{:016}", at.floor() as i64)
 }
 
-fn bump(ctx: &ReducerContext, user_id: &str) {
+pub fn bump(ctx: &ReducerContext, user_id: &str) {
     match ctx.db.pim_changes().user_id().find(user_id.to_owned()) {
         Some(old) => {
             ctx.db.pim_changes().user_id().update(PimChange {

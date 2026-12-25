@@ -228,3 +228,17 @@
 }
 @media(pointer:coarse){.pc-preview-keyboard{display:inline-grid}}
 @media(prefers-reduced-motion:reduce){.pc-preview-loading::after{width:100%;animation:none}}
+.pc-page{margin:0 0 18px;border:1px solid var(--border);border-radius:14px;overflow:hidden}
+.pc-page figcaption{display:flex;align-items:center;gap:8px;padding:4px 6px 4px 14px;border-bottom:1px solid var(--border);color:var(--muted);font-size:12.5px}
+.pc-page figcaption span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pc-page iframe{display:block;width:100%;border:0}
+.pc-media{display:block;margin:4px 0}
+.pc-media img,.pc-media video,.agent-file-image video{display:block;max-width:100%;max-height:70vh;border:1px solid var(--border);border-radius:10px}
+.pc-path{padding:0;border:0;background:none;color:var(--accent);font:inherit;text-align:start;text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere;cursor:pointer}
+.pc-links{display:grid;margin:0;padding:4px 0;border-bottom:1px solid var(--border);list-style:none}
+.pc-links a{display:flex;align-items:center;gap:7px;min-height:28px;padding:3px 10px;color:var(--text);font-size:11px;text-decoration:none}
+.pc-links a:hover span{text-decoration:underline}
+.pc-links .icon{width:15px;height:15px;flex:none;color:var(--muted)}
+.pc-links span{flex:1;min-width:0;overflow-wrap:anywhere}
+.pc-links small{color:var(--muted)}
+.pc-answer-link{display:inline-flex;align-items:center;gap:7px;width:max-content;margin:4px 0 8px;text-decoration:none}

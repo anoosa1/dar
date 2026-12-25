@@ -798,6 +798,7 @@ pub fn agent_operation(
                         v["waiting"] = json!(status.waiting);
                         v["sideOf"] = json!(status.side_of);
                         v["childOf"] = json!(status.child_of);
+                        v["links"] = json!(status.links);
                     }
                     v
                 })

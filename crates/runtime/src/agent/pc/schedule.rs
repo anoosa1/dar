@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Days, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use dar_agent_protocol::{Ask, Failure, Schedule, ScheduleItem, ToRunner, When};
+use dar_agent_protocol::{Ask, Failure, LiveEvent, Schedule, ScheduleItem, ToRunner, When};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -71,7 +71,10 @@ pub(super) fn first(schedule: &Schedule) -> Result<Option<f64>> {
 struct Answer {
     result: Value,
     changes: Vec<Change>,
+    /// Threads whose turn ends before they hear anything new.
     stop: Vec<String>,
+    /// The user's preferences or projects are different now.
+    organized: bool,
 }
 
 impl Hub {
@@ -133,22 +136,21 @@ impl Hub {
         if let Ask::AddSchedule { schedule, .. } = &ask {
             document["nextAt"] = json!(first(schedule)?);
         }
-        let about = match &ask {
-            Ask::Send { thread_id, .. } | Ask::Read { thread_id } => thread_id,
-            _ => thread_id,
-        }
-        .to_owned();
-        if matches!(ask, Ask::Read { .. }) {
+        let about = ask.about().unwrap_or(thread_id).to_owned();
+        if ask.looks() {
             self.flush(&about).await;
         }
         document["ask"] = json!(ask);
         let _turn = self.lock(&about).await;
         let answer: Answer = typed(self.runner_call("ask", document).await?)?;
+        for thread_id in answer.stop {
+            connection.send(ToRunner::Stop { thread_id });
+        }
         for change in &answer.changes {
             self.announce(change, &|_| true);
         }
-        for thread_id in answer.stop {
-            connection.send(ToRunner::Stop { thread_id });
+        if answer.organized {
+            self.tell(&connection.owner_id, None, &LiveEvent::Organized {});
         }
         Ok(answer.result)
     }

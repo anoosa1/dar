@@ -16,9 +16,16 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use url::{Host as UrlHost, Url};
 
+pub mod agent;
+pub mod recording;
+pub mod sheet;
+
 use crate::cdp::{Chromium, Event};
 use crate::host::Host;
 use crate::state::{Result, fail, find};
+
+use self::agent::Dialog;
+use self::recording::Recording;
 
 const SCRIPT: &str = include_str!("preview.js");
 const TABS: usize = 8;
@@ -36,6 +43,8 @@ pub struct Previews {
     tabs: Mutex<HashMap<String, Arc<Tab>>>,
     /// Threads whose preview someone looks at although nothing is open.
     awaited: Mutex<HashMap<String, Option<Screen>>>,
+    /// When the browser was last needed for something else than a tab.
+    used: Mutex<Option<Instant>>,
 }
 
 pub struct Tab {
@@ -57,6 +66,14 @@ struct Now {
     /// Lines of the log since the agent last read it.
     fresh: usize,
     used: Instant,
+    /// When the agent last did something here.
+    agent: Option<Instant>,
+    /// The dialog that holds the page, and how many there were.
+    dialog: Option<Dialog>,
+    dialogs: u64,
+    /// What the browser would drag now.
+    dragged: Option<Value>,
+    recording: Option<Recording>,
 }
 
 /// The browser for previews, if this PC has one.
@@ -134,7 +151,35 @@ impl Previews {
             tab.now.lock().expect("tab").used = Instant::now();
             return Ok(tab);
         }
-        let chromium = match browser.as_ref().filter(|b| !b.ended()) {
+        let chromium = self.started(host, &mut browser).await?;
+        self.make_room();
+        let tab = Tab::new(host, thread_id, chromium).await?;
+        let mut tabs = self.tabs.lock().expect("tabs");
+        tabs.insert(thread_id.to_owned(), tab.clone());
+        drop(tabs);
+        let awaited = self.awaited.lock().expect("awaited").remove(thread_id);
+        if let Some(screen) = awaited {
+            tab.act(host, PreviewAct::Show { screen });
+        }
+        Ok(tab)
+    }
+
+    /// The browser, for something that is not a thread's tab.
+    pub async fn chromium(&self, host: &Arc<Host>) -> Result<Arc<Chromium>> {
+        if !host.policy()?.preview {
+            return fail("denied", "The policy on this PC does not allow previews.");
+        }
+        let mut browser = self.browser.lock().await;
+        *self.used.lock().expect("used") = Some(Instant::now());
+        self.started(host, &mut browser).await
+    }
+
+    async fn started(
+        &self,
+        host: &Arc<Host>,
+        browser: &mut Option<Arc<Chromium>>,
+    ) -> Result<Arc<Chromium>> {
+        Ok(match browser.as_ref().filter(|b| !b.ended()) {
             Some(running) => running.clone(),
             None => {
                 let environment = &host.git.environment;
@@ -161,17 +206,7 @@ impl Previews {
                 tokio::spawn(rest(Arc::downgrade(host), started.clone()));
                 browser.insert(started).clone()
             }
-        };
-        self.make_room();
-        let tab = Tab::new(host, thread_id, chromium).await?;
-        let mut tabs = self.tabs.lock().expect("tabs");
-        tabs.insert(thread_id.to_owned(), tab.clone());
-        drop(tabs);
-        let awaited = self.awaited.lock().expect("awaited").remove(thread_id);
-        if let Some(screen) = awaited {
-            tab.act(host, PreviewAct::Show { screen });
-        }
-        Ok(tab)
+        })
     }
 
     /// Closes the tab that was not used for the longest time, when there are too many.
@@ -252,7 +287,8 @@ async fn rest(host: Weak<Host>, browser: Arc<Chromium>) {
                 now.shown || now.used.elapsed() < IDLE
             })
         };
-        if !used {
+        let other = *host.previews.used.lock().expect("used");
+        if !used && other.is_none_or(|at| at.elapsed() > IDLE) {
             *running = None;
             return browser.end();
         }
@@ -292,6 +328,11 @@ impl Tab {
                 log: VecDeque::new(),
                 fresh: 0,
                 used: Instant::now(),
+                agent: None,
+                dialog: None,
+                dialogs: 0,
+                dragged: None,
+                recording: None,
             }),
         });
         for method in ["Page.enable", "Runtime.enable", "Log.enable"] {
@@ -385,7 +426,13 @@ impl Tab {
                     json!({ "sessionId": p["sessionId"] }),
                 );
                 let picture = text(&p["data"]);
-                self.now.lock().expect("tab").picture = Some(picture);
+                {
+                    let mut now = self.now.lock().expect("tab");
+                    if let Some(recording) = &now.recording {
+                        recording.add(picture.clone());
+                    }
+                    now.picture = Some(picture);
+                }
                 self.show_next(host);
             }
             "Page.frameStartedLoading" if own => self.change(host, |s| s.loading = true),
@@ -434,7 +481,11 @@ impl Tab {
             }
             "Page.javascriptDialogOpening" => {
                 self.note(format!("{}: {}", text(&p["type"]), text(&p["message"])));
-                self.tell("Page.handleJavaScriptDialog", json!({ "accept": true }));
+                self.ask(text(&p["type"]), text(&p["message"]));
+            }
+            "Page.javascriptDialogClosed" => self.now.lock().expect("tab").dialog = None,
+            "Input.dragIntercepted" => {
+                self.now.lock().expect("tab").dragged = Some(p["data"].clone());
             }
             "Inspector.targetCrashed" => self.change(host, |s| {
                 s.loading = false;
@@ -569,13 +620,15 @@ impl Tab {
             return;
         };
         self.screen(screen);
-        let (shown, state) = {
+        let (shown, records, state) = {
             let now = self.now.lock().expect("tab");
-            (now.shown, now.state.clone())
+            (now.shown, now.recording.is_some(), now.state.clone())
         };
-        if shown {
+        if shown || records {
             self.tell("Page.stopScreencast", json!({}));
             self.cast();
+        }
+        if shown {
             tell(host, &self.thread_id, PreviewEvent::State { state });
         }
     }
@@ -610,7 +663,9 @@ impl Tab {
                 let mut now = self.now.lock().expect("tab");
                 if std::mem::take(&mut now.shown) {
                     now.picture = None;
-                    self.tell("Page.stopScreencast", json!({}));
+                    if now.recording.is_none() {
+                        self.tell("Page.stopScreencast", json!({}));
+                    }
                 }
             }
             PreviewAct::Seen => {
@@ -796,200 +851,32 @@ impl Tab {
 
     /// Runs one of the functions in `preview.js`, which the page itself cannot see.
     async fn script(&self, act: &str) -> Result<Value> {
-        let world = json!({ "frameId": self.target, "worldName": "dar" });
-        let world = self.call("Page.createIsolatedWorld", world).await?;
-        let run = json!({
-            "contextId": world["executionContextId"], "returnByValue": true,
-            "expression": format!("{SCRIPT}\n{act}"),
-        });
-        let mut done = self.call("Runtime.evaluate", run).await?;
-        if let Some(error) = done["exceptionDetails"]["exception"]["description"].as_str() {
-            return fail("notStarted", head(error, 500));
-        }
-        let value = &mut done["result"]["value"];
+        let mut done = self.in_world(act, true).await?;
+        let value = &mut done["value"];
         match value["error"].as_str() {
             Some(error) => fail("invalidInput", error),
             None => Ok(value["ok"].take()),
         }
     }
 
-    /// Waits until the page has loaded and had a moment to change.
-    async fn settle(&self) {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let until = Instant::now() + Duration::from_secs(10);
-        while self.state().loading && Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    /// The browser's name for an element.
+    async fn element(&self, number: u64) -> Result<Value> {
+        let mut done = self.in_world(&format!("dar.get({number})"), false).await?;
+        Ok(done["objectId"].take())
     }
 
-    /// The page in words, as the agent reads it, after what it did.
-    pub async fn look(&self) -> Result<String> {
-        self.settle().await;
-        let state = self.state();
-        let page = self.script("dar.outline()").await?;
-        let n = |name: &str| page[name].as_i64().unwrap_or_default();
-        let mut text = format!(
-            "{} \u{2014} {}\nWindow {}x{}, scrolled to {} of {}.{}{}\n\n{}",
-            state.url,
-            page["title"].as_str().unwrap_or_default(),
-            n("width"),
-            n("window"),
-            n("top"),
-            n("height"),
-            if state.loading { " Still loading." } else { "" },
-            if state.error.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", state.error)
-            },
-            page["text"].as_str().unwrap_or_default(),
-        );
-        let fresh = self.log(true);
-        if !fresh.is_empty() {
-            text.push_str("\n\nNew in the console:\n");
-            text.push_str(&fresh);
+    async fn in_world(&self, act: &str, by_value: bool) -> Result<Value> {
+        let world = json!({ "frameId": self.target, "worldName": "dar" });
+        let world = self.call("Page.createIsolatedWorld", world).await?;
+        let run = json!({
+            "contextId": world["executionContextId"], "returnByValue": by_value,
+            "expression": format!("{SCRIPT}\n{act}"),
+        });
+        let mut done = self.call("Runtime.evaluate", run).await?;
+        if let Some(error) = done["exceptionDetails"]["exception"]["description"].as_str() {
+            return fail("notStarted", head(error, 500));
         }
-        Ok(text)
-    }
-
-    pub async fn picture(&self) -> Result<String> {
-        let take = json!({ "format": "jpeg", "quality": 80 });
-        let mut taken = self.call("Page.captureScreenshot", take).await?;
-        match taken["data"].take() {
-            Value::String(data) => Ok(data),
-            _ => fail("notStarted", "The browser gave no picture."),
-        }
-    }
-
-    /// The console, or what is new in it for the agent.
-    pub fn log(&self, fresh: bool) -> String {
-        let mut now = self.now.lock().expect("tab");
-        let from = if fresh {
-            now.log.len() - now.fresh.min(now.log.len())
-        } else {
-            0
-        };
-        now.fresh = 0;
-        let lines: Vec<&str> = now.log.iter().skip(from).map(String::as_str).collect();
-        // An address alone is no news.
-        if fresh && lines.iter().all(|l| l.starts_with("--- ")) {
-            return String::new();
-        }
-        lines.join("\n")
-    }
-
-    /// One act of the agent.
-    pub async fn agent_act(&self, host: &Host, args: &Value) -> Result<()> {
-        self.now.lock().expect("tab").used = Instant::now();
-        let number = args["element"].as_u64();
-        let text = args["text"].as_str().unwrap_or_default();
-        let spot = async || -> Result<(f64, f64)> {
-            let own = match number {
-                Some(n) => self.script(&format!("dar.at({n})")).await?,
-                None => args.clone(),
-            };
-            match (own["x"].as_f64(), own["y"].as_f64()) {
-                (Some(x), Some(y)) => Ok((x, y)),
-                _ => fail(
-                    "invalidInput",
-                    "Name the element by its number, or give x and y.",
-                ),
-            }
-        };
-        let mouse = async |kind: &str, (x, y): (f64, f64), clicks: u8| {
-            let held = if kind == "mouseMoved" { "none" } else { "left" };
-            let event =
-                json!({ "type": kind, "x": x, "y": y, "button": held, "clickCount": clicks });
-            self.call("Input.dispatchMouseEvent", event).await
-        };
-        match args["action"].as_str().unwrap_or_default() {
-            kind @ ("click" | "double_click") => {
-                let at = spot().await?;
-                mouse("mouseMoved", at, 0).await?;
-                for clicks in 1..=if kind == "click" { 1 } else { 2 } {
-                    mouse("mousePressed", at, clicks).await?;
-                    mouse("mouseReleased", at, clicks).await?;
-                }
-            }
-            "hover" => {
-                let at = spot().await?;
-                mouse("mouseMoved", at, 0).await?;
-            }
-            "type" => {
-                let done = match number {
-                    Some(n) => {
-                        self.script(&format!("dar.fill({n}, {})", json!(text)))
-                            .await?
-                            == true
-                    }
-                    None => false,
-                };
-                if !done && text.is_empty() {
-                    self.press("Backspace").await?;
-                } else if !done {
-                    self.call("Input.insertText", json!({ "text": text }))
-                        .await?;
-                }
-            }
-            "press" => self.press(args["key"].as_str().unwrap_or_default()).await?,
-            "scroll" => match number {
-                Some(n) => {
-                    self.script(&format!("dar.at({n})")).await?;
-                }
-                None => {
-                    let screen = self.state().screen;
-                    let by = args["by"]
-                        .as_f64()
-                        .unwrap_or(f64::from(screen.height) * 0.8);
-                    let (x, y) = (
-                        f64::from(screen.width) / 2.0,
-                        f64::from(screen.height) / 2.0,
-                    );
-                    let event =
-                        json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": by });
-                    self.call("Input.dispatchMouseEvent", event).await?;
-                }
-            },
-            "back" => self.back(-1).await?,
-            "forward" => self.back(1).await?,
-            "reload" => {
-                self.call("Page.reload", json!({})).await?;
-            }
-            "size" => {
-                let now = self.state().screen;
-                let side = |name: &str, now: u32| {
-                    let n = args[name].as_u64().and_then(|n| u32::try_from(n).ok());
-                    n.unwrap_or(now)
-                };
-                let screen = Screen {
-                    width: side("width", now.width),
-                    height: side("height", now.height),
-                    mobile: args["mobile"].as_bool().unwrap_or(now.mobile),
-                    dark: args["dark"].as_bool().unwrap_or(now.dark),
-                    ..now
-                };
-                self.resize(host, Some(screen));
-            }
-            _ => return fail("invalidInput", "There is no such action."),
-        }
-        Ok(())
-    }
-
-    /// A key such as `Enter`, `a` or `Control+Shift+K`.
-    async fn press(&self, chord: &str) -> Result<()> {
-        let Some((modifiers, key, code, key_code, text)) = chord_of(chord) else {
-            return fail(
-                "invalidInput",
-                format!("There is no key {}.", head(chord, 40)),
-            );
-        };
-        self.key(true, &key, &code, key_code, &text, modifiers);
-        self.key(false, &key, &code, key_code, "", modifiers);
-        // An answer means that both keys were handled.
-        self.call("Runtime.evaluate", json!({ "expression": "0" }))
-            .await
-            .map(|_| ())
+        Ok(done["result"].take())
     }
 }
 

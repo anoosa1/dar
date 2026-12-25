@@ -191,6 +191,86 @@ globalThis.dar ??= (() => {
     return false;
   };
 
+  // The cursor goes behind the last letter of a field.
+  const caret = (n) => {
+    const e = get(n);
+    e.scrollIntoView({ block: "center", behavior: "instant" });
+    if (e.disabled || e.readOnly) throw `Element ${n} cannot be changed.`;
+    e.focus();
+    if (typeof e.selectionStart === "number") e.setSelectionRange(e.value.length, e.value.length);
+    else if (e.isContentEditable) {
+      const selection = e.ownerDocument.defaultView.getSelection();
+      selection.selectAllChildren(e);
+      selection.collapseToEnd();
+    }
+  };
+  const choose = (n, values) => {
+    const e = get(n);
+    if (e.localName !== "select") throw `Element ${n} is no <select>. Click it, then the choice.`;
+    const chosen = (Array.isArray(values) ? values : []).map((v) => {
+      const option = [...e.options].find((o) => o.value === v || o.text.trim() === v.trim());
+      if (!option) throw `Element ${n} has no choice "${v}".`;
+      return option;
+    });
+    if (!e.multiple && chosen.length !== 1) throw `Element ${n} takes one choice.`;
+    for (const option of e.options) option.selected = chosen.includes(option);
+    for (const kind of ["input", "change"]) e.dispatchEvent(new Event(kind, { bubbles: true }));
+  };
+
+  // Everything in the page, also in frames of the same site and in shadow trees.
+  const every = function* (root = document) {
+    for (const e of root.querySelectorAll("*")) {
+      yield e;
+      if (e.shadowRoot) yield* every(e.shadowRoot);
+      if (e.localName === "iframe") {
+        let inner;
+        try { inner = e.contentDocument; } catch { /* another site */ }
+        if (inner) yield* every(inner);
+      }
+    }
+  };
+  const visible = (e) => e.checkVisibility({ visibilityProperty: true }) && e.getClientRects().length > 0;
+  const quoted = (text) => /^(["']).*\1$/s.exec(text) ? [text.slice(1, -1), true] : [text, false];
+  const fits = (text, [wanted, whole]) =>
+    whole ? plain(text, 1e5) === plain(wanted, 1e5) : plain(text, 1e5).toLowerCase().includes(plain(wanted, 1e5).toLowerCase());
+  // Those a locator names, in the order of the page.
+  const named = (locator) => {
+    const [, kind, rest] = /^(aria-ref|css|text|role)=(.*)$/s.exec(locator.trim()) ?? [, "css", locator.trim()];
+    if (kind === "aria-ref") {
+      const e = elements.get(Number(rest.replace(/^e/, "")))?.deref();
+      return e?.isConnected ? [e] : [];
+    }
+    if (kind === "css") {
+      try { document.querySelector(rest); } catch { throw `${rest} is no selector.`; }
+      return [...every()].filter((e) => e.matches(rest));
+    }
+    if (kind === "text") {
+      const wanted = quoted(rest);
+      const all = [...every()].filter((e) => !["script", "style", "head", "title"].includes(e.localName) && fits(e.innerText ?? "", wanted));
+      // The innermost ones say it; what is around them says it too.
+      return all.filter((e) => !all.some((other) => other !== e && e.contains(other)));
+    }
+    const [, wanted, , said] = /^([\w-]+)\s*(\[name=(.*)\])?$/s.exec(rest) ?? [];
+    if (!wanted) throw `${locator} is no locator.`;
+    const heading = (e) => (/^h[1-6]$/.test(e.localName) ? "heading" : e.localName === "img" ? "img" : e.localName === "li" ? "listitem" : role(e));
+    return [...every()].filter((e) => heading(e) === wanted && (!said || fits(name(e), quoted(said))));
+  };
+  const find = (locator) => {
+    const all = named(locator);
+    const e = all.find(visible) ?? all.find((e) => e.type === "file") ?? all[0];
+    if (!e) throw `Nothing on the page is ${locator}. Look again with preview_snapshot.`;
+    return number(e);
+  };
+  const there = (locator) => named(locator).some(visible);
+  const says = (text) => (document.body?.innerText ?? "").includes(text);
+  // The middle of an element, also when something lies over it.
+  const spot = (n) => {
+    const e = get(n);
+    e.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    const box = place(e);
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  };
+
   const describe = (e) => {
     const said = plain(e.getAttribute("aria-label") || e.innerText || e.getAttribute("alt") || e.placeholder, 60);
     return said ? `<${e.localName}> “${said}”` : `<${e.localName}>`;
@@ -247,5 +327,6 @@ globalThis.dar ??= (() => {
       return { error: typeof e === "string" ? e : String(e?.message ?? e) };
     }
   };
-  return { outline: tried(outline), at: tried(at), fill: tried(fill), pick: tried(pick), selection: tried(selection) };
+  return { outline: tried(outline), at: tried(at), fill: tried(fill), pick: tried(pick), selection: tried(selection),
+    caret: tried(caret), choose: tried(choose), find: tried(find), there: tried(there), says: tried(says), spot: tried(spot), get };
 })();

@@ -9,6 +9,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::{Value, json};
 
+use super::files::{Page, paths};
 use super::store::{Kind, Pcs, Row};
 use crate::agent::workspace::{AgentThread, duration, iso_string, tokens, write_clipboard};
 use crate::dates::local_time;
@@ -29,6 +30,8 @@ pub struct Conversation {
     pub review: Option<Callback<String>>,
     /// Shows the preview.
     pub preview: Option<Callback<()>>,
+    /// Shows a file.
+    pub file: Option<Callback<String>>,
     /// The entry that find is at.
     pub found: RwSignal<Option<String>>,
     pub forked: Callback<AgentThread>,
@@ -217,6 +220,7 @@ fn Message(row: Row) -> impl IntoView {
         Kind::Plan => view! { <Plan entry=entry/> }.into_any(),
         Kind::Question => view! { <Question entry=entry/> }.into_any(),
         Kind::Turn => view! { <Turn entry=entry/> }.into_any(),
+        Kind::Page => view! { <Page entry=entry/> }.into_any(),
         _ => view! { <p class="pc-notice">{move || text_of(&entry.read())}</p> }.into_any(),
     }
 }
@@ -327,6 +331,7 @@ fn EditMessage(entry: RwSignal<Entry>, on_close: Callback<()>) -> impl IntoView 
             settings: thread.pcs.state.with_untracked(|s| s.settings.clone()),
             attachments: attachments.clone(),
             origin: None,
+            fresh: false,
         };
         busy.set(true);
         error.set(String::new());
@@ -533,9 +538,10 @@ fn User(entry: RwSignal<Entry>) -> impl IntoView {
 fn Text(entry: RwSignal<Entry>) -> impl IntoView {
     let text = text(entry);
     let found = is_found(entry);
+    let links = paths();
     view! {
         <article class="agent-message agent-message-assistant" data-match=found data-entry=entry.with_untracked(|e| e.id.clone())>
-            <div class="agent-message-body">{move || view! { <Markdown source=text.get()/> }}</div>
+            <div class="agent-message-body">{move || view! { <Markdown source=text.get() links=links/> }}</div>
         </article>
     }
 }
@@ -720,23 +726,64 @@ fn Edit(entry: RwSignal<Entry>) -> impl IntoView {
 /// A tool of Dar's own in words, with its icon.
 fn dar_tool(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
-        "start_agent" => ("Agent started", "agent"),
-        "send_message" => ("Message sent", "chat"),
-        "read_thread" => ("Thread read", "chat"),
-        "stop_thread" => ("Thread stopped", "pause"),
-        "list_threads" => ("Threads", "list"),
-        "list_models" => ("Models", "list"),
-        "rename_thread" => ("Thread renamed", "pencil"),
-        "ask_secret" => ("Secret asked for", "key"),
-        "schedule_prompt" => ("Automation added", "clock"),
-        "list_schedules" => ("Automations", "clock"),
-        "remove_schedule" => ("Automation removed", "clock"),
-        "watch_pull_request" => ("Pull request watched", "git"),
-        "unwatch_pull_request" => ("Pull request not watched any more", "git"),
-        "preview_open" => ("Page opened", "globe"),
-        "preview_look" => ("Page looked at", "eye"),
-        "preview_act" => ("Page used", "globe"),
-        "preview_log" => ("Console read", "terminal"),
+        "delegate_task" => ("Agent started", "agent"),
+        "task_status" => ("Agent looked at", "agent"),
+        "task_cancel" => ("Agent stopped", "pause"),
+        "orchestrator_capabilities" => ("Models", "list"),
+        "submit_output" => ("Result handed in", "check"),
+        "create_threads" | "thread_launch" => ("Thread started", "chat"),
+        "thread_send" => ("Message sent", "send"),
+        "thread_read" => ("Thread read", "chat"),
+        "thread_wait" => ("Waited for a thread", "clock"),
+        "thread_interrupt" => ("Thread stopped", "pause"),
+        "thread_list" | "thread_search" => ("Threads", "search"),
+        "thread_update" | "thread_configure" | "thread_organize" => ("Thread changed", "pencil"),
+        "thread_transfer" => ("Conversation carried over", "forward"),
+        "pending_request" => ("Open question", "info"),
+        "queue" => ("Waiting messages", "queue"),
+        "project_list" | "project_read" => ("Projects", "folder"),
+        "project_create" | "project_clone" => ("Project added", "folder"),
+        "project_update" => ("Project changed", "folder"),
+        "project_delete" => ("Project removed", "folder"),
+        "worktree_list" | "worktree_status" => ("Worktrees", "branch"),
+        "worktree_handoff" => ("Moved to a worktree", "branch"),
+        "request_secret" => ("Secret asked for", "key"),
+        "send_to_user" => ("Message to you", "chat"),
+        "background_wait" => ("Waits in the background", "clock"),
+        "schedule_task" => ("Automation saved", "clock"),
+        "list_scheduled_tasks" => ("Automations", "clock"),
+        "delete_scheduled_task" => ("Automation removed", "clock"),
+        "run_scheduled_task_now" => ("Automation started", "clock"),
+        "watch_pull_request" => ("Pull request watched", "pull"),
+        "unwatch_pull_request" => ("Pull request not watched any more", "pull"),
+        "link_pull_request" | "link_pull_requests" => ("Pull request linked", "link"),
+        "unlink_pull_request" | "unlink_pull_requests" => ("Pull request unlinked", "link"),
+        "list_thread_pull_requests" | "pull_request_list" => ("Pull requests", "pull"),
+        "pull_request_create" => ("Pull request opened", "pull"),
+        "pull_request_read" => ("Pull request read", "pull"),
+        "pull_request_update" => ("Pull request changed", "pull"),
+        "pull_request_merge" => ("Pull request merged", "merge"),
+        "pull_request_review" | "pull_request_respond" => ("Pull request reviewed", "comment"),
+        "ci_logs" => ("Check logs read", "checks"),
+        "ci_rerun" => ("Checks started again", "checks"),
+        "list_issues" | "list_thread_issues" => ("Issues", "issue"),
+        "read_issue" => ("Issue read", "issue"),
+        "create_issue" => ("Issue opened", "issue"),
+        "comment_on_issue" => ("Issue commented on", "comment"),
+        "set_issue_state" => ("Issue changed", "issue"),
+        "link_issue" => ("Issue linked", "link"),
+        "unlink_issue" => ("Issue unlinked", "link"),
+        "preview_open" | "preview_navigate" => ("Page opened", "globe"),
+        "preview_status" | "preview_snapshot" => ("Page looked at", "eye"),
+        "preview_act" | "preview_dialog" => ("Page used", "pointer"),
+        "preview_evaluate" => ("Script run in the page", "code"),
+        "preview_wait_for" => ("Waited for the page", "clock"),
+        "preview_resize" | "preview_set_appearance" => ("Page resized", "expand"),
+        "preview_recording_start" => ("Recording started", "video"),
+        "preview_recording_stop" => ("Recording saved", "video"),
+        "preview_close" => ("Page closed", "close"),
+        "html_preview" => ("Page tried out", "eye"),
+        "html_render" => ("Page shown", "chart"),
         _ => return None,
     })
 }
@@ -749,25 +796,30 @@ fn about(input: &str) -> String {
         let action = action.replace('_', " ");
         return what.map_or(action.clone(), |what| format!("{action} {what}"));
     }
-    ["title", "label", "prompt", "message", "url"]
-        .iter()
-        .find_map(|name| input[name].as_str())
-        .unwrap_or_default()
-        .to_owned()
+    [
+        "title", "label", "name", "task", "prompt", "message", "query", "url", "path",
+    ]
+    .iter()
+    .find_map(|name| input[name].as_str())
+    .unwrap_or_default()
+    .to_owned()
 }
 
-/// The first thread that a tool's input or output names.
-fn named_thread(name: &str, input: &str, output: &str) -> Option<String> {
-    if !matches!(
-        name,
-        "start_agent" | "send_message" | "read_thread" | "stop_thread"
-    ) {
+/// The first other thread that a tool's input or output names.
+fn named_thread(name: &str, input: &str, output: &str, own: &str) -> Option<String> {
+    let about = ["thread_", "task_", "delegate_task", "create_threads"];
+    let many = matches!(name, "thread_list" | "thread_search");
+    if many || !about.iter().any(|start| name.starts_with(start)) {
         return None;
     }
-    let mut words = [input, output]
-        .into_iter()
-        .flat_map(|t| t.split(|c: char| !c.is_ascii_alphanumeric() && c != '-'));
-    words.find(|w| is_id(w)).map(str::to_owned)
+    let keys = ["\"threadId\"", "\"childThreadId\"", "\"taskId\""];
+    let mut ids = [input, output].into_iter().flat_map(|text| {
+        // The output may be cut, so it is not read as JSON.
+        keys.iter()
+            .flat_map(move |key| text.split(key).skip(1))
+            .filter_map(|rest| rest.split('"').nth(1))
+    });
+    ids.find(|id| is_id(id) && *id != own).map(str::to_owned)
 }
 
 #[component]
@@ -781,8 +833,12 @@ fn Tool(entry: RwSignal<Entry>) -> impl IntoView {
                     return ().into_any();
                 };
                 let own = (server.as_deref() == Some("dar")).then(|| dar_tool(name)).flatten();
-                let other = own.and_then(|_| named_thread(name, input, output));
-                let preview = thread.preview.filter(|_| own.is_some() && name == "preview_open");
+                let other = own.and_then(|_| {
+                    let this = thread.pcs.thread.get_untracked().unwrap_or_default();
+                    named_thread(name, input, output, &this)
+                });
+                let opened = matches!(name.as_str(), "preview_open" | "preview_navigate");
+                let preview = thread.preview.filter(|_| own.is_some() && opened);
                 let icon = match name.as_str() {
                     _ if own.is_some() => own.map_or("plug", |o| o.1),
                     "WebSearch" | "Grep" | "Glob" | "webSearch" => "search",
@@ -795,7 +851,12 @@ fn Tool(entry: RwSignal<Entry>) -> impl IntoView {
                     Some(server) => format!("{server} \u{b7} {name}"),
                     None => name.clone(),
                 };
-                let summary = if own.is_some() { about(input) } else { summary.clone() };
+                let summary = match own {
+                    // The message is right there.
+                    Some(("Message to you", _)) => String::new(),
+                    Some(_) => about(input),
+                    None => summary.clone(),
+                };
                 let details = !input.is_empty() || !output.is_empty();
                 let (input, output) = (input.clone(), plain(output));
                 view! {
@@ -1121,10 +1182,11 @@ mod tests {
         assert_eq!(about(r#"{"prompt":"Look","title":"A look"}"#), "A look");
         assert_eq!(about(""), "");
         let id = "7a4f3c1e-0000-4000-8000-00000000000a";
-        let output = format!("Started \u{201c}A look\u{201d} in thread {id}. Its last message");
-        let named = |name| named_thread(name, "{}", &output);
-        assert_eq!(named("start_agent").as_deref(), Some(id));
-        assert_eq!(named("list_threads"), None);
+        let output = format!(r#"{{"projectId":"p","threadId":"{id}","status":"runn"#);
+        let named = |name| named_thread(name, "{}", &output, "");
+        assert_eq!(named("delegate_task").as_deref(), Some(id));
+        assert_eq!(named("thread_list"), None);
+        assert_eq!(named_thread("thread_update", &output, "", id), None);
         assert_eq!(pull_request("https://github.com/a/b/pull/7/"), "a/b#7");
     }
 

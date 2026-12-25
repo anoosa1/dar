@@ -10,6 +10,7 @@ mod dialect;
 mod files;
 mod git;
 mod host;
+mod instructions;
 mod link;
 mod outbox;
 mod preview;
@@ -67,6 +68,10 @@ async fn main() -> ExitCode {
         ["status"] => status(&paths).await,
         // Started by an agent, not by people.
         ["tools", socket] => tools::pass_on(socket).await,
+        ["subagent-start"] => {
+            println!("{}", instructions::subagent_start());
+            Ok(())
+        }
         ["disconnect"] => disconnect(&paths),
         ["help" | "--help" | "-h"] => {
             print!("{HELP}");

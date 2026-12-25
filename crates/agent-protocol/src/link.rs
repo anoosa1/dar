@@ -463,6 +463,8 @@ pub enum LiveEvent {
     RunnerRemoved {
         id: String,
     },
+    /// An agent pinned, settled, snoozed or archived a thread: that is in the user's preferences.
+    Organized {},
     Preview {
         thread_id: String,
         event: PreviewEvent,
@@ -534,6 +536,11 @@ pub enum QueueChange {
     Move {
         id: String,
         before: Option<String>,
+    },
+    /// Other words; what is attached stays.
+    Edit {
+        id: String,
+        content: String,
     },
     /// Continue after a turn that failed or was stopped.
     Resume,

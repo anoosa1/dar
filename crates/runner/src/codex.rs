@@ -10,6 +10,7 @@ use dar_agent_protocol::{
 use serde_json::{Value, json};
 
 use crate::dialect::*;
+use crate::instructions;
 use crate::state::uuid;
 use crate::tools::{self, Tools};
 
@@ -153,6 +154,15 @@ impl Codex {
             "mode": if s.plan { "plan" } else { "default" },
             "settings": { "model": s.model, "reasoning_effort": s.effort, "developer_instructions": null },
         });
+        // Not among the mode's instructions, which those of the model would replace.
+        params["additionalContext"] = instructions::codex(s)
+            .into_iter()
+            .map(|(name, text)| {
+                let part = json!({ "kind": "application", "value": text });
+                (name.to_owned(), part)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into();
         self.call("turn/start", params, Call::Turn(say.id), out);
     }
 
@@ -708,6 +718,7 @@ impl Codex {
                             .collect(),
                         multiple: false,
                         secret: q["isSecret"] == true,
+                        link: None,
                     })
                     .collect();
                 let answers = BTreeMap::new();

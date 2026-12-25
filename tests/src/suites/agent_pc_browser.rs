@@ -13,6 +13,7 @@ pub const SUITE: Suite = Suite {
         case!(a_pc_from_its_code_to_a_commit),
         case!(a_thread_is_searched_edited_and_forked),
         case!(agents_and_automations_are_seen),
+        case!(agents_show_pages_and_files),
         case!(a_web_page_on_the_pc_is_used),
         case!(a_phone_can_do_it_too),
         case!(a_repository_in_dar_becomes_a_project),
@@ -467,7 +468,7 @@ async fn agents_and_automations_are_seen(t: &Ctx) -> Result<()> {
     // An agent starts another one: seen where it was started, and heard when it ends.
     send(
         &page,
-        r#"use start_agent {"prompt":"where are you","title":"Find the folder"}"#,
+        r#"use delegate_task {"task":"where are you","title":"Find the folder"}"#,
     )
     .await?;
     turns(&page, 2).await?;
@@ -492,16 +493,14 @@ async fn agents_and_automations_are_seen(t: &Ctx) -> Result<()> {
     // A secret: typed into a hidden field.
     send(
         &page,
-        r#"use ask_secret {"label":"GitHub token","reason":"To open a pull request"}"#,
+        r#"use request_secret {"label":"GitHub token","reason":"To open a pull request","url":"https://github.com/settings/tokens"}"#,
     )
     .await?;
     let field = page.get_by_label("GitHub token");
     field.fill("hunter2!").await?;
     look(t, &page, "agents-secret").await?;
     field.press("Enter").await?;
-    page.get_by_text(contains("The user typed it."))
-        .wait_for()
-        .await?;
+    page.get_by_text(contains("\"stored\"")).wait_for().await?;
 
     let pages = page.get_by_role("navigation", "Workspace pages");
     pages.get_by_role("button", "Automations").click().await?;
@@ -591,11 +590,11 @@ async fn a_web_page_on_the_pc_is_used(t: &Ctx) -> Result<()> {
         .click()
         .await?;
     picture(&page, "c.width > 300").await?;
-    let address = page.get_by_label("Address");
-    ensure!(
-        address.input_value().await? == format!("http://localhost:{port}/"),
-        "the address"
-    );
+    page.wait_for_function_with(
+        "url => document.querySelector('[aria-label=\"Address\"]')?.value === url",
+        json!(format!("http://localhost:{port}/")),
+    )
+    .await?;
 
     // The mouse and the keyboard reach the page.
     click_in(&page, shown_width(&page).await?, 100.0, 120.0).await?;
@@ -612,7 +611,7 @@ async fn a_web_page_on_the_pc_is_used(t: &Ctx) -> Result<()> {
     );
 
     // The agent sees the same page, and can change its size.
-    send(&page, r#"use preview_look {"picture":false}"#).await?;
+    send(&page, r#"use preview_snapshot {}"#).await?;
     page.get_by_text(contains("log: ordered"))
         .first()
         .wait_for()
@@ -620,7 +619,7 @@ async fn a_web_page_on_the_pc_is_used(t: &Ctx) -> Result<()> {
     turns(&page, 2).await?;
     send(
         &page,
-        r#"use preview_act {"action":"size","width":500,"height":400}"#,
+        r#"use preview_resize {"mode":"freeform","width":500,"height":400}"#,
     )
     .await?;
     picture(&page, "Math.abs(c.width / c.height - 1.25) < 0.01").await?;
@@ -674,6 +673,72 @@ async fn shown_width(page: &Page) -> Result<f64> {
     Ok(shown.context("a picture")?.width)
 }
 
+/// A page of the agent, a picture and a link to a file.
+async fn shows(t: &Ctx, page: &Page, pc: &Pc, name: &str, before: usize) -> Result<()> {
+    let html = r#"<h3>Sales</h3><div id="chart"></div><style>#chart{height:300px;border-radius:var(--radius);background:var(--chart-1)}</style>
+        <script>setTimeout(() => { document.getElementById("chart").style.height = "420px"; }, 50); try { parent.document.title = "broken out"; } catch {}</script>"#;
+    let input = json!({ "title": "Sales by month", "html": html, "height": 200 });
+    send(page, &format!("use html_render {input}")).await?;
+    turns(page, before + 1).await?;
+    let grown = "() => document.querySelector('.pc-page iframe')?.height > 450";
+    page.wait_for_function(grown).await?;
+    let title = page.evaluate("() => document.title").await?;
+    ensure!(title != json!("broken out"), "the page reaches Dar");
+    look(t, page, &format!("{name}-page")).await?;
+
+    let picture = pc.work.join("a picture.png");
+    fs::write(
+        &picture,
+        include_bytes!("../../../docs/screenshots/files.png"),
+    )?;
+    let (work, readme) = (pc.work.display(), pc.work.join("read.me"));
+    let message = format!(
+        "![The mail](<{work}/a picture.png>)\n\nIt starts in [read.me:1]({}:1), not in [x](<{work}/none.png>). ![Gone]({work}/none.png)",
+        readme.display()
+    );
+    send(
+        page,
+        &format!("use send_to_user {}", json!({ "message": message })),
+    )
+    .await?;
+    turns(page, before + 2).await?;
+    let drawn =
+        "() => [...document.querySelectorAll('.pc-media img')].some(i => i.naturalWidth > 100)";
+    page.wait_for_function(drawn).await?;
+    page.get_by_text(contains("Gone: ")).wait_for().await?;
+    look(t, page, &format!("{name}-picture")).await?;
+    page.get_by_role("button", "read.me:1").click().await?;
+    page.locator(".agent-file-code")
+        .get_by_text("one")
+        .wait_for()
+        .await?;
+    look(t, page, &format!("{name}-file")).await?;
+    Ok(())
+}
+
+async fn agents_show_pages_and_files(t: &Ctx) -> Result<()> {
+    let instance = t.fixture().await?;
+    let browser = Browser::shared().await?;
+    let context = browser.new_context_sized(1440, 900).await?;
+    let page = context.new_page().await?;
+    let errors = page.collect_errors(|m| m.contains("Failed to load resource"));
+    let mut pc = Pc::new(t)?;
+    connect(t, &page, &instance.base, &mut pc, "shows").await?;
+    shows(t, &page, &pc, "shows", 0).await?;
+    page.get_by_role("button", "Close changes").click().await?;
+    let link = r#"use link_pull_request {"url":"https://github.com/a/b/pull/7"}"#;
+    send(&page, link).await?;
+    turns(&page, 3).await?;
+    page.get_by_role("link", contains("a/b#7"))
+        .wait_for()
+        .await?;
+    look(t, &page, "shows-links").await?;
+    let errors = errors.lock().unwrap().clone();
+    ensure!(errors.is_empty(), "errors on the page: {errors:?}");
+    context.close().await?;
+    Ok(())
+}
+
 async fn a_phone_can_do_it_too(t: &Ctx) -> Result<()> {
     let instance = t.fixture().await?;
     let browser = Browser::shared().await?;
@@ -694,9 +759,12 @@ async fn a_phone_can_do_it_too(t: &Ctx) -> Result<()> {
     turns(&page, 2).await?;
 
     let views = page.locator(".agent-mobile-views");
+    shows(t, &page, &pc, "phone", 2).await?;
+    fs::remove_file(pc.work.join("a picture.png"))?;
     for name in ["Changes", "Details", "Terminal"] {
         views.get_by_role("button", name).click().await?;
         if name == "Changes" {
+            page.get_by_role("tab", "Changes").click().await?;
             page.get_by_role("region", "read.me")
                 .first()
                 .wait_for()

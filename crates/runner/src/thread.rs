@@ -8,9 +8,9 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use dar_agent_protocol::{
-    ApprovalKind, Body, Changed, Context, Decision, Entry, EntryStatus, MAX_ENTRY_BYTES,
-    MAX_TEXT_BYTES, Message, Outcome, Permission, Place, Provider, Question, Reply, RunnerState,
-    Settings, ThreadChange, ThreadStatus, Workspace, head, is_id, tail,
+    ApprovalKind, Ask, Body, Changed, Context, Decision, Entry, EntryStatus, MAX_ENTRY_BYTES,
+    MAX_TEXT_BYTES, Message, Origin, Outcome, Permission, Place, Provider, Question, Reply,
+    RunnerState, Settings, ThreadChange, ThreadStatus, Workspace, head, is_id, tail,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -40,21 +40,62 @@ pub enum Order {
     /// Say again how the thread is.
     Report,
     AskSecret(Box<SecretWanted>),
-    AskVisit(Visit),
+    /// Nobody waits any more for the secrets asked for in this entry.
+    Unask(String),
+    /// Puts a value the agent has in a file, and out of the conversation.
+    Keep(String, oneshot::Sender<PathBuf>),
+    AskLeave(Box<Leave>),
+    /// Something for the user to see, which the agent made with a tool.
+    Show(Body),
+    Wait(Wait),
+    About(oneshot::Sender<About>),
+    Move(Box<Move>),
 }
 
-/// The agent wants to see a web page that is not on this PC.
-pub struct Visit {
-    pub host: String,
-    pub url: String,
+/// The agent wants to do something that the user decides about, unless it has full access.
+pub struct Leave {
+    pub what: ApprovalKind,
+    pub title: String,
+    pub detail: String,
+    /// Decides about everything with the same key, for this turn or longer: its name.
+    pub same: Option<String>,
     pub answer: oneshot::Sender<()>,
 }
 
-/// A value only the user has. The answer is the file that holds it; none when it was not given.
+/// Values only the user has. The answers are the files that hold them, by the name of the
+/// field; there is none when they were not given.
 pub struct SecretWanted {
-    pub label: String,
-    pub reason: String,
-    pub answer: oneshot::Sender<PathBuf>,
+    pub entry_id: String,
+    pub questions: Vec<Question>,
+    pub answer: oneshot::Sender<BTreeMap<String, PathBuf>>,
+}
+
+/// The agent's turn ends, but the thread works until these commands in the background end.
+pub struct Wait {
+    pub tasks: Vec<String>,
+    pub waiting: bool,
+    pub needs_user: bool,
+    /// The tasks among them that run.
+    pub answer: oneshot::Sender<Vec<String>>,
+}
+
+/// What the tools need to know about the thread whose agent uses them.
+#[derive(Clone, Debug)]
+pub struct About {
+    pub turn: Option<String>,
+    pub settings: Settings,
+    /// The project's folder, and where the agent works.
+    pub folder: String,
+    pub work: PathBuf,
+    pub workspace: Workspace,
+}
+
+/// From the next turn on the thread works in another place, with a new conversation that is
+/// told everything.
+pub struct Move {
+    pub workspace: Workspace,
+    pub then: Option<String>,
+    pub answer: oneshot::Sender<()>,
 }
 
 /// The threads of this PC.
@@ -136,14 +177,17 @@ struct Actor {
     stopping: bool,
     /// When waiting for the agent ends.
     limit: Option<Instant>,
-    /// Entries that ask for a secret.
-    wanted: HashMap<String, oneshot::Sender<PathBuf>>,
+    /// Entries that ask for secrets.
+    wanted: HashMap<String, oneshot::Sender<BTreeMap<String, PathBuf>>>,
     /// Values the user gave, which no entry may show.
     secrets: Vec<String>,
-    /// Entries that ask for a web page.
-    visits: HashMap<String, Visit>,
-    /// Hosts the user allowed in previews; true: longer than this turn.
-    visited: HashMap<String, bool>,
+    /// Entries that ask whether the agent may do something.
+    leaves: HashMap<String, Leave>,
+    /// What the user allowed for more than once; true: longer than this turn.
+    allowed: HashMap<String, bool>,
+    /// Tasks in the background that keep the thread at work; true: the user must end them.
+    awaited: HashMap<String, bool>,
+    moving: Option<Move>,
 }
 
 impl Actor {
@@ -168,8 +212,10 @@ impl Actor {
             limit: None,
             wanted: HashMap::new(),
             secrets: Vec::new(),
-            visits: HashMap::new(),
-            visited: HashMap::new(),
+            leaves: HashMap::new(),
+            allowed: HashMap::new(),
+            awaited: HashMap::new(),
+            moving: None,
         }
     }
 
@@ -184,9 +230,23 @@ impl Actor {
                 order = orders.recv() => match order {
                     Some(Order::Send(message)) => self.message(*message).await,
                     Some(Order::AskSecret(wanted)) => self.ask_secret(*wanted),
-                    Some(Order::AskVisit(visit)) => self.ask_visit(visit),
-                    Some(Order::Reply(entry, reply)) if self.visits.contains_key(&entry) => {
-                        self.visit(&entry, reply);
+                    Some(Order::Unask(entry)) => self.unask(&entry),
+                    Some(Order::Keep(value, answer)) => {
+                        if let Some(path) = self.keep(value) {
+                            let _ = answer.send(path);
+                        }
+                    }
+                    Some(Order::AskLeave(leave)) => self.ask_leave(*leave),
+                    Some(Order::Show(body)) => {
+                        self.entry(uuid(), None, EntryStatus::Completed, body);
+                    }
+                    Some(Order::Wait(wait)) => self.wait(wait),
+                    Some(Order::About(answer)) => {
+                        let _ = answer.send(self.about());
+                    }
+                    Some(Order::Move(to)) => self.moving = Some(*to),
+                    Some(Order::Reply(entry, reply)) if self.leaves.contains_key(&entry) => {
+                        self.leave(&entry, reply);
                     }
                     Some(Order::Reply(entry, reply)) if self.wanted.contains_key(&entry) => {
                         self.secret(&entry, reply);
@@ -349,40 +409,55 @@ impl Actor {
         if self.turn.is_none() {
             return;
         }
-        let id = uuid();
-        let question = Question {
-            id: "secret".into(),
-            header: wanted.label,
-            question: wanted.reason,
-            options: Vec::new(),
-            multiple: false,
-            secret: true,
-        };
         let body = Body::Question {
-            questions: vec![question],
+            questions: wanted.questions,
             answers: BTreeMap::new(),
         };
-        self.wanted.insert(id.clone(), wanted.answer);
-        self.entry(id, None, EntryStatus::Waiting, body);
+        self.wanted.insert(wanted.entry_id.clone(), wanted.answer);
+        self.entry(wanted.entry_id, None, EntryStatus::Waiting, body);
     }
 
-    /// Gives the agent a file with the value, which never becomes part of the conversation.
+    fn unask(&mut self, entry_id: &str) {
+        if self.wanted.remove(entry_id).is_some()
+            && let Some(entry) = self.open.get(entry_id)
+        {
+            let body = entry.body.clone();
+            self.entry(entry_id.to_owned(), None, EntryStatus::Cancelled, body);
+        }
+    }
+
+    /// A file with a value, until the turn ends.
+    fn keep(&mut self, value: String) -> Option<PathBuf> {
+        let path = self.host.paths.secrets(&self.id).join(uuid());
+        write_private(&path, value.as_bytes()).ok()?;
+        self.secrets.push(value);
+        Some(path)
+    }
+
+    /// Gives the agent files with the values, which never become part of the conversation.
     fn secret(&mut self, entry_id: &str, reply: Reply) {
         let (Some(answer), Some(entry)) = (self.wanted.remove(entry_id), self.open.get(entry_id))
         else {
             return;
         };
         let body = entry.body.clone();
-        let value = match reply {
-            Reply::Answer { answers } => answers.into_values().flatten().next(),
-            Reply::Decide { .. } => None,
+        let names: Vec<String> = match &body {
+            Body::Question { questions, .. } => questions.iter().map(|q| q.id.clone()).collect(),
+            _ => Vec::new(),
         };
-        let given = value.filter(|v| !v.is_empty()).and_then(|value| {
-            let path = self.host.paths.secrets(&self.id).join(uuid());
-            write_private(&path, value.as_bytes()).ok()?;
-            self.secrets.push(value);
-            answer.send(path).ok()
-        });
+        let mut answers = match reply {
+            Reply::Answer { answers } => answers,
+            Reply::Decide { .. } => BTreeMap::new(),
+        };
+        let files: Option<BTreeMap<String, PathBuf>> = names
+            .into_iter()
+            .map(|name| {
+                let value = answers.remove(&name)?.into_iter().next();
+                let path = self.keep(value.filter(|v| !v.is_empty())?)?;
+                Some((name, path))
+            })
+            .collect();
+        let given = files.and_then(|files| answer.send(files).ok());
         let status = match given {
             Some(()) => EntryStatus::Completed,
             None => EntryStatus::Cancelled,
@@ -390,29 +465,32 @@ impl Actor {
         self.entry(entry_id.to_owned(), None, status, body);
     }
 
-    fn ask_visit(&mut self, visit: Visit) {
+    fn ask_leave(&mut self, leave: Leave) {
         let Some(turn) = &self.turn else {
             return;
         };
-        if turn.settings.permission == Permission::Full || self.visited.contains_key(&visit.host) {
-            let _ = visit.answer.send(());
+        let known = leave.same.as_ref();
+        if turn.settings.permission == Permission::Full
+            || known.is_some_and(|k| self.allowed.contains_key(k))
+        {
+            let _ = leave.answer.send(());
             return;
         }
         let id = uuid();
         let body = Body::Approval {
-            what: ApprovalKind::Network,
-            title: format!("Open {} in the preview", visit.host),
-            detail: visit.url.clone(),
+            what: leave.what,
+            title: leave.title.clone(),
+            detail: leave.detail.clone(),
             reason: None,
-            remember: Some(visit.host.clone()),
+            remember: leave.same.clone(),
             decision: None,
         };
-        self.visits.insert(id.clone(), visit);
+        self.leaves.insert(id.clone(), leave);
         self.entry(id, None, EntryStatus::Waiting, body);
     }
 
-    fn visit(&mut self, entry_id: &str, reply: Reply) {
-        let (Some(visit), Some(entry)) = (self.visits.remove(entry_id), self.open.get(entry_id))
+    fn leave(&mut self, entry_id: &str, reply: Reply) {
+        let (Some(leave), Some(entry)) = (self.leaves.remove(entry_id), self.open.get(entry_id))
         else {
             return;
         };
@@ -425,18 +503,74 @@ impl Actor {
             *decision = Some(decided);
         }
         if decided != Decision::Deny {
-            self.visited.insert(visit.host, decided == Decision::Always);
-            let _ = visit.answer.send(());
+            if let Some(same) = leave.same {
+                self.allowed.insert(same, decided == Decision::Always);
+            }
+            let _ = leave.answer.send(());
         }
         self.entry(entry_id.to_owned(), None, EntryStatus::Completed, body);
     }
 
+    fn about(&self) -> About {
+        let agent = self.agent.as_ref();
+        About {
+            turn: self.turn.as_ref().map(|t| t.id.clone()),
+            settings: self
+                .turn
+                .as_ref()
+                .map(|t| t.settings.clone())
+                .or(agent.map(|a| a.settings.clone()))
+                .unwrap_or_default(),
+            folder: self.folder.clone(),
+            work: agent.map(|a| a.work.clone()).unwrap_or_default(),
+            workspace: self.workspace.clone().unwrap_or_default(),
+        }
+    }
+
+    /// Tasks of the agent that run in the background.
+    fn tasks(&self) -> Vec<String> {
+        self.agent
+            .as_ref()
+            .map_or_else(Vec::new, |a| a.dialect.tasks())
+    }
+
+    fn wait(&mut self, wait: Wait) {
+        let run = self.tasks();
+        let (known, _): (Vec<String>, Vec<String>) =
+            wait.tasks.into_iter().partition(|t| run.contains(t));
+        for task in &known {
+            if wait.waiting {
+                self.awaited.insert(task.clone(), wait.needs_user);
+            } else {
+                self.awaited.remove(task);
+            }
+        }
+        let _ = wait.answer.send(known);
+    }
+
+    /// The thread goes on in another place, where no program knows its conversation.
+    fn go(&mut self, to: Move) {
+        if let Some(agent) = self.agent.take() {
+            agent.program.end();
+            self.close_open(EntryStatus::Cancelled);
+        }
+        for provider in Provider::ALL {
+            self.sessions.insert(provider.id().into(), String::new());
+        }
+        self.workspace = Some(to.workspace);
+        self.told = ThreadStatus::Queued;
+        let _ = to.answer.send(());
+        if let Some(content) = to.then {
+            tokio::spawn(go_on(self.host.clone(), self.id.clone(), content));
+        }
+    }
+
     /// Nobody waits for what the agent asked through Dar's tools any more.
     fn end_asked(&mut self) {
-        self.visited.retain(|_, longer| *longer);
+        self.allowed.retain(|_, longer| *longer);
         let wanted = self.wanted.drain().map(|(id, _)| id);
         let wanted: Vec<String> = wanted
-            .chain(self.visits.drain().map(|(id, _)| id))
+            .chain(self.leaves.drain().map(|(id, _)| id))
             .collect();
         for id in wanted {
             if let Some(entry) = self.open.get(&id) {
@@ -483,6 +617,9 @@ impl Actor {
         } else {
             Some(Instant::now() + NEXT)
         };
+        if let Some(to) = self.moving.take() {
+            self.go(to);
+        }
     }
 
     /// The turn ends because something before or around the agent went wrong.
@@ -771,7 +908,13 @@ impl Actor {
 
     fn current(&self) -> ThreadStatus {
         if self.turn.is_none() && self.unstarted.is_empty() {
-            ThreadStatus::Idle
+            if self.awaited.is_empty() {
+                ThreadStatus::Idle
+            } else if self.awaited.values().any(|needs_user| *needs_user) {
+                ThreadStatus::Waiting
+            } else {
+                ThreadStatus::Running
+            }
         } else if self.open.values().any(|e| e.status == EntryStatus::Waiting) {
             ThreadStatus::Waiting
         } else {
@@ -781,6 +924,10 @@ impl Actor {
 
     /// Tells Dar when the status changed.
     fn status(&mut self) {
+        if !self.awaited.is_empty() {
+            let run = self.tasks();
+            self.awaited.retain(|task, _| run.contains(task));
+        }
         let status = self.current();
         *self.active.lock().expect("active") = status.active();
         if status != self.told {
@@ -803,6 +950,30 @@ impl Actor {
     fn report_with(&mut self, workspace: &Workspace) {
         self.workspace = Some(workspace.clone());
         self.report();
+    }
+}
+
+/// Tells the agent to go on, once Dar knows that it starts anew.
+async fn go_on(host: Arc<Host>, thread_id: String, content: String) {
+    let origin = Origin::Agent {
+        thread_id: thread_id.clone(),
+        title: "this one".into(),
+        quiet: true,
+    };
+    let message_id = uuid();
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if host.outbox.threads().contains(&thread_id) {
+            continue;
+        }
+        let news = Ask::News {
+            message_id: message_id.clone(),
+            content: content.clone(),
+            origin: origin.clone(),
+        };
+        if host.ask(&thread_id, news).await.is_ok() {
+            return;
+        }
     }
 }
 

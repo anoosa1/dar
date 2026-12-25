@@ -22,6 +22,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use super::project::PcFolder;
 use super::repository::PcRepository;
+use crate::agent::surfaces::{WorkspaceFileContent, encode_uri};
 use crate::api::{self, BrowserSession, Req};
 
 const BASE: &str = "/api/v1/agent";
@@ -66,6 +67,7 @@ pub enum Kind {
     Approval,
     Turn,
     Notice,
+    Page,
 }
 
 impl Kind {
@@ -84,6 +86,7 @@ impl Kind {
             Body::Approval { .. } => Self::Approval,
             Body::Turn { .. } => Self::Turn,
             Body::Notice { .. } => Self::Notice,
+            Body::Page { .. } => Self::Page,
         }
     }
 }
@@ -166,6 +169,7 @@ pub struct Pcs {
     serial: StoredValue<u32>,
     heard: StoredValue<Option<Callback<Heard>>>,
     preview: StoredValue<Option<Callback<PreviewEvent>>>,
+    organized: StoredValue<Option<Callback<()>>>,
 }
 
 enum Signal {
@@ -227,12 +231,18 @@ impl Pcs {
             serial: StoredValue::new(0),
             heard: StoredValue::new(None),
             preview: StoredValue::new(None),
+            organized: StoredValue::new(None),
         }
     }
 
     /// Calls back for every thread that changes, for the thread list and notifications.
     pub fn on_heard(self, callback: Callback<Heard>) {
         self.heard.set_value(Some(callback));
+    }
+
+    /// Calls back when an agent changed projects, or which threads are pinned or settled.
+    pub fn on_organized(self, callback: Callback<()>) {
+        self.organized.set_value(Some(callback));
     }
 
     /// Calls back for what happens in the open thread's preview.
@@ -496,6 +506,11 @@ impl Pcs {
                     callback.try_run(event);
                 }
             }
+            LiveEvent::Organized {} => {
+                if let Some(callback) = self.organized.try_get_value().flatten() {
+                    callback.try_run(());
+                }
+            }
             LiveEvent::Entry { .. } | LiveEvent::Append { .. } | LiveEvent::Removed { .. } => {}
         }
     }
@@ -706,6 +721,18 @@ impl Pcs {
         let body = json!({ "method": method, "params": params });
         self.request("POST", &self.route("/request")?, Some(body))
             .await
+    }
+
+    /// A file of the open thread's workspace, or one that its agent captured.
+    pub async fn file(self, path: &str) -> Result<WorkspaceFileContent> {
+        let route = self.route(&format!("/file?path={}", encode_uri(path)))?;
+        self.request("GET", &route, None).await
+    }
+
+    /// Where the page of an entry is.
+    pub fn shown(self, entry_id: &str) -> String {
+        self.route(&format!("/shown/{entry_id}"))
+            .unwrap_or_default()
     }
 
     /// Opens a page in the thread's preview. Without one it answers how the preview is; none

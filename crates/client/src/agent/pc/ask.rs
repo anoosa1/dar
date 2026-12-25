@@ -235,6 +235,9 @@ fn Field(
                 {(!question.header.is_empty()).then(|| view! { <small>{question.header}</small> })}
                 <span>{question.question}</span>
             </legend>
+            {question.link.map(|link| view! {
+                <a class="secondary-button pc-answer-link" href=link target="_blank" rel="noopener noreferrer"><Icon name="external"/>"Open the page"</a>
+            })}
             {question.options.into_iter().map(|option| {
                 let label = StoredValue::new(option.label.clone());
                 let on = move || label.with_value(|l| has(l));
@@ -284,6 +287,7 @@ mod tests {
             options: Vec::new(),
             multiple: true,
             secret: false,
+            link: None,
         };
         let questions = [question("a"), question("b")];
         let mut chosen = BTreeMap::from([("a".to_owned(), vec!["x".to_owned(), OTHER.to_owned()])]);

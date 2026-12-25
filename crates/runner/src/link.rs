@@ -282,7 +282,10 @@ pub async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<V
         Request::Files { place, query } => {
             Ok(files::search(&host.git, &work(&place)?, &query).await)
         }
-        Request::File { place, path } => files::read(&work(&place)?, &path),
+        Request::File { place, path } => {
+            let captures = host.paths.captures(&place.thread_id);
+            files::read(&work(&place)?, &captures, &path)
+        }
         Request::GitStatus { place } => Ok(host.git.status(&work(&place)?).await),
         Request::Changes { place, scope } => {
             host.git
@@ -315,6 +318,7 @@ pub async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<V
             }
             host.git.forget(&project, &place.thread_id).await;
             let _ = std::fs::remove_dir_all(host.paths.attachments(&place.thread_id));
+            let _ = std::fs::remove_dir_all(host.paths.captures(&place.thread_id));
             let known = host.paths.state.join("threads");
             let _ = std::fs::remove_file(known.join(format!("{}.json", place.thread_id)));
             Ok(json!({ "ok": true }))

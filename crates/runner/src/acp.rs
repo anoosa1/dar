@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use similar::TextDiff;
 
 use crate::dialect::*;
+use crate::instructions;
 use crate::state::uuid;
 use crate::tools::{self, Tools};
 
@@ -69,6 +70,8 @@ pub struct Acp {
     last: Option<(String, String)>,
     /// The plan came as a file.
     planned: bool,
+    /// The mode the agent was told about, with everything else about Dar: true is planning.
+    told: Option<bool>,
     tools: HashMap<String, Tool>,
     /// Questions the user has seen, which the agent keeps reporting about.
     questions: HashSet<String>,
@@ -96,6 +99,7 @@ impl Acp {
             said: None,
             last: None,
             planned: false,
+            told: None,
             tools: HashMap::new(),
             questions: HashSet::new(),
             waiting: HashMap::new(),
@@ -155,7 +159,8 @@ impl Acp {
         let Some(say) = self.next.take() else {
             return;
         };
-        let mut content = vec![json!({ "type": "text", "text": say.text })];
+        let said = instructions::acp(&say.text, &say.settings, &mut self.told);
+        let mut content = vec![json!({ "type": "text", "text": said })];
         for image in &say.images {
             content
                 .push(json!({ "type": "image", "mimeType": image.media_type, "data": image.data }));
@@ -496,6 +501,7 @@ impl Acp {
                     .collect(),
                 multiple: false,
                 secret: false,
+                link: None,
             };
             let body = Body::Question {
                 questions: vec![question],
@@ -746,6 +752,7 @@ fn questions(input: &Value) -> Option<Body> {
                 .collect(),
             multiple: q["is_multi_select"] == true,
             secret: false,
+            link: None,
         })
         .collect();
     let answers = BTreeMap::new();

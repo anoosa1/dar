@@ -1,0 +1,572 @@
+[
+{ "name": "orchestrator_capabilities", "readOnly": true, "required": [],
+  "description": "List providers, models, options, and runtime modes for `delegate_task`. Short list. `search` finds others. Any catalog model works.",
+  "properties": {
+    "search": {"type":"string"}
+  } },
+{ "name": "delegate_task", "required": ["task"],
+  "description": "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+  "properties": {
+    "task": {"type":"string"},
+    "title": {"type":"string"},
+    "target": {"type":"object","properties":{"projectId":{"type":"string"},"providerInstanceId":{"type":"string"},"driverKind":{"type":"string"},"model":{"type":"string"},"options":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"boolean"}]},"description":"Ids vary by provider; see `orchestrator_capabilities`. Given values override inherited."}}},
+    "role": {"type":"string","enum":["implementation","research","review","design","test","general"]},
+    "mode": {"type":"string","enum":["async","wait"],"description":"Default 'async'. 'wait' only if this turn needs the result. A question or approval ends the wait."},
+    "timeoutMs": {"type":"number","description":"Mode 'wait' only. At most 45 s. A timeout does not cancel the child."},
+    "isolation": {"type":"string","enum":["shared","worktree"],"description":"'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out."},
+    "interactionMode": {"type":"string","enum":["inherit","default","plan"]},
+    "runtimeMode": {"type":"string","enum":["inherit","approval-required","auto-accept-edits","auto","full-access"],"description":"Omit unless the user asks for a supervised child. Narrow modes pause for human approval, not read-only. Above yours is rejected."},
+    "clientRequestId": {"type":"string","description":"Reuse it to repeat a call whose answer was lost."}
+  } },
+{ "name": "task_status", "readOnly": true, "required": ["taskId"],
+  "description": "Read one delegated task you started. Do not call it on a running task before its completion wakes you. `workState`: working, waiting_for_children, result_available. A finished turn with live child work is not done. `summary`: final result.",
+  "properties": {
+    "taskId": {"type":"string"}
+  } },
+{ "name": "task_cancel", "destructive": true, "required": ["taskId"],
+  "description": "Stop one delegated task by `taskId`. Stops its running turn, its delegates, and its PR watches. A finished task keeps its result.",
+  "properties": {
+    "taskId": {"type":"string"},
+    "reason": {"type":"string","maxLength":2000},
+    "clientRequestId": {"type":"string","description":"Reuse it to repeat a call whose answer was lost."}
+  } },
+{ "name": "background_wait", "readOnly": true, "alwaysLoad": true, "required": ["taskIds"],
+  "description": "Keep thread Working for background shells/Monitors (not subagents, dev servers). `waiting=false` clears.",
+  "properties": {
+    "taskIds": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":20},
+    "waiting": {"type":"boolean"},
+    "needsUserAction": {"type":"boolean"}
+  } },
+{ "name": "schedule_task", "required": [],
+  "description": "Create scheduled work that runs with no turn active, from `prompt` and object `schedule`. `scheduledTaskId` updates only given fields; `enabled=false` pauses. Report next run time.",
+  "properties": {
+    "title": {"type":"string"},
+    "prompt": {"type":"string"},
+    "schedule": {"type":"object","properties":{"type":{"type":"string","enum":["interval","fixed_time","once"]},"everyMs":{"type":"integer","description":"Min 300000 (5 minutes).","minimum":300000},"timeOfDay":{"type":"string","description":"Such as 09:00, local time."},"weekdays":{"type":"array","items":{"type":"integer","description":"Weekday. 0 is Sunday, 6 is Saturday.","minimum":0,"maximum":6},"description":"Default: every day."},"runAt":{"type":"string","description":"Such as 2026-12-31T09:00, local time unless it names a zone."}},"required":["type"],"description":"Trigger: {type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?} or {type:'once',runAt}."},
+    "bindToCurrentThread": {"type":"boolean","description":"Post here, else new thread per run. Unset: true in own project, else false; updates keep it."},
+    "worktree": {"type":"boolean","description":"New threads work in their own worktree. Default false."},
+    "enabled": {"type":"boolean","description":"Default true."},
+    "projectId": {"type":"string"},
+    "scheduledTaskId": {"type":"string"},
+    "clientRequestId": {"type":"string","description":"Reuse it to repeat a call whose answer was lost."}
+  } },
+{ "name": "list_scheduled_tasks", "readOnly": true, "required": [],
+  "description": "List scheduled tasks. Omit `projectId` for this thread's project. Pass a `scheduledTaskId` to `schedule_task` or `delete_scheduled_task`. In a scheduled run, do not call this to find your task. Do the prompt.",
+  "properties": {
+    "projectId": {"type":"string"},
+    "scheduledTaskId": {"type":"string"}
+  } },
+{ "name": "delete_scheduled_task", "destructive": true, "required": ["scheduledTaskId"],
+  "description": "Delete one scheduled task by `scheduledTaskId`. It stops at once. To pause instead, use `schedule_task` with `enabled=false`.",
+  "properties": {
+    "scheduledTaskId": {"type":"string"}
+  } },
+{ "name": "run_scheduled_task_now", "required": ["taskId"],
+  "description": "Run one scheduled task now. Returns its thread, or null if not started. Success means started, not finished.",
+  "properties": {
+    "taskId": {"type":"string"}
+  } },
+{ "name": "request_secret", "alwaysLoad": true, "required": ["label","reason"],
+  "description": "Ask for secrets in a private card, one value per single-line input; never combine values in one. Open it, don't offer it. Returns a file read only in its command, e.g. `adb pair <ip:port> \"$(cat <file>)\"`. Asked how: call now. Sign-in link: `url`. Pasted secret for child/script: `value`. Never from an old thread.",
+  "properties": {
+    "label": {"type":"string"},
+    "reason": {"type":"string"},
+    "placeholder": {"type":"string"},
+    "url": {"type":"string","description":"Sign-in or setup page for the value. Shown as a button."},
+    "fields": {"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"label":{"type":"string"},"placeholder":{"type":"string"},"secret":{"type":"boolean","description":"false shows the typed value, e.g. an email."}},"required":["name","label"]},"minItems":1,"maxItems":8,"description":"Values only the user has, in one card, e.g. email + password. Returns `files` by name."},
+    "value": {"type":"string","description":"Pasted in this thread; no card."},
+    "timeoutMs": {"type":"integer","minimum":1000,"maximum":3600000}
+  } },
+{ "name": "send_to_user", "readOnly": true, "alwaysLoad": true, "required": ["message"],
+  "description": "Show the user a Markdown message in this thread, exactly as written, before your turn ends. Use it for content the user must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Don't repeat it in your reply.",
+  "properties": {
+    "message": {"type":"string","description":"Markdown, shown verbatim.","minLength":1,"maxLength":20000}
+  } },
+{ "name": "create_threads", "required": ["threads"],
+  "description": "Create new top-level threads in this checkout. Not delegation. One thread or its own worktree: `thread_launch`. Project, branch, and worktree inherit.",
+  "properties": {
+    "threads": {"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"target":{"type":"object","properties":{"projectId":{"type":"string"},"providerInstanceId":{"type":"string"},"driverKind":{"type":"string"},"model":{"type":"string"},"options":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"boolean"}]},"description":"Ids vary by provider; see `orchestrator_capabilities`. Given values override inherited."}}},"interactionMode":{"type":"string","enum":["inherit","default","plan"]},"runtimeMode":{"type":"string","enum":["inherit","approval-required","auto-accept-edits","auto","full-access"]}}},"minItems":1,"maxItems":20},
+    "clientRequestId": {"type":"string","description":"Reuse it to repeat a call whose answer was lost."}
+  } },
+{ "name": "thread_launch", "required": ["title"],
+  "description": "Create a top-level thread in its workspace before starting. Task in `message`. Omit `projectId`, model and modes to inherit yours; modes cannot exceed yours. On error or lost reply, reuse `clientRequestId`. Follow it with `thread_read` or `thread_wait`. Mention it with its `link`.",
+  "properties": {
+    "title": {"type":"string"},
+    "message": {"type":"string","description":"First prompt. Omit it for idle.","maxLength":120000},
+    "projectId": {"type":"string"},
+    "modelSelection": {"type":"object","properties":{"instanceId":{"type":"string"},"model":{"type":"string"},"options":{"type":"object"}},"required":["instanceId","model"]},
+    "runtimeMode": {"type":"string","enum":["approval-required","auto-accept-edits","auto","full-access"]},
+    "interactionMode": {"type":"string","enum":["default","plan"]},
+    "workspaceStrategy": {"type":"object","properties":{"type":{"type":"string","enum":["root","existing_worktree","worktree"]},"baseRef":{"type":"string"},"startFromOrigin":{"type":"boolean"},"worktreePath":{"type":"string"}},"required":["type"],"description":"'worktree': new checkout from `baseRef`. Honor a requested base. Otherwise, independent work uses the default branch as `remote/branch` (e.g. `origin/main`) with `startFromOrigin: true`; with no remote, use the local default branch. Required unpublished commits and dependent or stacked work use their local base with `startFromOrigin: false`. 'existing_worktree': bind `worktreePath`, a project worktree. 'root': project checkout, the default, not your worktree. Uncommitted edits are not copied."},
+    "notifyOnCompletion": {"type":"boolean","description":"Wake you once when its first run ends, only to act on its result."},
+    "outputSchema": {"type":"object","description":"As in `thread_send`. Needs `message`."},
+    "clientRequestId": {"type":"string","description":"Reuse it to repeat a call whose answer was lost."}
+  } },
+{ "name": "thread_list", "readOnly": true, "required": [],
+  "description": "List threads newest first, in one project or with `allProjects`. Page with `cursor`.",
+  "properties": {
+    "projectId": {"type":"string"},
+    "allProjects": {"type":"boolean"},
+    "statuses": {"type":"array","items":{"type":"string","enum":["idle","queued","running","waiting","completed","interrupted","failed","cancelled"]}},
+    "titleContains": {"type":"string"},
+    "settled": {"type":"boolean"},
+    "snoozed": {"type":"boolean"},
+    "includeSubagents": {"type":"boolean"},
+    "cursor": {"type":"integer","minimum":0},
+    "limit": {"type":"integer","description":"Max 100.","minimum":1}
+  } },
+{ "name": "thread_read", "readOnly": true, "required": ["threadId"],
+  "description": "Read any thread by id. View `messages` (default) or `activity` (all items). Newest first; older: `beforePosition=earlierPosition`; from the start: `afterPosition=-1`, then `nextPosition`. Cut-off text: `itemId`, `textOffset=nextTextOffset`. In your reply, name it as its `link` verbatim.",
+  "properties": {
+    "threadId": {"type":"string"},
+    "view": {"type":"string","enum":["messages","activity"]},
+    "afterPosition": {"type":"integer","minimum":-1},
+    "beforePosition": {"type":"integer","minimum":0},
+    "itemId": {"type":"string"},
+    "textOffset": {"type":"integer","minimum":0},
+    "limit": {"type":"integer","description":"Max 100.","minimum":1},
+    "maxCharsPerItem": {"type":"integer","description":"Max 20000.","minimum":1}
+  } },
+{ "name": "thread_search", "readOnly": true, "required": ["query"],
+  "description": "Search threads by title, then message text. `projectId`: one project, else yours. Not exhaustive.",
+  "properties": {
+    "query": {"type":"string"},
+    "projectId": {"type":"string"},
+    "limit": {"type":"integer","minimum":1,"maximum":50}
+  } },
+{ "name": "thread_send", "required": ["threadId","message"],
+  "description": "Message a thread whose modes are within yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: read between tool calls. `restart`: interrupt, restart. A send to a finished child thread starts a new task; returns its `taskId`. In your reply, name it as its `link` verbatim.",
+  "properties": {
+    "threadId": {"type":"string"},
+    "message": {"type":"string"},
+    "mode": {"type":"string","enum":["auto","queue","steer","restart"]},
+    "freshContext": {"type":"boolean","description":"Start a new provider session without the thread's earlier context, like /clear. Never steers."},
+    "outputSchema": {"type":"object","description":"JSON Schema for a result the turn must return as data, read back as `output` from `thread_wait`. Never steers."},
+    "clientRequestId": {"type":"string","description":"Reuse it to repeat a call whose answer was lost."}
+  } },
+{ "name": "thread_wait", "readOnly": true, "required": ["threadId"],
+  "description": "Wait for a thread's run. No `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again.",
+  "properties": {
+    "threadId": {"type":"string"},
+    "runId": {"type":"string"},
+    "timeoutMs": {"type":"number","description":"Default 30000, max 45000."},
+    "untilDelegatedWorkSettled": {"type":"boolean","description":"Also wait for its delegated tasks to end."},
+    "untilOutput": {"type":"boolean","description":"Also wait for the `output` the run was asked for, which a later turn may submit."}
+  } },
+{ "name": "thread_interrupt", "destructive": true, "required": ["threadId"],
+  "description": "Interrupt a top-level thread's running turn. No `runId`: newest running turn. No effect when idle. For a delegate, use `task_cancel`.",
+  "properties": {
+    "threadId": {"type":"string"},
+    "runId": {"type":"string"},
+    "reason": {"type":"string","maxLength":2000},
+    "clientRequestId": {"type":"string","description":"Reuse it to repeat a call whose answer was lost."}
+  } },
+{ "name": "thread_update", "required": ["action","title"],
+  "description": "Rename a thread. Omit `threadId` for this thread. Workspace and branch cannot change here.",
+  "properties": {
+    "action": {"type":"string","enum":["rename"]},
+    "title": {"type":"string"},
+    "threadId": {"type":"string"},
+    "clientRequestId": {"type":"string","description":"Reuse it to repeat a call whose answer was lost."}
+  } },
+{ "name": "thread_organize", "required": ["action"],
+  "description": "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread. `snooze` needs `snoozedUntil`. Settling this thread applies at turn end. A failed turn or queued message leaves it active.",
+  "properties": {
+    "action": {"type":"string","enum":["pin","unpin","snooze","unsnooze","settle","unsettle","archive","unarchive","mark_unread"]},
+    "threadId": {"type":"string"},
+    "snoozedUntil": {"type":"string","description":"A time such as 2026-12-31T09:00."}
+  } },
+{ "name": "thread_configure", "required": [],
+  "description": "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`.",
+  "properties": {
+    "threadId": {"type":"string"},
+    "modelSelection": {"type":"object","properties":{"instanceId":{"type":"string"},"model":{"type":"string"},"options":{"type":"object"}},"required":["instanceId","model"]}
+  } },
+{ "name": "thread_transfer", "required": ["action"],
+  "description": "Move context between threads. Omit `threadId` for this thread. fork: copy it from `sourcePoint` (default latest) into a new thread with the same setup; no turn runs yet. merge_back: merge it from `sourcePoint` into `targetThreadId`, whose agent reads it with its next message.",
+  "properties": {
+    "action": {"type":"string","enum":["fork","merge_back"]},
+    "threadId": {"type":"string"},
+    "targetThreadId": {"type":"string"},
+    "title": {"type":"string"},
+    "sourcePoint": {"type":"object","properties":{"type":{"type":"string","enum":["latest_stable","run"]},"runId":{"type":"string"}},"required":["type"]},
+    "clientRequestId": {"type":"string","description":"Reuse it to repeat a call whose answer was lost."}
+  } },
+{ "name": "queue", "required": ["action"],
+  "description": "Manage a thread's queued messages. Omit `threadId` for this thread. list: send order. read: the text of one. edit: replace its `text`; attachments stay. cancel. reorder: before `beforeRunId` (null: end). promote_to_steer: steer the active run with it now. Writes fail after it leaves the queue.",
+  "properties": {
+    "action": {"type":"string","enum":["list","read","edit","cancel","reorder","promote_to_steer"]},
+    "threadId": {"type":"string"},
+    "queuedRunId": {"type":"string"},
+    "beforeRunId": {"anyOf":[{"type":"string"},{"type":"null"}]},
+    "text": {"type":"string","maxLength":100000}
+  } },
+{ "name": "pending_request", "required": ["action"],
+  "description": "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals are not listed. read: one by `requestId`. respond: answer one with `answers` (a text or list of texts by question id); this cannot approve a permission request.",
+  "properties": {
+    "action": {"type":"string","enum":["list","read","respond"]},
+    "threadId": {"type":"string"},
+    "requestId": {"type":"string"},
+    "answers": {"type":"object"}
+  } },
+{ "name": "submit_output", "readOnly": true, "required": ["json"],
+  "description": "Return this turn's result as data, when the message asked for one. `json`: JSON text matching the schema it gave. A rejection says what did not fit; fix it and call again.",
+  "properties": {
+    "json": {"type":"string","maxLength":200000}
+  } },
+{ "name": "project_list", "readOnly": true, "required": [],
+  "description": "List projects on this PC.",
+  "properties": {} },
+{ "name": "project_read", "readOnly": true, "required": ["projectId"],
+  "description": "Read one project: folder, branch and threads.",
+  "properties": {
+    "projectId": {"type":"string"}
+  } },
+{ "name": "project_create", "required": ["title"],
+  "description": "Register a project folder. `createWorkspaceRootIfMissing` creates it; a registered folder is rejected. No `workspaceRoot`: makes a git repo from `title` with README and first commit (`commitError` on failure; project still exists). Clone first with `project_clone` if needed.",
+  "properties": {
+    "title": {"type":"string"},
+    "workspaceRoot": {"type":"string"},
+    "createWorkspaceRootIfMissing": {"type":"boolean"}
+  } },
+{ "name": "project_update", "required": ["projectId","title"],
+  "description": "Rename one project.",
+  "properties": {
+    "projectId": {"type":"string"},
+    "title": {"type":"string"}
+  } },
+{ "name": "project_delete", "destructive": true, "required": ["projectId"],
+  "description": "Delete one project. Nonempty needs `force: true`. Folder on disk stays.",
+  "properties": {
+    "projectId": {"type":"string"},
+    "force": {"type":"boolean"}
+  } },
+{ "name": "project_clone", "required": ["destinationPath"],
+  "description": "Clone a repository (`destinationPath` new or empty). Register after with `project_create`.",
+  "properties": {
+    "destinationPath": {"type":"string"},
+    "remoteUrl": {"type":"string"},
+    "repository": {"type":"string","description":"owner/name on GitHub."},
+    "protocol": {"type":"string","enum":["auto","ssh","https"]}
+  } },
+{ "name": "worktree_status", "readOnly": true, "required": [],
+  "description": "Report this thread's worktree: attached or not, path, branch, project root. Check before `worktree_handoff`.",
+  "properties": {} },
+{ "name": "worktree_list", "readOnly": true, "required": [],
+  "description": "List branch refs and checkout paths for a thread's workspace. Omit `threadId` for this thread. Detached worktrees with no branch are left out.",
+  "properties": {
+    "threadId": {"type":"string"},
+    "query": {"type":"string"},
+    "refKind": {"type":"string","enum":["all","local","remote"]},
+    "cursor": {"type":"integer","minimum":0},
+    "limit": {"type":"integer","minimum":1,"maximum":200}
+  } },
+{ "name": "worktree_handoff", "required": ["branch"],
+  "description": "Move THIS thread into a new git worktree on a new branch. A separate agent in a worktree: `thread_launch` with `workspaceStrategy`. Call last in your turn. The move ends the live session. `continuationPrompt` resumes work there next turn. Without it, the thread waits. The worktree goes when the thread is deleted; a branch with commits stays. Fails if this thread has a worktree.",
+  "properties": {
+    "branch": {"type":"string"},
+    "baseRef": {"type":"string"},
+    "startFromOrigin": {"type":"boolean","description":"True: fetch, start from the remote ref; check `startedFromOrigin`. Default false."},
+    "continuationPrompt": {"type":"string"}
+  } },
+{ "name": "preview_status", "readOnly": true, "required": [],
+  "description": "Report the tab's state: dialog, URL, title, loading and viewport. No tab (`tabId:null`): try `preview_open`. Each thread has one tab.",
+  "properties": {} },
+{ "name": "preview_open", "required": [],
+  "description": "Open this thread's preview tab, which the user sees too. For a dev server, pass `target` instead of `url`. Reuses the open tab.",
+  "properties": {
+    "url": {"type":"string","description":"First page URL. Absolute http(s) URL, or a bare host (https; http for loopback). Omit to open a blank tab.","maxLength":2048},
+    "target": {"type":"object","properties":{"kind":{"type":"string","enum":["environment-port"]},"port":{"type":"integer","description":"Dev-server port here.","minimum":1,"maximum":65535},"protocol":{"type":"string","enum":["http","https"],"description":"Default http."},"path":{"type":"string","description":"Path, query, and fragment, such as /settings?tab=account."}},"required":["kind"]}
+  } },
+{ "name": "preview_navigate", "required": [],
+  "description": "Navigate the tab. Pass `url` for a website, or `target:{kind:'environment-port',port}` for a dev server. Exactly one of `url` and `target`.",
+  "properties": {
+    "url": {"type":"string","description":"Website URL. Absolute http(s) URL, or a bare host (https; http for loopback).","maxLength":2048},
+    "target": {"type":"object","properties":{"kind":{"type":"string","enum":["url","environment-port"]},"port":{"type":"integer","description":"Dev-server port here.","minimum":1,"maximum":65535},"protocol":{"type":"string","enum":["http","https"],"description":"Default http."},"path":{"type":"string","description":"Path, query, and fragment, such as /settings?tab=account."},"url":{"type":"string","description":"Website URL."}},"required":["kind"]},
+    "readiness": {"type":"string","enum":["load","domContentLoaded","none"],"description":"Default 'load'. 'none': return at once."},
+    "timeoutMs": {"type":"integer","description":"Default 15000.","minimum":1,"maximum":60000}
+  } },
+{ "name": "preview_resize", "required": ["mode"],
+  "description": "Resize the tab: {mode:'fill'}, {mode:'freeform',width,height}, or {mode:'preset',preset,orientation}. Changes CSS size only, not the user agent.",
+  "properties": {
+    "mode": {"type":"string","enum":["fill","freeform","preset"]},
+    "width": {"type":"integer","minimum":240,"maximum":3840},
+    "height": {"type":"integer","minimum":240,"maximum":3840},
+    "preset": {"type":"string","enum":["iphone-se","iphone-xr","iphone-12-pro","iphone-14-pro-max","pixel-7","samsung-galaxy-s8-plus","samsung-galaxy-s20-ultra","ipad-mini","ipad-air","ipad-pro","surface-pro-7","surface-duo","galaxy-z-fold-5","asus-zenbook-fold","samsung-galaxy-a51-71","nest-hub","nest-hub-max"]},
+    "orientation": {"type":"string","enum":["portrait","landscape"]}
+  } },
+{ "name": "preview_set_appearance", "required": ["colorScheme"],
+  "description": "Set `prefers-color-scheme` for the tab: 'dark' or 'light'; 'system' is light.",
+  "properties": {
+    "colorScheme": {"type":"string","enum":["system","light","dark"]}
+  } },
+{ "name": "preview_snapshot", "readOnly": true, "required": [],
+  "description": "Use it only when the current request asks for browser work, including checking an edit in the browser. Never use it unasked to verify your own edit, or to repeat a snapshot from an earlier turn. Returns page state, elements and diagnostics. Target one element with `locator='aria-ref=<ref>'` from `accessibilityTree`, where the ref is the number in brackets. Refs die on navigation. Text caps near 24 KB; `preview_evaluate` reads more. To show a screenshot when asked: `save=true`, then embed ![alt](screenshotPath).",
+  "properties": {
+    "includeImage": {"type":"boolean","description":"Default false. True only to see the page."},
+    "save": {"type":"boolean","description":"Write PNG, return `screenshotPath`."}
+  } },
+{ "name": "preview_act", "required": ["action"],
+  "description": "Act on the tab. Target with `locator='aria-ref=<ref>'` from `preview_snapshot`; `x` and `y` go together. click: `button`, `clickCount` 1 to 3. type: literal `text`, `clear=true` replaces it. hover: shows menus or tooltips. select: `values` in one native <select>, by value or label; for a custom dropdown, click it open, then click the option. drag: `source` onto `target`. upload: absolute `paths` with a `locator` for an <input type=file>. press: one `key`, such as 'Enter', with `modifiers`, to the focused element; click a field first to focus it. scroll: the tab, or one container with a locator; positive `deltaY` scrolls down, positive `deltaX` right.",
+  "properties": {
+    "action": {"type":"string","enum":["click","type","hover","select","drag","upload","press","scroll"]},
+    "locator": {"type":"string","description":"aria-ref=<ref>, css=<selector>, text=<text> or role=<role>[name=\"<name>\"]."},
+    "selector": {"type":"string","description":"CSS selector."},
+    "x": {"type":"number"},
+    "y": {"type":"number"},
+    "button": {"type":"string","enum":["left","right","middle"]},
+    "clickCount": {"type":"integer","minimum":1,"maximum":3},
+    "text": {"type":"string"},
+    "clear": {"type":"boolean"},
+    "values": {"type":"array","items":{"type":"string"}},
+    "source": {"type":"string","description":"aria-ref=<ref>, css=<selector>, text=<text> or role=<role>[name=\"<name>\"]."},
+    "target": {"type":"string","description":"aria-ref=<ref>, css=<selector>, text=<text> or role=<role>[name=\"<name>\"]."},
+    "paths": {"type":"array","items":{"type":"string"}},
+    "key": {"type":"string"},
+    "modifiers": {"type":"array","items":{"type":"string","enum":["Alt","Control","Meta","Shift"]}},
+    "deltaX": {"type":"number"},
+    "deltaY": {"type":"number"},
+    "timeoutMs": {"type":"integer","description":"Default 15000.","minimum":1,"maximum":60000}
+  } },
+{ "name": "preview_evaluate", "required": ["expression"],
+  "description": "Run JavaScript in the page. It can change page state. Returns `{value}`, up to 64 KB. Page tools write only on user request. Show results with `html_render`, never page tools.",
+  "properties": {
+    "expression": {"type":"string"},
+    "awaitPromise": {"type":"boolean","description":"Default true."}
+  } },
+{ "name": "preview_wait_for", "readOnly": true, "required": [],
+  "description": "Wait until all given locator, selector, text, and URL conditions match in the tab.",
+  "properties": {
+    "locator": {"type":"string","description":"aria-ref=<ref>, css=<selector>, text=<text> or role=<role>[name=\"<name>\"]."},
+    "selector": {"type":"string"},
+    "text": {"type":"string","description":"Case counts."},
+    "urlIncludes": {"type":"string"},
+    "timeoutMs": {"type":"integer","description":"Default 15000.","minimum":1,"maximum":60000}
+  } },
+{ "name": "preview_dialog", "required": ["accept"],
+  "description": "Answer the dialog `preview_status` shows, with `promptText` for prompts. Unanswered, it is accepted after 10 seconds.",
+  "properties": {
+    "accept": {"type":"boolean"},
+    "promptText": {"type":"string"}
+  } },
+{ "name": "preview_recording_start", "required": [],
+  "description": "Start recording the tab.",
+  "properties": {} },
+{ "name": "preview_recording_stop", "required": [],
+  "description": "Stop recording the tab. Returns a local path to the recording file (max 50 MiB).",
+  "properties": {} },
+{ "name": "preview_close", "required": [],
+  "description": "Close this thread's preview tab. Use it on a tab you opened for your own check when you finish.",
+  "properties": {} },
+{ "name": "html_preview", "readOnly": true, "required": [],
+  "description": "Check HTML before html_render. Returns a picture, contentHeight, and console output. Self-contained: inline <style> and <script>. Local images as absolute paths are inlined. Remote URLs do not load. Theme and layout rules are in html_render.",
+  "properties": {
+    "html": {"type":"string","maxLength":512000},
+    "path": {"type":"string","description":"Absolute path to a full HTML document, not a fragment."},
+    "width": {"type":"integer","description":"CSS pixels, 240 to 1600. Default 728. Use about 390 for phones.","minimum":240,"maximum":1600},
+    "appearance": {"type":"string","enum":["dark","light"],"description":"Override viewer mode."}
+  } },
+{ "name": "html_render", "readOnly": true, "required": ["title","height"],
+  "description": "Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to 20000px. Frame width is reply width (728px desktop, ~360px phones), on the thread background. The page has no network. Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. Dar adds an overridable 8px html gutter for selection rings and shadows. Use fluid widths; wrap wide tables in overflow-x:auto divs. A box that needs its own background gets 16px padding and var(--radius) corners. Give charts fixed pixel heights. Let content set height; vh or height:100% on html/body is rejected. Use theme CSS variables on :root, not fixed colors: --background, --foreground, --muted, --card, --popover, --secondary, --border, --ring, --primary, --accent, --destructive, --warning, --success, --info, --code-background (most have a matching -foreground; accent, destructive, and warning also have -surface), --chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, text, and font.",
+  "properties": {
+    "title": {"type":"string","minLength":1,"maxLength":200},
+    "html": {"type":"string","maxLength":512000},
+    "path": {"type":"string","description":"Absolute path to a full HTML document, not a fragment."},
+    "height": {"type":"integer","description":"Frame height in CSS pixels, 80 to 2000. Use the contentHeight from html_preview.","minimum":80,"maximum":2000}
+  } },
+{ "name": "link_pull_request", "required": [],
+  "description": "Link a PR to this thread. Dar shows its status. For several PRs, use `link_pull_requests`.",
+  "properties": {
+    "url": {"type":"string"},
+    "repository": {"type":"string","description":"owner/name"},
+    "number": {"type":"integer","minimum":1},
+    "host": {"type":"string"},
+    "threadId": {"type":"string","description":"Thread. Default: this thread."}
+  } },
+{ "name": "link_pull_requests", "required": ["urls"],
+  "description": "Link several PRs to a thread. Use it instead of one `link_pull_request` per PR. URLs that are not PRs come back in `invalidUrls`.",
+  "properties": {
+    "urls": {"type":"array","items":{"type":"string"},"minItems":1},
+    "threadId": {"type":"string","description":"Thread. Default: this thread."}
+  } },
+{ "name": "unlink_pull_request", "destructive": true, "required": [],
+  "description": "Remove a PR link from this thread. Succeeds with `wasLinked=false` when it was not linked.",
+  "properties": {
+    "url": {"type":"string"},
+    "repository": {"type":"string","description":"owner/name"},
+    "number": {"type":"integer","minimum":1},
+    "host": {"type":"string"},
+    "threadId": {"type":"string","description":"Thread. Default: this thread."}
+  } },
+{ "name": "unlink_pull_requests", "destructive": true, "required": ["states"],
+  "description": "Unlink a thread's PRs whose last known state is in `states`. Use it instead of one `unlink_pull_request` per PR. PRs with no known state stay linked.",
+  "properties": {
+    "states": {"type":"array","items":{"type":"string","enum":["open","closed","merged"]},"minItems":1},
+    "threadId": {"type":"string","description":"Thread. Default: this thread."}
+  } },
+{ "name": "list_thread_pull_requests", "readOnly": true, "required": [],
+  "description": "List a thread's PRs, with last known state. Not an end-of-work check.",
+  "properties": {
+    "states": {"type":"array","items":{"type":"string","enum":["open","closed","merged"]}},
+    "threadId": {"type":"string","description":"Thread. Default: this thread."}
+  } },
+{ "name": "watch_pull_request", "required": [],
+  "description": "Watch an open PR for this thread, linking it if needed. Dar wakes you when checks end, on new comments or reviews, and once on merge or close. Handle old comments first; only new ones wake you. After this call, end your turn. The watch stays on: do not call this again on a wake. A wake is not a merge decision. Check readiness yourself.",
+  "properties": {
+    "url": {"type":"string"},
+    "repository": {"type":"string","description":"owner/name"},
+    "number": {"type":"integer","minimum":1},
+    "host": {"type":"string"}
+  } },
+{ "name": "unwatch_pull_request", "required": [],
+  "description": "Stop watching a PR for this thread. It stays linked.",
+  "properties": {
+    "url": {"type":"string"},
+    "repository": {"type":"string","description":"owner/name"},
+    "number": {"type":"integer","minimum":1},
+    "host": {"type":"string"}
+  } },
+{ "name": "pull_request_read", "readOnly": true, "required": [],
+  "description": "Read a PR's state and check counts. `include` adds detail.",
+  "properties": {
+    "number": {"type":"integer","description":"Default: the branch's PR.","minimum":1},
+    "repository": {"type":"string","description":"owner/name. Default: this thread's."},
+    "include": {"type":"array","items":{"type":"string","enum":["body","checks","threads","comments","diff"]},"description":"threads: unresolved review threads."},
+    "includeResolved": {"type":"boolean"}
+  } },
+{ "name": "pull_request_list", "readOnly": true, "required": [],
+  "description": "List PRs in this thread's repository, recently updated first.",
+  "properties": {
+    "state": {"type":"string","enum":["all","open","closed","merged"],"description":"Default: open."},
+    "involvement": {"type":"string","enum":["all","reviewing","authored"]},
+    "query": {"type":"string","maxLength":200},
+    "limit": {"type":"integer","minimum":1,"maximum":100}
+  } },
+{ "name": "pull_request_create", "required": ["title","body"],
+  "description": "Push this thread's branch, or `head` when you work in another worktree, then open its PR and link it, or return its open PR.",
+  "properties": {
+    "title": {"type":"string"},
+    "body": {"type":"string"},
+    "base": {"type":"string"},
+    "head": {"type":"string"},
+    "draft": {"type":"boolean"},
+    "labels": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":25}
+  } },
+{ "name": "pull_request_update", "required": [],
+  "description": "Edit a PR's title, body, labels, or reviewers, close or reopen it, or set ready (false: back to draft).",
+  "properties": {
+    "number": {"type":"integer","description":"Default: the branch's PR.","minimum":1},
+    "repository": {"type":"string","description":"owner/name. Default: this thread's."},
+    "title": {"type":"string"},
+    "body": {"type":"string"},
+    "ready": {"type":"boolean"},
+    "state": {"type":"string","enum":["open","closed"]},
+    "addLabels": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":25},
+    "removeLabels": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":25},
+    "requestReviewers": {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":25,"description":"Logins, or org/team for a team."}
+  } },
+{ "name": "pull_request_respond", "required": [],
+  "description": "Reply to, resolve, or reopen a review thread. Without reviewThreadId, comment on the PR.",
+  "properties": {
+    "number": {"type":"integer","description":"Default: the branch's PR.","minimum":1},
+    "repository": {"type":"string","description":"owner/name. Default: this thread's."},
+    "reviewThreadId": {"type":"string"},
+    "body": {"type":"string"},
+    "resolved": {"type":"boolean"}
+  } },
+{ "name": "pull_request_review", "required": ["verdict"],
+  "description": "Submit a review: approve, request changes, or comment, with optional line comments. Approving needs expectedHeadSha (headSha in pull_request_read). Refuses if the head moved from it.",
+  "properties": {
+    "number": {"type":"integer","description":"Default: the branch's PR.","minimum":1},
+    "repository": {"type":"string","description":"owner/name. Default: this thread's."},
+    "verdict": {"type":"string","enum":["comment","approve","request-changes"]},
+    "expectedHeadSha": {"type":"string"},
+    "body": {"type":"string"},
+    "comments": {"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"startLine":{"type":"integer","minimum":1},"side":{"type":"string","enum":["new","old"],"description":"Default new. old: line numbers in the base, for removed lines."},"body":{"type":"string"}},"required":["path","line","body"]},"maxItems":50}
+  } },
+{ "name": "pull_request_merge", "destructive": true, "required": ["expectedHeadSha"],
+  "description": "Merge a PR. Refuses if the head moved from expectedHeadSha (headSha in pull_request_read).",
+  "properties": {
+    "number": {"type":"integer","description":"Default: the branch's PR.","minimum":1},
+    "repository": {"type":"string","description":"owner/name. Default: this thread's."},
+    "expectedHeadSha": {"type":"string"},
+    "method": {"type":"string","enum":["merge","squash","rebase"]},
+    "auto": {"type":"boolean","description":"Merge when required checks pass, including later pushes."}
+  } },
+{ "name": "ci_logs", "readOnly": true, "required": [],
+  "description": "Read the tail of a PR's failing check logs, or one named check's.",
+  "properties": {
+    "number": {"type":"integer","description":"Default: the branch's PR.","minimum":1},
+    "repository": {"type":"string","description":"owner/name. Default: this thread's."},
+    "check": {"type":"string"},
+    "tailLines": {"type":"integer","description":"Default: 200.","minimum":1,"maximum":2000}
+  } },
+{ "name": "ci_rerun", "required": [],
+  "description": "Re-run a PR's failing checks, or one named check.",
+  "properties": {
+    "number": {"type":"integer","description":"Default: the branch's PR.","minimum":1},
+    "repository": {"type":"string","description":"owner/name. Default: this thread's."},
+    "check": {"type":"string"}
+  } },
+{ "name": "list_issues", "readOnly": true, "required": [],
+  "description": "List issues in a project's GitHub repository, newest updated first.",
+  "properties": {
+    "projectId": {"type":"string"},
+    "query": {"type":"string"},
+    "state": {"type":"string","enum":["all","open","closed"],"description":"Defaults to open."},
+    "limit": {"type":"integer","minimum":1,"maximum":100}
+  } },
+{ "name": "read_issue", "readOnly": true, "required": [],
+  "description": "Read an issue: body, state, labels, assignees, recent comments and linked pull requests. Pass its url, or its key.",
+  "properties": {
+    "url": {"type":"string"},
+    "key": {"type":"string","description":"Such as #12 or owner/name#12."},
+    "projectId": {"type":"string"}
+  } },
+{ "name": "create_issue", "required": ["title"],
+  "description": "File an issue in a project's GitHub repository.",
+  "properties": {
+    "title": {"type":"string"},
+    "body": {"type":"string","maxLength":65536},
+    "labels": {"type":"array","items":{"type":"string"},"maxItems":50},
+    "assignees": {"type":"array","items":{"type":"string"},"maxItems":25},
+    "projectId": {"type":"string"}
+  } },
+{ "name": "comment_on_issue", "required": ["body"],
+  "description": "Post a comment on an issue.",
+  "properties": {
+    "url": {"type":"string"},
+    "key": {"type":"string","description":"Such as #12 or owner/name#12."},
+    "projectId": {"type":"string"},
+    "body": {"type":"string","minLength":1,"maxLength":65536}
+  } },
+{ "name": "set_issue_state", "required": ["state"],
+  "description": "Move an issue to one of its states. read_issue lists them under states.",
+  "properties": {
+    "url": {"type":"string"},
+    "key": {"type":"string","description":"Such as #12 or owner/name#12."},
+    "projectId": {"type":"string"},
+    "state": {"type":"string","enum":["open","closed","not_planned"]}
+  } },
+{ "name": "link_issue", "required": [],
+  "description": "Link an issue to a thread so Dar shows it beside the thread. Link every issue you work on or file.",
+  "properties": {
+    "url": {"type":"string"},
+    "key": {"type":"string","description":"Such as #12 or owner/name#12."},
+    "projectId": {"type":"string"},
+    "threadId": {"type":"string"}
+  } },
+{ "name": "unlink_issue", "required": [],
+  "description": "Remove an issue link from a thread. The issue itself is not changed.",
+  "properties": {
+    "url": {"type":"string"},
+    "key": {"type":"string","description":"Such as #12 or owner/name#12."},
+    "projectId": {"type":"string"},
+    "threadId": {"type":"string"}
+  } },
+{ "name": "list_thread_issues", "readOnly": true, "required": [],
+  "description": "List the issues linked to a thread.",
+  "properties": {
+    "threadId": {"type":"string"}
+  } }
+]

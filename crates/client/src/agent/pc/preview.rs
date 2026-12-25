@@ -56,7 +56,7 @@ pub(super) fn media(query: &str) -> bool {
     list.is_some_and(|m| m.matches())
 }
 
-fn is_dark() -> bool {
+pub(super) fn is_dark() -> bool {
     let root = window().document().and_then(|d| d.document_element());
     root.and_then(|r| r.get_attribute("data-theme")).as_deref() == Some("mocha")
 }

@@ -1554,6 +1554,7 @@ pub fn Notes(session: BrowserSession, on_signed_out: Callback<()>) -> impl IntoV
                             embed: Some(Callback::new(move |(target, wiki): (String, bool)| index.with(|ix| ix.embed(&source_id.get_value(), &target, wiki)))),
                             nested: false,
                             query: Some(Callback::new(move |source: String| index.with(|ix| super::note_query::run(ix, &source_id.get_value(), &source)))),
+                            paths: None,
                         };
                         let body = if is_canvas {
                             let canvas_actions = Callback::new(move |()| {

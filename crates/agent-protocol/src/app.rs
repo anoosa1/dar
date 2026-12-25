@@ -175,6 +175,7 @@ mod tests {
                     settings: Settings::default(),
                     attachments: Vec::new(),
                     origin: None,
+                    fresh: false,
                 },
                 queue: true,
                 replaces: None,

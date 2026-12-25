@@ -21,7 +21,7 @@ use crate::providers::Providers;
 use crate::state::{Account, Paths, Policy, Result, failure, private_folder};
 use crate::terminal::Terminals;
 use crate::thread::Threads;
-use crate::tools::Tools;
+use crate::tools::{Outputs, Tools};
 
 /// How long Dar may take to answer an agent.
 const ANSWER: Duration = Duration::from_secs(30);
@@ -40,6 +40,8 @@ pub struct Host {
     /// The present connection, for what is not worth keeping for the next one.
     pub link: Mutex<Option<mpsc::UnboundedSender<FromRunner>>>,
     pub tools: Tools,
+    /// Results of turns that were asked for as data.
+    pub outputs: Outputs,
     pub apps: Apps,
     /// Threads by the process of their agent.
     pub programs: Mutex<HashMap<u32, String>>,
@@ -56,6 +58,7 @@ impl Host {
                 program: std::env::current_exe().unwrap_or_else(|_| "dar-runner".into()),
                 socket: paths.state.join("tools").join("socket"),
             },
+            outputs: Outputs::default(),
             apps: Apps::default(),
             programs: Mutex::default(),
             watching: Mutex::default(),

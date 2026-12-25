@@ -33,7 +33,14 @@ pub(crate) use http::{bearer, handle, handle_runner, push_worker};
 pub use link::{MAX_FRAME, runner_socket};
 pub use live::live_socket;
 
-const READS: [&str; 5] = ["runners", "open", "entries", "waiting", "schedules"];
+const READS: [&str; 6] = [
+    "runners",
+    "open",
+    "entries",
+    "waiting",
+    "schedules",
+    "shown",
+];
 /// How long a browser session may use PCs after its password was confirmed, from its last use.
 const CONFIRMED: Duration = Duration::from_secs(24 * 3600);
 const PAIRING: Duration = Duration::from_secs(600);
@@ -71,6 +78,9 @@ struct Change {
     /// Threads that changed with it, because their agents wait for this one.
     #[serde(default)]
     also: Vec<Change>,
+    /// The user's preferences changed with it.
+    #[serde(default)]
+    organized: bool,
 }
 
 impl Change {
@@ -346,6 +356,9 @@ impl Hub {
                     message: Box::new(message.clone()),
                 });
             }
+        }
+        if change.organized {
+            self.tell(&change.owner_id, None, &LiveEvent::Organized {});
         }
         for other in &change.also {
             self.announce(other, &|_| true);

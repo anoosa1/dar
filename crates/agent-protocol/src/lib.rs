@@ -31,6 +31,8 @@ pub const MAX_TEXT_BYTES: usize = 96 * 1024;
 pub const MAX_ATTACHMENTS: usize = 8;
 pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_QUEUE: usize = 20;
+/// Longest page an agent may show, with its pictures.
+pub const MAX_PAGE_BYTES: usize = 300 * 1024;
 
 /// How much an agent may do without asking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -49,6 +51,20 @@ pub enum Permission {
 
 impl Permission {
     pub const ALL: [Self; 4] = [Self::Supervised, Self::Edits, Self::Workspace, Self::Full];
+
+    /// What agents call it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Supervised => "approval-required",
+            Self::Edits => "auto-accept-edits",
+            Self::Workspace => "auto",
+            Self::Full => "full-access",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -396,6 +412,119 @@ pub enum Body {
     Notice {
         text: String,
     },
+    /// A web page the agent made to show something. It only ever runs in a frame of its own.
+    Page {
+        title: String,
+        html: String,
+        /// CSS pixels of the frame until the page says how high it is.
+        height: u32,
+    },
+}
+
+impl Body {
+    /// Its name on the wire.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::User { .. } => "user",
+            Self::Text { .. } => "text",
+            Self::Reasoning { .. } => "reasoning",
+            Self::Command { .. } => "command",
+            Self::Edit { .. } => "edit",
+            Self::Tool { .. } => "tool",
+            Self::Todos { .. } => "todos",
+            Self::Agent { .. } => "agent",
+            Self::Plan { .. } => "plan",
+            Self::Question { .. } => "question",
+            Self::Approval { .. } => "approval",
+            Self::Turn { .. } => "turn",
+            Self::Notice { .. } => "notice",
+            Self::Page { .. } => "page",
+        }
+    }
+
+    /// Everything it says, as plain text.
+    pub fn words(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let mut add = |text: &str| {
+            if !text.trim().is_empty() {
+                parts.push(text.to_owned());
+            }
+        };
+        match self {
+            Self::User { text, .. }
+            | Self::Text { text }
+            | Self::Reasoning { text }
+            | Self::Plan { text }
+            | Self::Notice { text } => add(text),
+            Self::Command {
+                command,
+                output,
+                exit_code,
+                ..
+            } => {
+                add(&format!("$ {command}"));
+                add(output);
+                if let Some(code) = exit_code.filter(|c| *c != 0) {
+                    add(&format!("Exit code {code}"));
+                }
+            }
+            Self::Edit { files } => {
+                for file in files {
+                    add(&format!(
+                        "{} (+{} -{})\n{}",
+                        file.path, file.added, file.removed, file.diff
+                    ));
+                }
+            }
+            Self::Tool {
+                name,
+                server,
+                summary,
+                input,
+                output,
+            } => {
+                let server = server.as_ref().map_or(String::new(), |s| format!("{s}: "));
+                add(&format!("{server}{name} {summary}"));
+                add(input);
+                add(output);
+            }
+            Self::Todos { items } => {
+                for item in items {
+                    let mark = match item.state {
+                        TodoState::Done => "x",
+                        TodoState::Active => "~",
+                        TodoState::Pending => " ",
+                    };
+                    add(&format!("[{mark}] {}", item.text));
+                }
+            }
+            Self::Agent {
+                name,
+                prompt,
+                summary,
+                ..
+            } => {
+                add(name);
+                add(prompt);
+                add(summary);
+            }
+            Self::Question { questions, answers } => {
+                for question in questions {
+                    add(&question.question);
+                    if let Some(answer) = answers.get(&question.id).filter(|_| !question.secret) {
+                        add(&format!("Answer: {}", answer.join(", ")));
+                    }
+                }
+            }
+            Self::Approval { title, detail, .. } => {
+                add(title);
+                add(detail);
+            }
+            Self::Turn { error, .. } => add(error),
+            Self::Page { title, .. } => add(&format!("Showed the page \u{201c}{title}\u{201d}.")),
+        }
+        parts.join("\n")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,6 +586,9 @@ pub struct Question {
     pub multiple: bool,
     #[serde(default)]
     pub secret: bool,
+    /// A web page where the user finds the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -606,6 +738,9 @@ pub struct Queued {
     pub attachments: Vec<Attachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// It starts a new conversation, which does not know what was said before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
 }
 
 /// What Dar keeps about a thread on a PC, and what pages show around the conversation.
@@ -631,9 +766,73 @@ pub struct ThreadState {
     /// The thread whose agent started this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child_of: Option<String>,
+    /// The thread whose agent made this one for the user. It does not work for that thread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<String>,
     /// Messages of other agents, which hear how the turn with them ends.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asked: Vec<Asked>,
+    /// Pull requests and issues this thread is about.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    /// Other threads whose conversation the agent is told with the next message.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<SideOf>,
+    /// The agent is not told what was said up to this entry.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fresh_after: u32,
+    /// It is settled once the turn ended well.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub settles: bool,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+pub const MAX_LINKS: usize = 100;
+
+/// A pull request or an issue on a Git host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Link {
+    pub kind: LinkKind,
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    /// `open`, `closed` or `merged`, as it was when someone last looked; empty when unknown.
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkKind {
+    PullRequest,
+    Issue,
+}
+
+impl Link {
+    pub fn valid(&self) -> bool {
+        self.url.starts_with("https://")
+            && self.url.len() <= 500
+            && !self
+                .url
+                .contains(|c: char| c.is_control() || c.is_whitespace())
+            && self.title.len() <= 500
+            && !self.title.chars().any(char::is_control)
+            && ["", "open", "closed", "merged"].contains(&self.state.as_str())
+    }
+
+    /// "owner/name#7".
+    pub fn short(&self) -> String {
+        let path = self.url.splitn(4, '/').nth(3).unwrap_or_default();
+        let parts: Vec<&str> = path.split('/').collect();
+        match parts.as_slice() {
+            [owner, name, _, number, ..] => format!("{owner}/{name}#{number}"),
+            _ => self.url.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

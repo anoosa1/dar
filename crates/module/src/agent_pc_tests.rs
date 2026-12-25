@@ -700,3 +700,273 @@ fn a_pc_gets_a_password_for_one_repository() {
     pc.page("removeRunner", json!({ "id": RUNNER })).unwrap();
     assert_eq!(live(&scope), 0);
 }
+
+#[test]
+fn an_agent_makes_a_thread_for_the_user() {
+    let pc = Pc::new();
+    pc.send_with(1, "edits");
+    let start = |more: Value| {
+        let mut params = json!({ "threadId": CHILD, "messageId": uuid(2), "top": true });
+        let more = more.as_object().unwrap().clone();
+        params.as_object_mut().unwrap().extend(more);
+        pc.ask(THREAD, "start", params)
+    };
+    assert_eq!(
+        start(json!({ "permission": "full" })).unwrap_err(),
+        "forbidden"
+    );
+    // Without words it waits for the user.
+    let made = start(json!({ "title": "Later", "spot": { "kind": "worktree" } })).unwrap();
+    let change = &made["changes"][0];
+    assert_eq!(change["state"]["status"], "idle");
+    assert_eq!(change["state"]["madeBy"], THREAD);
+    assert_eq!(change["state"]["workspace"]["worktree"], true);
+    assert_eq!(made["result"]["title"], "Later");
+    // The same request again: the first answer was lost.
+    let again = start(json!({ "title": "Other" })).unwrap();
+    assert_eq!(again["result"]["title"], "Later");
+    assert_eq!(again["changes"], json!([]));
+    // It does not work for the one that made it, so nothing comes back.
+    let params = json!({ "threadId": CHILD, "messageId": uuid(3), "content": "go" });
+    assert_eq!(
+        pc.ask(THREAD, "send", params).unwrap()["result"]["hears"],
+        false
+    );
+    assert_eq!(pc.turn(CHILD, &uuid(3), 10, "Done")["also"], json!([]));
+}
+
+#[test]
+fn an_agent_chooses_how_a_message_arrives() {
+    let pc = Pc::new();
+    pc.send_with(1, "edits");
+    pc.start(THREAD, CHILD, 2).unwrap();
+    let send = |n: u32, more: Value| {
+        let mut params = json!({ "threadId": CHILD, "messageId": uuid(n), "content": "more" });
+        let more = more.as_object().unwrap().clone();
+        params.as_object_mut().unwrap().extend(more);
+        pc.ask(THREAD, "send", params).unwrap()
+    };
+    pc.runner(
+        "accepted",
+        json!({ "threadId": CHILD, "messageId": uuid(2) }),
+    )
+    .unwrap();
+    assert_eq!(send(3, json!({}))["result"]["delivery"], "steered");
+    let queued = send(4, json!({ "fresh": true }));
+    assert_eq!(queued["result"]["delivery"], "queued");
+    let restarted = send(5, json!({ "how": "restart" }));
+    assert_eq!(restarted["stop"], json!([CHILD]));
+    let change = &restarted["changes"][0];
+    assert_eq!(change["entries"][0]["body"]["steered"], false);
+
+    let change = json!({ "action": "edit", "id": uuid(4), "content": "other words" });
+    let params = json!({ "threadId": CHILD, "change": change });
+    let queue = pc.ask(THREAD, "queue", params).unwrap();
+    assert_eq!(queue["result"]["items"][0]["text"], "other words");
+
+    // A new conversation is not told what was said before.
+    pc.runner(
+        "accepted",
+        json!({ "threadId": CHILD, "messageId": uuid(3) }),
+    )
+    .unwrap();
+    pc.turn(CHILD, &uuid(5), 10, "Done");
+    let page = pc.page("open", json!({ "threadId": CHILD })).unwrap();
+    let message = &page["deliver"][0];
+    assert_eq!(message["id"], uuid(4));
+    assert_eq!(message["missed"], "");
+    assert_eq!(message["session"], Value::Null);
+}
+
+#[test]
+fn agents_read_and_search_threads() {
+    let pc = Pc::new();
+    pc.send_with(1, "edits");
+    pc.start(THREAD, CHILD, 2).unwrap();
+    pc.turn(CHILD, &uuid(2), 10, "The \"Lighthouse\" is blue");
+    let ask =
+        |method: &str, params: Value| pc.ask(THREAD, method, params).unwrap()["result"].take();
+
+    let list = ask("threads", json!({}));
+    assert_eq!(list["total"], 1);
+    let list = ask("threads", json!({ "includeSubagents": true, "limit": 1 }));
+    assert_eq!(
+        (&list["total"], &list["nextCursor"]),
+        (&json!(2), &json!(1))
+    );
+    let list = ask(
+        "threads",
+        json!({ "includeSubagents": true, "statuses": ["completed"] }),
+    );
+    assert_eq!(list["threads"][0]["threadId"], CHILD);
+
+    let read = ask("read", json!({ "threadId": CHILD }));
+    let items = read["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["senderThreadId"], THREAD);
+    assert_eq!(read["thread"]["summary"], "The \"Lighthouse\" is blue");
+    assert_eq!(read["thread"]["recentRuns"][0]["runId"], uuid(2));
+    let newest = ask("read", json!({ "threadId": CHILD, "limit": 1 }));
+    assert_eq!(newest["items"][0]["position"], 2);
+    assert_eq!(newest["earlierPosition"], 2);
+    let first = json!({ "threadId": CHILD, "after": 0, "limit": 1, "activity": true });
+    let first = ask("read", first);
+    assert_eq!(first["items"][0]["position"], 1);
+    assert_eq!(first["hasMore"], true);
+    let one = json!({ "threadId": CHILD, "itemId": uuid(10), "textOffset": 5 });
+    assert!(
+        ask("read", one)["items"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Lighthouse")
+    );
+
+    let found = ask("search", json!({ "query": "\"lightHOUSE\"" }));
+    // The one that asked heard it too.
+    let threads = found["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 2);
+    assert_eq!(threads[1]["threadId"], CHILD);
+    assert_eq!(threads[1]["matches"][0]["position"], 2);
+    assert_eq!(
+        ask("search", json!({ "query": "kind" }))["threads"],
+        json!([])
+    );
+}
+
+#[test]
+fn agents_put_threads_in_order() {
+    let pc = Pc::new();
+    pc.send_with(1, "edits");
+    pc.start(THREAD, CHILD, 2).unwrap();
+    let organize = |thread: &str, action: &str, until: Value| {
+        let params = json!({ "threadId": thread, "action": action, "until": until });
+        pc.ask(THREAD, "organize", params)
+    };
+    let pinned = organize(CHILD, "pin", Value::Null).unwrap();
+    assert_eq!(pinned["organized"], true);
+    assert_eq!(pinned["result"]["pinned"], true);
+    assert!(organize(CHILD, "snooze", json!(1.0)).is_err());
+    let snoozed = organize(CHILD, "snooze", json!(9e12)).unwrap();
+    assert_eq!(snoozed["result"]["snoozedUntil"], 9e12);
+    let archived = organize(CHILD, "archive", Value::Null).unwrap();
+    assert_eq!(archived["result"]["pinned"], false);
+    assert_eq!(archived["result"]["archived"], true);
+    // A thread that works is settled when its turn has ended well.
+    let settled = organize(THREAD, "settle", Value::Null).unwrap();
+    assert_eq!(settled["result"]["settled"], false);
+    assert_eq!(settled["result"]["settlesAfterTurn"], true);
+    assert_eq!(pc.turn(THREAD, &uuid(1), 10, "Done")["organized"], true);
+    let status = json!({ "threadId": THREAD });
+    let status = |thread: &str| pc.ask(thread, "status", status.clone()).unwrap();
+    assert_eq!(status(CHILD)["result"]["settled"], true);
+    pc.send_with(3, "edits");
+    assert_eq!(status(CHILD)["result"]["settled"], false);
+}
+
+#[test]
+fn a_conversation_is_copied_or_told_to_another_agent() {
+    let pc = Pc::new();
+    pc.send_with(1, "edits");
+    pc.start(THREAD, CHILD, 2).unwrap();
+    pc.turn(CHILD, &uuid(2), 10, "It is blue");
+    let fork = json!({ "threadId": CHILD, "newId": uuid(30), "title": "Again" });
+    let fork = pc.ask(THREAD, "fork", fork).unwrap();
+    assert_eq!(fork["result"]["title"], "Again");
+    assert_eq!(fork["changes"][0]["state"]["madeBy"], THREAD);
+
+    pc.start(THREAD, &uuid(31), 3).unwrap();
+    let merge = json!({ "threadId": CHILD, "targetId": uuid(31) });
+    assert_eq!(
+        pc.ask(THREAD, "merge", merge.clone()).unwrap_err(),
+        "conflict"
+    );
+    pc.turn(&uuid(31), &uuid(3), 40, "Ready");
+    pc.ask(THREAD, "merge", merge).unwrap();
+    let send = json!({ "threadId": uuid(31), "messageId": uuid(4), "content": "Which color?" });
+    let sent = pc.ask(THREAD, "send", send).unwrap();
+    let message = &sent["changes"][0]["deliver"][0];
+    let missed = message["missed"].as_str().unwrap();
+    assert!(missed.contains(CHILD) && missed.contains("It is blue"));
+    let accepted = json!({ "threadId": uuid(31), "messageId": uuid(4) });
+    let accepted = pc.runner("accepted", accepted).unwrap();
+    assert_eq!(accepted["state"]["merged"], Value::Null);
+}
+
+#[test]
+fn agents_change_projects_schedules_and_links() {
+    let pc = Pc::new();
+    pc.send_with(1, "edits");
+    let ask = |method: &str, params: Value| pc.ask(THREAD, method, params);
+    let site = json!({ "id": uuid(50), "name": "Site", "folder": "/home/a/site" });
+    let made = ask("putProject", site).unwrap();
+    assert_eq!(made["result"]["folder"], "/home/a/site");
+    assert_eq!(made["organized"], true);
+    let named = json!({ "id": uuid(50), "name": "Web" });
+    assert_eq!(ask("putProject", named).unwrap()["result"]["name"], "Web");
+    let projects = ask("projects", json!({})).unwrap();
+    assert_eq!(projects["result"]["items"].as_array().unwrap().len(), 2);
+
+    let schedule = json!({ "title": "t", "prompt": "p", "enabled": true, "when": { "kind": "never" },
+        "settings": { "model": "" } });
+    let add = json!({ "id": uuid(60), "projectId": uuid(50), "schedule": schedule });
+    ask("addSchedule", add).unwrap();
+    let run = ask("runSchedule", json!({ "id": uuid(60) })).unwrap();
+    assert_eq!(run["changes"][0]["projectId"], uuid(50));
+    let own = ask("schedules", json!({ "projectId": PROJECT })).unwrap();
+    assert_eq!(own["result"]["items"], json!([]));
+
+    let remove = |id: &str, force: bool| ask("removeProject", json!({ "id": id, "force": force }));
+    assert_eq!(remove(PROJECT, true).unwrap_err(), "forbidden");
+    assert_eq!(remove(&uuid(50), false).unwrap_err(), "conflict");
+    // Its thread waits for the PC, so it cannot go yet.
+    assert_eq!(remove(&uuid(50), true).unwrap_err(), "conflict");
+    let thread = run["changes"][0]["threadId"].as_str().unwrap();
+    pc.page("withdraw", json!({ "threadId": thread })).unwrap();
+    assert_eq!(
+        remove(&uuid(50), true).unwrap()["result"]["deletedThreads"],
+        1
+    );
+    let left = ask("schedules", json!({})).unwrap();
+    assert_eq!(left["result"]["items"], json!([]));
+
+    let url = "https://github.com/a/b/pull/7";
+    let link = |state: &str, title: &str| {
+        let links = json!([{ "kind": "pullRequest", "url": url, "title": title, "state": state }]);
+        ask("link", json!({ "threadId": THREAD, "links": links })).unwrap()
+    };
+    link("open", "Better");
+    let links = &link("merged", "")["result"]["links"];
+    assert_eq!(links[0]["title"], "Better");
+    assert_eq!(links[0]["state"], "merged");
+    let unlinked = ask("unlink", json!({ "threadId": THREAD, "urls": [url] })).unwrap();
+    assert_eq!(unlinked["result"]["links"], json!([]));
+}
+
+#[test]
+fn agents_see_questions_but_no_secrets() {
+    let pc = Pc::new();
+    pc.send_with(1, "edits");
+    pc.start(THREAD, CHILD, 2).unwrap();
+    let entry = |n: u32, secret: bool| {
+        let question = json!({ "id": "q", "header": "Color", "question": "Which?", "options": [],
+            "multiple": false, "secret": secret });
+        let body = json!({ "kind": "question", "questions": [question], "answers": {} });
+        json!({ "id": uuid(n), "turnId": uuid(2), "status": "waiting", "body": body,
+            "createdAt": 1.0, "modifiedAt": 1.0 })
+    };
+    let entries = [entry(10, false), entry(11, true)];
+    let state = json!({ "status": "waiting" });
+    let report = json!({ "threadId": CHILD, "entries": entries, "state": state });
+    pc.runner("report", report).unwrap();
+    let asked = pc
+        .ask(THREAD, "questions", json!({ "threadId": CHILD }))
+        .unwrap();
+    let asked = &asked["result"];
+    assert_eq!(asked["items"].as_array().unwrap().len(), 1);
+    assert_eq!(asked["items"][0]["requestId"], uuid(10));
+    assert_eq!(asked["mayAnswer"], true);
+    let status = pc
+        .ask(THREAD, "status", json!({ "threadId": CHILD }))
+        .unwrap();
+    assert_eq!(status["result"]["waitingForInput"], true);
+}

@@ -129,6 +129,34 @@ pub struct NoteLinks {
     pub nested: bool,
     /// Runs a ` ```query ` block.
     pub query: Option<Callback<String, QueryOutput>>,
+    /// Paths on a PC, in the text of its agents.
+    pub paths: Option<PathLinks>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PathLinks {
+    /// Opens a file. Without it links to files are text.
+    pub open: Option<Callback<String>>,
+    /// The picture or video at a path, with its description.
+    pub show: Callback<(String, String), AnyView>,
+}
+
+/// The path of a link to a file, without the line it names: `src/a.rs:4`, `a.md#L10`.
+fn file_path(dest: &str) -> Option<String> {
+    let dest = dest.strip_prefix("file://").unwrap_or(dest);
+    let mut path = dest.split('#').next().unwrap_or_default();
+    for _ in 0..2 {
+        match path.rsplit_once(':') {
+            Some((before, line))
+                if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                path = before;
+            }
+            _ => break,
+        }
+    }
+    let plain = !path.is_empty() && !path.contains(':') && !path.starts_with("//");
+    plain.then(|| dar_notes::percent_decode(path))
 }
 
 /// A query block's result: rows of (link target, title, cells).
@@ -608,7 +636,10 @@ impl Render {
                 Tag::Link { dest_url, .. } => {
                     let dest = dest_url.to_string();
                     let inner = self.nodes(children).into_any();
-                    if web_link(&dest) || is_content_link(&dest) {
+                    let open = self.links.paths.and_then(|p| p.open);
+                    if let (Some(open), Some(path)) = (open, file_path(&dest)) {
+                        view! { <button type="button" class="pc-path" title=dest on:click=move |_| { open.try_run(path.clone()); }>{inner}</button> }.into_any()
+                    } else if web_link(&dest) || is_content_link(&dest) {
                         let blank = web_link(&dest).then_some("_blank");
                         view! { <a href=dest rel="noopener noreferrer" target=blank>{inner}</a> }.into_any()
                     } else if !dest.contains(':') && !dest.starts_with('#') && {
@@ -624,7 +655,9 @@ impl Render {
                 Tag::Image { dest_url, .. } => {
                     let dest = dest_url.to_string();
                     let alt = plain(&children);
-                    if is_content_link(&dest) {
+                    if let (Some(paths), Some(path)) = (self.links.paths, file_path(&dest)) {
+                        paths.show.run((path, alt))
+                    } else if is_content_link(&dest) {
                         view! { <img src=dest alt=alt loading="lazy"/> }.into_any()
                     } else if web_link(&dest) {
                         // Remote images are not fetched; the link opens them.
@@ -845,6 +878,17 @@ pub fn Markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_to_files_name_a_path() {
+        let path = |dest: &str| file_path(dest);
+        assert_eq!(path("/home/a/b.rs:12:3").as_deref(), Some("/home/a/b.rs"));
+        assert_eq!(path("src/a%20b.md#L4").as_deref(), Some("src/a b.md"));
+        assert_eq!(path("file:///tmp/x.png").as_deref(), Some("/tmp/x.png"));
+        for other in ["https://a.b/c", "mailto:a@b.c", "#part", "//a.b/c", ""] {
+            assert_eq!(path(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn formatting_wraps_or_prefixes() {

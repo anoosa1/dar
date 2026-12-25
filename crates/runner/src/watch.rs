@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dar_agent_protocol::{Ask, Origin};
+use dar_agent_protocol::{Ask, Link, LinkKind, Origin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -206,6 +206,13 @@ pub async fn add(host: &Host, thread_id: &str, url: &str) -> Result<String> {
     Ok(said)
 }
 
+pub fn watches(host: &Host, thread_id: &str, url: &str) -> bool {
+    let url = address(url);
+    load(host)
+        .iter()
+        .any(|w| w.thread_id == thread_id && Some(&w.url) == url.as_ref())
+}
+
 pub fn remove(host: &Host, thread_id: &str, url: &str) {
     let url = address(url);
     change(host, |list| {
@@ -246,6 +253,19 @@ pub async fn run(host: Arc<Host>) {
                     // Dar is away: the next round says it.
                     Err(_) => continue,
                 }
+            }
+            if now.over() {
+                let link = Link {
+                    kind: LinkKind::PullRequest,
+                    url: watched.url.clone(),
+                    title: String::new(),
+                    state: now.state.to_lowercase(),
+                };
+                let ends = Ask::Link {
+                    thread_id: watched.thread_id.clone(),
+                    links: vec![link],
+                };
+                let _ = host.ask(&watched.thread_id, ends).await;
             }
             let over = late || now.over();
             change(&host, |list| {

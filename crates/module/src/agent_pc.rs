@@ -7,12 +7,15 @@
 
 mod app;
 mod ask;
+mod look;
+mod marks;
+mod schedule;
 
 use dar_agent_protocol::{
     Asked, Body, Entry, EntryStatus, MAX_ATTACHMENTS, MAX_ENTRY_BYTES, MAX_MESSAGE_BYTES,
-    MAX_QUEUE, Message, Origin, Outcome, PC_SOURCE, Permission, Provider, QueueChange, Queued,
-    RunnerInfo, RunnerState, SendRequest, Session, Settings, SideOf, ThreadState, ThreadStatus,
-    Workspace, is_id,
+    MAX_QUEUE, Message, Organize, Origin, Outcome, PC_SOURCE, Permission, Provider, QueueChange,
+    Queued, RunnerInfo, RunnerState, SendRequest, Session, Settings, SideOf, ThreadState,
+    ThreadStatus, Workspace, is_id,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -222,7 +225,20 @@ impl Open {
             self.state.outcome = None;
         }
         self.state.settings = message.settings.clone();
-        if let Some(Origin::Agent { thread_id, .. }) = &message.origin {
+        if message.fresh {
+            self.state.sessions.clear();
+            self.state.context = Default::default();
+            self.state.fresh_after = entry.sequence - 1;
+        }
+        if message.origin.is_none() {
+            self.state.settles = false;
+        }
+        if let Some(Origin::Agent {
+            thread_id,
+            quiet: false,
+            ..
+        }) = &message.origin
+        {
             self.state.asked.push(Asked {
                 message_id: message.id.clone(),
                 thread_id: thread_id.clone(),
@@ -240,6 +256,43 @@ impl Open {
         }
         let next = self.state.queue.remove(0);
         Some(self.say(ctx, next, false))
+    }
+
+    fn change_queue(&mut self, ctx: &ReducerContext, change: QueueChange) -> Res<Vec<Entry>> {
+        let position = |queue: &[Queued], id: &str| queue.iter().position(|q| q.id == id);
+        let queue = &mut self.state.queue;
+        let mut entries = Vec::new();
+        match change {
+            QueueChange::Remove { id } => queue.retain(|q| q.id != id),
+            QueueChange::Move { id, before } => {
+                let from = position(queue, &id).ok_or("notFound")?;
+                let item = queue.remove(from);
+                let to = before.and_then(|b| position(queue, &b));
+                queue.insert(to.unwrap_or(queue.len()), item);
+            }
+            QueueChange::Edit { id, content } => {
+                let at = position(queue, &id).ok_or("notFound")?;
+                queue[at].content = content;
+                check_message(&queue[at])?;
+            }
+            QueueChange::SendNow { id } => {
+                let from = position(queue, &id).ok_or("notFound")?;
+                let mut item = queue.remove(from);
+                let active = self.state.status.active();
+                // What joins a turn cannot start a new conversation.
+                item.fresh &= !active;
+                entries.push(self.say(ctx, item, active));
+            }
+            QueueChange::Resume => {
+                self.state.held = false;
+                entries.extend(self.advance(ctx));
+            }
+        }
+        if self.state.queue.is_empty() {
+            self.state.held = false;
+        }
+        self.save(ctx);
+        Ok(entries)
     }
 
     /// Nothing works on the open entries any more.
@@ -309,21 +362,33 @@ impl Open {
 
     /// What was said that the provider's session does not know, oldest first.
     fn missed(&self, ctx: &ReducerContext, session: Option<&Session>, before: u32) -> String {
-        let after = session.map_or(0, |s| s.sequence);
-        let own = said(ctx, &self.row.thread_id, after, before, MISSED_BYTES);
-        match &self.state.side_of {
-            Some(side) if session.is_none() => {
-                let end = side.sequence.saturating_add(1);
-                let main = said(ctx, &side.thread_id, 0, end, MISSED_BYTES);
-                let mut text = format!("{main}\n\n{SIDE_NOTE}");
-                if !own.is_empty() {
-                    text.push_str("\n\n");
-                    text.push_str(&own);
-                }
-                text
-            }
-            _ => own,
+        let fresh_after = self.state.fresh_after;
+        let after = session.map_or(0, |s| s.sequence).max(fresh_after);
+        let mut parts = Vec::new();
+        if let Some(side) = &self.state.side_of
+            && session.is_none()
+            && fresh_after == 0
+        {
+            let end = side.sequence.saturating_add(1);
+            parts.push(said(ctx, &side.thread_id, 0, end, MISSED_BYTES));
+            parts.push(SIDE_NOTE.to_owned());
         }
+        parts.push(said(ctx, &self.row.thread_id, after, before, MISSED_BYTES));
+        for other in &self.state.merged {
+            let Some(thread) = ctx.db.agent_threads().id().find(other.thread_id.clone()) else {
+                continue;
+            };
+            let end = other.sequence.saturating_add(1);
+            let share = MISSED_BYTES / self.state.merged.len();
+            let words = said(ctx, &other.thread_id, 0, end, share);
+            parts.push(format!(
+                "[What was said in the thread \u{201c}{}\u{201d} ({}), which now belongs to this \
+                 conversation:]\n\n{words}\n\n[End of that thread.]",
+                thread.title, thread.id
+            ));
+        }
+        parts.retain(|p| !p.is_empty());
+        parts.join("\n\n")
     }
 
     /// Everything the runner has not confirmed, ready to be sent.
@@ -335,7 +400,8 @@ impl Open {
                 let session = self
                     .state
                     .sessions
-                    .get(Provider::of(&m.settings.model).id());
+                    .get(Provider::of(&m.settings.model).id())
+                    .filter(|_| !m.fresh);
                 let sequence = ctx
                     .db
                     .agent_entries()
@@ -423,6 +489,13 @@ fn said(ctx: &ReducerContext, thread_id: &str, after: u32, before: u32, max: usi
     }
     parts.reverse();
     parts.join("\n\n")
+}
+
+/// Pages load the document of an entry on its own, when they show it.
+fn lighten(entry: &mut Entry) {
+    if let Body::Page { html, .. } = &mut entry.body {
+        html.clear();
+    }
 }
 
 fn check_message(message: &Queued) -> Res<()> {
@@ -657,13 +730,30 @@ pub fn page_operation(
                 .agent_entries()
                 .by_thread_sequence()
                 .filter((thread.row.thread_id.as_str(), start..end))
-                .map(|e| serde_json::from_str(&e.document).unwrap_or(Value::Null))
+                .map(|e| match parse::<Entry>(&e.document) {
+                    Ok(mut entry) => {
+                        lighten(&mut entry);
+                        json!(entry)
+                    }
+                    Err(_) => Value::Null,
+                })
                 .collect();
             let mut result = thread.result(ctx, Vec::new());
             result["entries"] = json!(items);
             result["nextBefore"] = if start > 1 { json!(start) } else { Value::Null };
             result["deliver"] = json!([]);
             Ok(result)
+        }
+        // The document of a page that an agent showed.
+        "shown" => {
+            let p: Waiting = parse(document)?;
+            let thread = own_thread(ctx, user_id, &p.thread_id)?;
+            let row = ctx.db.agent_entries().id().find(p.entry_id);
+            let row = row.filter(|e| e.thread_id == thread.row.thread_id);
+            match parse::<Entry>(&row.ok_or("notFound")?.document)?.body {
+                Body::Page { html, .. } => Ok(json!({ "html": html })),
+                _ => fail("notFound"),
+            }
         }
         "send" => {
             let p: Send = parse(document)?;
@@ -702,34 +792,7 @@ pub fn page_operation(
         "queue" => {
             let p: ChangeQueue = parse(document)?;
             let mut thread = own_thread(ctx, user_id, &p.thread_id)?;
-            let position =
-                |thread: &Open, id: &str| thread.state.queue.iter().position(|q| q.id == id);
-            let mut entries = Vec::new();
-            match p.change {
-                QueueChange::Remove { id } => thread.state.queue.retain(|q| q.id != id),
-                QueueChange::Move { id, before } => {
-                    let from = position(&thread, &id).ok_or("notFound")?;
-                    let item = thread.state.queue.remove(from);
-                    let to = before
-                        .and_then(|b| position(&thread, &b))
-                        .unwrap_or(thread.state.queue.len());
-                    thread.state.queue.insert(to, item);
-                }
-                QueueChange::SendNow { id } => {
-                    let from = position(&thread, &id).ok_or("notFound")?;
-                    let item = thread.state.queue.remove(from);
-                    let active = thread.state.status.active();
-                    entries.push(thread.say(ctx, item, active));
-                }
-                QueueChange::Resume => {
-                    thread.state.held = false;
-                    entries.extend(thread.advance(ctx));
-                }
-            }
-            if thread.state.queue.is_empty() {
-                thread.state.held = false;
-            }
-            thread.save(ctx);
+            let entries = thread.change_queue(ctx, p.change)?;
             Ok(thread.result(ctx, entries))
         }
         "configure" => {
@@ -785,17 +848,17 @@ pub fn page_operation(
             result["also"] = json!(also);
             Ok(result)
         }
-        "schedules" => Ok(json!({ "items": ask::schedules(ctx, user_id) })),
+        "schedules" => Ok(json!({ "items": schedule::schedules(ctx, user_id) })),
         "putSchedule" => {
             let p: PutSchedule = parse(document)?;
-            let item = ask::put(ctx, user_id, p.id, &p.project_id, p.schedule, p.next_at)?;
+            let item = schedule::put(ctx, user_id, p.id, &p.project_id, p.schedule, p.next_at)?;
             Ok(json!(item))
         }
         "removeSchedule" => {
             let p: Id = parse(document)?;
-            ask::remove(ctx, user_id, &p.id)
+            schedule::remove(ctx, user_id, &p.id)
         }
-        "startSchedule" => ask::start(ctx, Some(user_id), parse(document)?),
+        "startSchedule" => schedule::start(ctx, Some(user_id), parse(document)?),
         _ => fail("invalidInput"),
     }
 }
@@ -1009,7 +1072,11 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
         "accepted" => {
             let p: Accepted = parse(document)?;
             let mut thread = runner_thread(ctx, &p.runner_id, &p.thread_id)?;
+            let waited = thread.state.sending.len();
             thread.state.sending.retain(|m| m.id != p.message_id);
+            if thread.state.sending.len() < waited {
+                thread.state.merged.clear();
+            }
             if let Some(entry) = ctx.db.agent_entries().id().find(p.message_id) {
                 thread.seen(entry.sequence);
             }
@@ -1050,9 +1117,13 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
                         stored.push(entry);
                     }
                 }
+                if let Some(entry) = stored.last_mut() {
+                    lighten(entry);
+                }
             }
             let mut deliver = false;
             let mut also = Vec::new();
+            let mut organized = false;
             let status = p.state.is_some().then_some(thread.state.status);
             if let Some(report) = p.state {
                 let before = thread.state.status;
@@ -1098,6 +1169,11 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
                     if before.active() {
                         thread.touch(ctx);
                     }
+                    if thread.state.settles && thread.state.status == ThreadStatus::Idle {
+                        thread.state.settles = false;
+                        organized = thread.state.outcome == Some(Outcome::Completed)
+                            && thread.organize(ctx, Organize::Settle, None).is_ok();
+                    }
                 } else {
                     thread.state.status = report.status;
                     if report.status == ThreadStatus::Waiting && before != ThreadStatus::Waiting {
@@ -1109,14 +1185,15 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
             let mut result = thread.result(ctx, stored);
             result["before"] = json!(status);
             result["also"] = json!(also);
+            result["organized"] = json!(organized);
             if !deliver {
                 result["deliver"] = json!([]);
             }
             Ok(result)
         }
         "ask" => ask::ask(ctx, parse(document)?),
-        "due" => Ok(ask::due(ctx)),
-        "startSchedule" => ask::start(ctx, None, parse(document)?),
+        "due" => Ok(schedule::due(ctx)),
+        "startSchedule" => schedule::start(ctx, None, parse(document)?),
         _ => match operation.strip_prefix("app/") {
             Some(operation) => app::operation(ctx, operation, document),
             None => fail("invalidInput"),
@@ -1131,6 +1208,7 @@ pub struct ListStatus {
     pub waiting: bool,
     pub side_of: Option<String>,
     pub child_of: Option<String>,
+    pub links: Vec<dar_agent_protocol::Link>,
 }
 
 pub fn list_status(ctx: &ReducerContext, thread_id: &str) -> Option<ListStatus> {
@@ -1150,6 +1228,7 @@ pub fn list_status(ctx: &ReducerContext, thread_id: &str) -> Option<ListStatus> 
         waiting: state.status == ThreadStatus::Waiting,
         side_of: state.side_of.map(|s| s.thread_id),
         child_of: state.child_of,
+        links: state.links,
     })
 }
 
@@ -1326,6 +1405,7 @@ pub fn restore(ctx: &ReducerContext, value: Option<&Value>) -> Res<()> {
         }
         state.sending.clear();
         state.asked.clear();
+        state.settles = false;
         state.held = !state.queue.is_empty();
         r.document = encode(&state);
         ctx.db.agent_pc_threads().insert(r);
@@ -1354,7 +1434,7 @@ pub fn restore(ctx: &ReducerContext, value: Option<&Value>) -> Res<()> {
         ctx.db.agent_entries().insert(r);
     }
     for v in rows("schedules") {
-        ask::restore_schedule(ctx, v)?;
+        schedule::restore_schedule(ctx, v)?;
     }
     Ok(())
 }

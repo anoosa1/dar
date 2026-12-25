@@ -10,6 +10,7 @@ use dar_agent_protocol::{
 use serde_json::{Value, json};
 
 use crate::dialect::*;
+use crate::instructions;
 use crate::state::uuid;
 use crate::tools::{self, Tools};
 
@@ -26,7 +27,12 @@ pub struct Launch<'a> {
 
 impl Launch<'_> {
     pub fn args(&self) -> Vec<String> {
-        let mut settings = json!({ "showThinkingSummaries": true });
+        // Subagents do not see what is added to the instructions of the conversation.
+        let hook = json!({ "type": "command", "command": self.tools.subagent_hook() });
+        let mut settings = json!({
+            "showThinkingSummaries": true,
+            "hooks": { "SubagentStart": [{ "hooks": [hook] }] },
+        });
         if self.settings.permission == Permission::Workspace {
             settings["sandbox"] = json!({
                 "enabled": true, "autoAllowBashIfSandboxed": true,
@@ -58,6 +64,7 @@ impl Launch<'_> {
         let servers = json!({ "mcpServers": { tools::SERVER: server } });
         args.extend(["--mcp-config".into(), servers.to_string()]);
         args.extend(["--allowedTools".into(), format!("mcp__{}", tools::SERVER)]);
+        args.extend(["--append-system-prompt".into(), instructions::claude()]);
         if let Some(model) = model(self.settings) {
             args.extend(["--model".into(), model.into()]);
         }
@@ -111,6 +118,8 @@ struct Tool {
     name: String,
     body: Body,
     background: bool,
+    /// Claude's name for it in the background.
+    task: Option<String>,
     /// Kept only to name the parent of what a subagent still says.
     done: bool,
 }
@@ -347,6 +356,7 @@ impl Claude {
             name,
             body: body.clone(),
             background: false,
+            task: None,
             done: false,
         });
         tool.body = body.clone();
@@ -463,6 +473,9 @@ impl Claude {
             }
             // Its notification comes later.
             if tool.background && !failed {
+                if let Some(task) = some_text(result, "backgroundTaskId") {
+                    tool.task = Some(task);
+                }
                 continue;
             }
             match &mut tool.body {
@@ -522,10 +535,9 @@ impl Claude {
                 },
             ),
             Some("task_started") => {
-                if line["is_backgrounded"] == true
-                    && let Some(tool) = self.tools.get_mut(&text(line, "tool_use_id"))
-                {
-                    tool.background = true;
+                if let Some(tool) = self.tools.get_mut(&text(line, "tool_use_id")) {
+                    tool.background |= line["is_backgrounded"] == true;
+                    tool.task = some_text(line, "task_id");
                 }
             }
             Some("task_updated") if line["patch"]["is_backgrounded"] == true => {
@@ -937,6 +949,11 @@ impl Dialect for Claude {
     fn busy(&self) -> bool {
         self.waiting > 0 || self.tools.values().any(|t| t.background && !t.done)
     }
+
+    fn tasks(&self) -> Vec<String> {
+        let run = self.tools.values().filter(|t| t.background && !t.done);
+        run.filter_map(|t| t.task.clone()).collect()
+    }
 }
 
 fn edits(mut files: Vec<dar_agent_protocol::FileEdit>) -> Body {
@@ -1035,6 +1052,7 @@ fn questions(input: &Value) -> Vec<Question> {
                 .collect(),
             multiple: q["multiSelect"] == true,
             secret: false,
+            link: None,
         })
         .collect()
 }

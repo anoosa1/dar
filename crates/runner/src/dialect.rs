@@ -90,6 +90,10 @@ pub trait Dialect: Send + Sync {
     fn busy(&self) -> bool {
         false
     }
+    /// The agent's names of its commands that run in the background.
+    fn tasks(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub fn text(value: &Value, name: &str) -> String {

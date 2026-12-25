@@ -18,6 +18,7 @@ pub const SUITE: Suite = Suite {
         case!(repositories_in_dar_are_cloned_and_pushed),
         case!(threads_are_edited_forked_and_talked_about),
         case!(agents_start_others_and_prompts_start_by_themselves),
+        case!(agents_use_the_tools_of_dar),
         case!(a_program_on_the_pc_needs_no_page),
         case!(devices_are_told_while_no_page_is_open),
     ],
@@ -363,7 +364,7 @@ async fn agents_start_others_and_prompts_start_by_themselves(t: &Ctx) -> Result<
     let origin = |entry: &Value| entry["body"]["origin"].clone();
 
     // An agent starts another one and hears its last words.
-    let start = r#"use start_agent {"prompt":"where","title":"Look around"}"#;
+    let start = r#"use delegate_task {"task":"where","title":"Look around"}"#;
     thread.send(start, json!({})).await?;
     page.turns(2).await?;
     let result = page.of("user").pop().context("the result")?.clone();
@@ -383,20 +384,20 @@ async fn agents_start_others_and_prompts_start_by_themselves(t: &Ctx) -> Result<
     assert_eq!(origin(told.of("user")[0])["threadId"], thread.id.as_str());
 
     // A secret is typed on the page and no one reads it there again.
-    let ask = r#"use ask_secret {"label":"Token","reason":"To sign in"}"#;
+    let ask = r#"use request_secret {"label":"Token","reason":"To sign in"}"#;
     thread.send(ask, json!({})).await?;
     let card = page.waiting().await?;
     assert_eq!(card["body"]["questions"][0]["secret"], true, "{card:#}");
-    let answers = json!({ "kind": "answer", "answers": { "secret": ["hunter2!"] } });
+    let answers = json!({ "kind": "answer", "answers": { "value": ["hunter2!"] } });
     thread.reply(&card, answers).await?;
     page.turns(3).await?;
     let text = page.texts().pop().context("text")?;
-    assert!(text.contains("The user typed it."), "{text}");
+    assert!(text.contains("stored"), "{text}");
     let stored = session.get(&thread.route("/entries")).await?;
     assert!(!stored.text().contains("hunter2"));
 
     // A schedule of the agent, and one of the page that is due at once.
-    let every = r#"use schedule_prompt {"title":"Triage","prompt":"where","every_minutes":60}"#;
+    let every = r#"use schedule_task {"title":"Triage","prompt":"where","schedule":{"type":"interval","everyMs":3600000}}"#;
     thread.send(every, json!({})).await?;
     page.turns(4).await?;
     let list = session.get_json("/api/v1/agent/schedules").await?;
@@ -428,6 +429,96 @@ async fn agents_start_others_and_prompts_start_by_themselves(t: &Ctx) -> Result<
     page.turns(6).await?;
     session.delete(&route).await?.expect(200)?;
     session.post(&run, &json!({})).await?.expect(404)?;
+    Ok(())
+}
+
+/// Has the thread's agent use a tool of Dar's and answers what the tool said.
+async fn used(thread: &Thread<'_>, page: &mut Page, name: &str, input: Value) -> Result<Value> {
+    let turns = page.of("turn").len();
+    thread
+        .send(&format!("use {name} {input}"), json!({}))
+        .await?;
+    page.turns(turns + 1).await?;
+    let said = page.texts().pop().context("text")?;
+    let answer = serde_json::from_str(said).ok();
+    answer.context(format!("{name} said {said}"))
+}
+
+async fn agents_use_the_tools_of_dar(t: &Ctx) -> Result<()> {
+    let desk = Desk::new(t).await?;
+    let session = &desk.session;
+    let thread = desk.thread().await?;
+    let mut page = Page::open(session, &thread.id).await?;
+
+    // A page, which its address gives without any rights.
+    let html = "<h1>Sales</h1><script>document.title = 'ran'</script>";
+    let input = json!({ "title": "Sales", "html": html, "height": 300 });
+    used(&thread, &mut page, "html_render", input).await?;
+    let entry = page.of("page").pop().context("the page")?.clone();
+    assert_eq!(entry["body"]["title"], "Sales", "{entry:#}");
+    let id = entry["id"].as_str().context("ID")?;
+    let shown = session.get(&thread.route(&format!("/shown/{id}"))).await?;
+    assert!(shown.text().contains(html));
+    let policy = shown.header("content-security-policy").unwrap_or_default();
+    assert!(
+        policy.starts_with("sandbox allow-scripts; default-src 'none'"),
+        "{policy}"
+    );
+    let other = {
+        let name = format!("shown-{}", &uuid()[..8]);
+        create_user(session, &name, "Other", PASSWORD).await?;
+        login_as(&t.fixture().await?.base, &name, PASSWORD).await?
+    };
+    let theirs = other.get(&thread.route(&format!("/shown/{id}"))).await?;
+    assert_eq!(theirs.status, 404);
+
+    // Its own thread, projects and links.
+    let own = used(
+        &thread,
+        &mut page,
+        "thread_read",
+        json!({ "threadId": thread.id }),
+    )
+    .await?;
+    assert!(own.to_string().contains("html_render"), "{own:#}");
+    let projects = used(&thread, &mut page, "project_list", json!({})).await?;
+    assert!(
+        projects.to_string().contains(desk.project.as_str()),
+        "{projects:#}"
+    );
+    let url = "https://github.com/a/b/pull/7";
+    used(
+        &thread,
+        &mut page,
+        "link_pull_request",
+        json!({ "url": url }),
+    )
+    .await?;
+    assert_eq!(page.state["links"][0]["url"], url, "{:#}", page.state);
+    let listed = used(&thread, &mut page, "list_thread_pull_requests", json!({})).await?;
+    assert!(listed.to_string().contains(url), "{listed:#}");
+
+    // Another thread, waited for within the turn.
+    let task = json!({ "task": "where", "mode": "wait" });
+    let task = used(&thread, &mut page, "delegate_task", task).await?;
+    assert_eq!(task["workState"], "result_available", "{task:#}");
+    assert!(
+        task["summary"]
+            .to_string()
+            .contains(&*desk.pc.work.to_string_lossy())
+    );
+    let status = json!({ "taskId": task["taskId"] });
+    let status = used(&thread, &mut page, "task_status", status).await?;
+    assert_eq!(status["summary"], task["summary"]);
+    let found = json!({ "query": "delegate_task" });
+    let found = used(&thread, &mut page, "thread_search", found).await?;
+    assert!(found.to_string().contains(&thread.id), "{found:#}");
+
+    // Pinned and settled threads are the user's preferences.
+    let pin = json!({ "threadId": thread.id, "action": "pin" });
+    used(&thread, &mut page, "thread_organize", pin).await?;
+    let preferences = session.get("/api/v1/pim/preferences").await?;
+    assert!(preferences.text().contains(&thread.id));
     Ok(())
 }
 

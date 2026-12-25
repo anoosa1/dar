@@ -83,21 +83,32 @@ pub async fn clone(host: &Arc<Host>, policy: &Policy, wanted: CloneRepository) -
 fn place(paths: &Paths, policy: &Policy, wanted: &CloneRepository) -> Result<(PathBuf, PathBuf)> {
     let target = match wanted.path.as_deref().map(str::trim) {
         Some(path) if !path.is_empty() => paths.expand(path),
-        _ => {
-            let home = paths.home.to_string_lossy();
-            let root = policy.folders.iter().find(|f| **f == home);
-            let Some(root) = root.or(policy.folders.first()) else {
-                return fail("denied", "The policy on this PC allows no folder.");
-            };
-            Path::new(root).join(FOLDER).join(file_name(&wanted.name))
-        }
+        _ => root(paths, policy)?
+            .join(FOLDER)
+            .join(file_name(&wanted.name)),
     };
+    new_folder(paths, policy, target)
+}
+
+/// The home folder, or the first one that agents may work in.
+pub fn root(paths: &Paths, policy: &Policy) -> Result<PathBuf> {
+    let home = paths.home.to_string_lossy();
+    let root = policy.folders.iter().find(|f| **f == home);
+    match root.or(policy.folders.first()) {
+        Some(root) => Ok(PathBuf::from(root)),
+        None => fail("denied", "The policy on this PC allows no folder."),
+    }
+}
+
+/// Checks a folder that is still to be made. Answers the one it goes into, which is made, and
+/// its own path.
+pub fn new_folder(paths: &Paths, policy: &Policy, target: PathBuf) -> Result<(PathBuf, PathBuf)> {
     let steps = |p: &Path| {
         p.components()
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
     };
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
-        return fail("invalidInput", "Choose a folder for the clone.");
+        return fail("invalidInput", "Choose a folder with a name.");
     };
     if !target.is_absolute() || !steps(&target) {
         return fail("invalidInput", "Choose a folder by its whole path.");
@@ -117,7 +128,7 @@ fn place(paths: &Paths, policy: &Policy, wanted: &CloneRepository) -> Result<(Pa
 }
 
 /// A repository's name as a folder that needs no quotes in a shell.
-fn file_name(name: &str) -> String {
+pub fn file_name(name: &str) -> String {
     let plain = |c: char| {
         if c.is_alphanumeric() || "._-".contains(c) {
             c

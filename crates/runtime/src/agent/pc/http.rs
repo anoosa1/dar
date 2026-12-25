@@ -342,6 +342,12 @@ async fn thread(
             };
             hub.entries(session, id, before).await?
         }
+        (&Method::GET, ["shown", entry_id]) => {
+            hub.flush(id).await;
+            let document = json!({ "threadId": id, "entryId": entry_id });
+            let page = hub.page(session, "shown", document).await?;
+            return Ok(Ok(shown(page["html"].as_str().unwrap_or_default())));
+        }
         (&Method::POST, ["send"]) => {
             hub.check(session)?;
             let mut request: SendRequest = input(r.body(body, MAX_SEND).await?)?;
@@ -443,6 +449,20 @@ async fn thread(
         _ => return Ok(Err(body)),
     };
     ok(value).map(Ok)
+}
+
+/// A page an agent made. It runs apart from Dar, even when someone opens its address directly:
+/// without the user's session, without storage, and without the network.
+fn shown(html: &str) -> Response {
+    const POLICY: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
+        style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; \
+        base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+    let headers = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::CACHE_CONTROL, "private, max-age=3600"),
+        (header::CONTENT_SECURITY_POLICY, POLICY),
+    ];
+    (headers, html.to_owned()).into_response()
 }
 
 /// Routes with the same form for threads on the server and on a PC.

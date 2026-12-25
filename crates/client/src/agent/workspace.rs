@@ -7496,6 +7496,13 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
         });
     }));
 
+    // An agent changed projects or preferences.
+    pcs.on_organized(Callback::new(move |()| {
+        reload.update(|n| *n += 1);
+        let changed = web_sys::Event::new("dar:preferences").expect("event");
+        let _ = window().dispatch_event(&changed);
+    }));
+
     let changed = Callback::new(move |row: AgentThread| {
         threads.update(|cur| {
             if let Some(list) = cur {
@@ -8726,6 +8733,7 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
                                         chips=context_chips
                                         review=review_turn
                                         preview=Callback::new(move |()| open_surface.run(SurfaceKind::Preview))
+                                        file=open_file_in_surface
                                         on_forked=open_new
                                         find_open=find_open
                                         on_open=open_thread

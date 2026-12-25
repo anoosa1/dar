@@ -323,6 +323,7 @@ pub fn Composer(
             settings,
             attachments,
             origin: None,
+            fresh: false,
         };
         pcs.send(queued, queue).await?;
         message.try_set_value(None);

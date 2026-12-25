@@ -23,6 +23,7 @@ fn step(body: &Body) -> Option<String> {
             format!("Edited:\n\n{}", list.collect::<Vec<_>>().join("\n"))
         }
         Body::Tool { name, summary, .. } => format!("Used {name}: {summary}"),
+        Body::Page { title, .. } => format!("Showed a page: {title}"),
         _ => return None,
     })
 }

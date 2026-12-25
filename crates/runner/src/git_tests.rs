@@ -162,6 +162,25 @@ async fn a_worktree_brings_its_submodules_and_goes_away() {
 }
 
 #[tokio::test]
+async fn a_worktree_can_have_a_named_branch() {
+    let p = place().await;
+    let work = p.root.join("work");
+    let root = p.root.join("trees");
+    let named = |name: &str| Workspace {
+        worktree: true,
+        branch: Some(name.into()),
+        ..Workspace::default()
+    };
+    for bad in ["-d", "a..b", "a b"] {
+        let made = p.git.add_worktree(&work, &root, THREAD, &named(bad)).await;
+        assert_eq!(made.unwrap_err().code, "invalidInput", "{bad}");
+    }
+    let wanted = named("fix/names");
+    let made = p.git.add_worktree(&work, &root, THREAD, &wanted).await;
+    assert_eq!(made.unwrap().branch.as_deref(), Some("fix/names"));
+}
+
+#[tokio::test]
 async fn changes_are_committed_or_discarded() {
     let p = place().await;
     let work = p.root.join("work");

@@ -13,7 +13,8 @@ use crate::state::{Paths, Policy, Result, fail, failure};
 
 const MAX_LISTED: usize = 60_000;
 const MAX_TEXT: u64 = 512 * 1024;
-const MAX_IMAGE: u64 = 4 * 1024 * 1024;
+/// Pictures and videos. In base64 they must fit the largest message Dar takes from a PC.
+const MAX_MEDIA: u64 = 5 * 1024 * 1024;
 
 /// Checks a folder against the owner's limits and answers its real path.
 pub fn allowed(paths: &Paths, policy: &Policy, folder: &str) -> Result<PathBuf> {
@@ -164,12 +165,14 @@ fn score(path: &str, query: &str) -> Option<u8> {
     query.chars().all(|c| rest.any(|p| p == c)).then_some(1)
 }
 
-pub fn read(work: &Path, path: &str) -> Result<Value> {
+/// A file of the workspace, or one of the thread's pictures and recordings in `captures`. The
+/// path is relative to the workspace or complete.
+pub fn read(work: &Path, captures: &Path, path: &str) -> Result<Value> {
     use std::io::Read;
     let relative = Path::new(path.strip_prefix("./").unwrap_or(path));
     let plain = relative
         .components()
-        .all(|c| matches!(c, Component::Normal(_)));
+        .all(|c| matches!(c, Component::Normal(_) | Component::RootDir));
     let missing = || failure("notFound", format!("{path} is not in this workspace."));
     if path.is_empty() || !plain {
         return Err(missing());
@@ -177,12 +180,14 @@ pub fn read(work: &Path, path: &str) -> Result<Value> {
     let work = std::fs::canonicalize(work).map_err(|_| missing())?;
     let real = std::fs::canonicalize(work.join(relative)).map_err(|_| missing())?;
     let meta = std::fs::metadata(&real).map_err(|_| missing())?;
-    if !real.starts_with(&work) || !meta.is_file() {
+    let captures = std::fs::canonicalize(captures).ok();
+    let captured = captures.is_some_and(|c| real.starts_with(c));
+    if !(real.starts_with(&work) || captured) || !meta.is_file() {
         return Err(missing());
     }
     let media = media_type(path);
-    let image = media.starts_with("image/");
-    let limit = if image { MAX_IMAGE } else { MAX_TEXT };
+    let shown = media.starts_with("image/") || media.starts_with("video/");
+    let limit = if shown { MAX_MEDIA } else { MAX_TEXT };
     let mut bytes = Vec::new();
     std::fs::File::open(&real)
         .and_then(|f| f.take(limit).read_to_end(&mut bytes))
@@ -199,7 +204,7 @@ pub fn read(work: &Path, path: &str) -> Result<Value> {
     .filter(|t| !t.contains('\0'));
     let content = match text {
         Some(text) => text.to_owned(),
-        None if image && !truncated => format!("data:{media};base64,{}", B64.encode(&bytes)),
+        None if shown && !truncated => format!("data:{media};base64,{}", B64.encode(&bytes)),
         None => String::new(),
     };
     Ok(json!({
@@ -208,7 +213,7 @@ pub fn read(work: &Path, path: &str) -> Result<Value> {
     }))
 }
 
-fn media_type(path: &str) -> &'static str {
+pub fn media_type(path: &str) -> &'static str {
     let extension = path.rsplit('.').next().unwrap_or("").to_lowercase();
     match extension.as_str() {
         "png" => "image/png",
@@ -217,6 +222,8 @@ fn media_type(path: &str) -> &'static str {
         "webp" => "image/webp",
         "avif" => "image/avif",
         "svg" => "image/svg+xml",
+        "webm" => "video/webm",
+        "mp4" => "video/mp4",
         "md" | "markdown" => "text/markdown",
         "html" | "htm" => "text/html",
         "json" => "application/json",
@@ -280,12 +287,29 @@ mod tests {
         std::fs::create_dir(&work).unwrap();
         std::fs::write(work.join("a.md"), "é").unwrap();
         std::fs::write(work.join("b.bin"), [0u8, 159, 146]).unwrap();
+        let captures = dir.path().join("captures");
+        std::fs::create_dir(&captures).unwrap();
+        std::fs::write(captures.join("page.webm"), [0x1a, 0x45, 0xdf]).unwrap();
         std::fs::write(dir.path().join("secret"), "x").unwrap();
         std::os::unix::fs::symlink(dir.path().join("secret"), work.join("link")).unwrap();
-        assert_eq!(read(&work, "a.md").unwrap()["content"], "é");
-        assert_eq!(read(&work, "b.bin").unwrap()["binary"], true);
-        for bad in ["../secret", "link", "/etc/hostname", "", "missing"] {
-            assert!(read(&work, bad).is_err(), "{bad}");
+        let read = |path: &str| read(&work, &captures, path);
+        let complete = |path: &str| dir.path().join(path).to_string_lossy().into_owned();
+        assert_eq!(read("a.md").unwrap()["content"], "é");
+        assert_eq!(read(&complete("work/a.md")).unwrap()["content"], "é");
+        assert_eq!(read("b.bin").unwrap()["binary"], true);
+        let video = read(&complete("captures/page.webm")).unwrap();
+        assert_eq!(video["content"], "data:video/webm;base64,GkXf");
+        let (secret, up) = (complete("secret"), complete("work/../secret"));
+        for bad in [
+            "../secret",
+            "link",
+            "/etc/hostname",
+            "",
+            "missing",
+            &secret,
+            &up,
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
         }
     }
 

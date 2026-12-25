@@ -1,6 +1,6 @@
 //! An open thread on a PC, the start of a new one, and the details beside it.
 
-use dar_agent_protocol::{Runner, ThreadStatus};
+use dar_agent_protocol::{LinkKind, Runner, ThreadStatus};
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -40,6 +40,9 @@ pub fn PcThread(
     /// Shows the preview.
     #[prop(optional)]
     preview: Option<Callback<()>>,
+    /// Shows a file.
+    #[prop(optional)]
+    file: Option<Callback<String>>,
     on_forked: Callback<AgentThread>,
     #[prop(optional)] find_open: Option<RwSignal<bool>>,
     /// Shows another thread.
@@ -64,6 +67,7 @@ pub fn PcThread(
         active,
         review,
         preview,
+        file,
         found,
         forked: on_forked,
         carry_out: Callback::new(move |()| carry_out.set(true)),
@@ -372,6 +376,22 @@ pub fn PcDetails(
                 ThreadStatus::Waiting => "Needs you",
             })}</span>
         </div>
+        {move || {
+            let links = state.with(|s| s.links.clone());
+            (!links.is_empty()).then(|| view! {
+                <ul class="pc-links" aria-label="Pull requests and issues">
+                    {links.into_iter().map(|link| {
+                        let short = link.short();
+                        let icon = if link.kind == LinkKind::Issue { "issue" } else { "pull" };
+                        view! {
+                            <li><a href=link.url target="_blank" rel="noopener noreferrer" title=link.title.clone()>
+                                <Icon name=icon/><span>{short}</span><small>{link.state}</small>
+                            </a></li>
+                        }
+                    }).collect_view()}
+                </ul>
+            })
+        }}
         {move || changes.get().and_then(|(_, usage)| usage).map(|u| view! {
             <div class="agent-context-usage"><Icon name="chart"/>"Latest turn"<span>{format!("{} in \u{b7} {} out", tokens(u.input as f64), tokens(u.output as f64))}</span></div>
         })}

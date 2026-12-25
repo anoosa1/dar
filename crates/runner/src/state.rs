@@ -127,6 +127,11 @@ impl Paths {
         self.state.join("repositories").join(folder_id)
     }
 
+    /// Pictures and videos that agents made of pages.
+    pub fn captures(&self, thread_id: &str) -> PathBuf {
+        self.state.join("captures").join(thread_id)
+    }
+
     /// Values the user typed for an agent, while its turn runs.
     pub fn secrets(&self, thread_id: &str) -> PathBuf {
         self.state.join("secrets").join(thread_id)

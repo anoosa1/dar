@@ -40,10 +40,28 @@ and among the app passwords in your account settings. A new clone replaces it, a
 
 ## Agents that start agents, and prompts that start by themselves
 
-Every agent on a PC gets a small MCP server, `dar`. With it an agent can start another one in a thread of its own (the
-result comes back as a message), write to a thread, stop those it started, ask you for a password in a private field,
-add an automation, and watch a pull request (through `gh`, every minute). It never gets more access than its own
-thread has. Threads start each other at most three deep, and eight at a time.
+Every agent on a PC gets the instructions and the tools of [T3 Code](https://github.com/pingdotgg/t3code)
+([license](licenses/t3code.txt)), through a small MCP server, `dar`. The names are T3's without `t3_`:
+
+- **Agents and threads:** start another agent (its result comes back as a message, or the turn waits for it), read,
+  search, write to, stop, rename, pin, settle, fork and merge threads, change their waiting messages, move a thread to a
+  worktree, list and add projects.
+- **You:** ask for passwords in private fields, show a message before the turn ends, show a page it made
+  (`html_render`), and pictures and files by their path.
+- **Automations:** add, change, start and remove them.
+- **Pull requests, issues and checks** on GitHub, through your own `gh`. A thread shows those it is linked to, and is
+  told what happens to a pull request it watches (every minute).
+- **Preview:** see, click, type, drag, upload, record and run scripts in the page beside the thread.
+
+An agent never gets more access than its own thread has, and reaches only the threads and projects of its PC. Threads
+start each other at most three deep, and eight at a time. In plan mode the tools that change something refuse.
+Merging, closing, commenting and the like on GitHub need your approval first, except with Full access.
+
+Not there: T3's tools for iOS and Android devices, themes, workflows, MCP settings, uploads from the agent, guides for
+reviewers, and work on another PC from here. A preview has one tab per thread.
+
+A page made with `html_render` runs in a frame without your session, storage or network, so it shows data but reaches
+nothing.
 
 A password goes into a file under `~/.local/state/dar-runner/secrets` until the turn ends. Dar's server passes it on
 without storing it, and the runner replaces it with dots wherever the agent prints it.
@@ -55,8 +73,8 @@ in a new thread each time or in one that goes on. If the PC is off then, the pro
 
 The panel beside a thread shows a web page that runs on the PC, in a Chromium without a window there. You can click,
 scroll and type in it from any device, choose its size, and point at an element for the next message. Dar lists the web
-servers that run in the thread's folder. The agent uses the same page with its tools (`preview_open`, `preview_look`,
-`preview_act`, `preview_log`), so you see what it does. Other pages than those of servers in the thread's folder need
+servers that run in the thread's folder. The agent uses the same page with its tools (`preview_open`, `preview_snapshot`,
+`preview_act` and others), so you see what it does. Other pages than those of servers in the thread's folder need
 your approval first, except with Full access. A page the agent wrote can load anything, as in any browser.
 
 Install Chromium, Chrome, Brave, Edge or Vivaldi, or name one in `DAR_RUNNER_BROWSER`. It has its own profile, never
@@ -92,7 +110,8 @@ Sending with `replaces` removes an earlier message and everything after it. An a
 conversation and is told what was said before, as after a change of agent. A side chat is a thread with `sideOf`: it
 works in the same place, asks before every change, and its first message carries what was said in the main thread.
 
-An agent starts `dar-runner tools <socket>`, which passes lines to the runner (`tools.rs`). The runner knows the thread
+An agent starts `dar-runner tools <socket>`, which passes lines to the runner (`tools/`; every tool is
+described in `tools/list.json`). What an agent is told is in `instructions.rs`. The runner knows the thread
 from the process that calls: it must descend from that thread's agent, so nothing else can speak for a thread. What
 needs Dar goes there as an `Ask` (`module/src/agent_pc/ask.rs`). A message that the user did not write carries its
 `origin`; a thread that an agent started has `childOf` and is found from that thread instead of the list.

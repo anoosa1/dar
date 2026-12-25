@@ -13,6 +13,7 @@ use send_wrapper::SendWrapper;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::agent::pc::FileMedia;
 use crate::api::{self, Req};
 use crate::git::parts::{API as GIT_API, GitIssueList, GitIssueSummary, GitRepository, repo_api};
 use crate::icons::Icon;
@@ -320,7 +321,7 @@ pub struct WorkspaceFileContent {
     pub content: String,
 }
 
-fn encode_uri(value: &str) -> String {
+pub fn encode_uri(value: &str) -> String {
     js_sys::encode_uri_component(value)
         .as_string()
         .unwrap_or_default()
@@ -544,10 +545,10 @@ pub fn FilesSurface(
                                     });
                                 }>"Attach"</button>
                             </div>
-                            {file.truncated.then(|| view! { <p class="agent-review-note">"Showing first 512 KiB of this file."</p> })}
+                            {(file.truncated && !file.binary).then(|| view! { <p class="agent-review-note">"Showing first 512 KiB of this file."</p> })}
                             {if file.binary {
-                                if file.media_type.starts_with("image/") && !file.content.is_empty() {
-                                    view! { <div class="agent-file-image"><img src=file.content alt=file.path/></div> }.into_any()
+                                if !file.content.is_empty() {
+                                    view! { <div class="agent-file-image"><FileMedia file=file/></div> }.into_any()
                                 } else {
                                     view! { <p class="agent-review-note">{format!("Binary file ({}, {} bytes).", file.media_type, file.size)}</p> }.into_any()
                                 }

@@ -248,7 +248,19 @@ impl Git {
         let path = root.join(format!("{name}-{short}"));
         crate::state::private_folder(root)
             .map_err(|e| failure("notWritable", format!("{}: {e}", root.display())))?;
-        let branch = format!("dar/{short}");
+        let branch = match &workspace.branch {
+            None => format!("dar/{short}"),
+            Some(name) => {
+                let args = ["check-ref-format", "--branch", name];
+                if name.starts_with('-') || self.run(project, &args).await.is_err() {
+                    return fail(
+                        "invalidInput",
+                        format!("{name} cannot be the name of a branch."),
+                    );
+                }
+                name.clone()
+            }
+        };
         let target = path.to_string_lossy().into_owned();
         let newest = match &workspace.base {
             None => self.renew(project).await,

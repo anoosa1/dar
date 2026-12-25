@@ -14,6 +14,10 @@ const PAGE: &str = r#"<!doctype html><title>Shop</title><meta name="viewport" co
 <p id="said"></p>
 <button style="position:absolute;top:210px">Under</button><div id="cover">On top</div>
 <iframe srcdoc="<button onclick='parent.said.textContent = `framed`'>Inner</button>" style="position:absolute;top:300px;left:20px"></iframe>
+<div id="from" draggable="true" style="position:absolute;top:500px">Thing</div>
+<div id="to" style="position:absolute;top:560px;width:90px;height:40px" ondragover="event.preventDefault()" ondrop="said.textContent = 'dropped'">Here</div>
+<input id="file" type="file" style="position:absolute;top:620px" onchange="said.textContent = files[0].name">
+<button style="position:absolute;top:660px" onclick="said.textContent = confirm('Really?')">Delete</button>
 <div style="height: 3000px"></div>
 <script>
 const said = document.getElementById("said");
@@ -108,47 +112,94 @@ async fn an_agent_uses_a_page() {
         assert!(page.contains(part), "{part} in {page}");
     }
     let act = async |args: Value| {
-        tab.agent_act(host, &args).await?;
+        tab.free()?;
+        tab.agent_act(&args, &[]).await?;
         tab.look().await
     };
-    let (name, size) = (number(&page, "Name"), number(&page, "Size"));
-    act(json!({ "action": "type", "element": name, "text": "new" }))
+    let by = |name: &str| format!("aria-ref={}", number(&page, name));
+    act(json!({ "action": "type", "locator": by("Name"), "text": "new", "clear": true }))
         .await
         .unwrap();
-    act(json!({ "action": "type", "element": size, "text": "Large" }))
+    act(json!({ "action": "type", "selector": "#name", "text": "er" }))
         .await
         .unwrap();
-    let page = act(json!({ "action": "click", "element": number(&page, "Add") }))
+    act(json!({ "action": "select", "locator": by("Size"), "values": ["Large"] }))
         .await
         .unwrap();
-    assert!(page.contains("\nnew Large"), "{page}");
+    let add = r#"role=button[name="Add"]"#;
+    let page = act(json!({ "action": "click", "locator": add }))
+        .await
+        .unwrap();
+    assert!(page.contains("\nnewer Large"), "{page}");
     assert!(page.contains("log: added {count: 1}"), "{page}");
     let page = act(json!({ "action": "press", "key": "k" })).await.unwrap();
     assert!(page.contains("\nentered"), "{page}");
     assert!(!page.contains("console"), "{page}");
-    let page = act(json!({ "action": "click", "element": number(&page, "Inner") }))
+    let page = act(json!({ "action": "click", "locator": "text=Inner" }))
         .await
         .unwrap();
     assert!(page.contains("\nframed"), "{page}");
-    let covered = act(json!({ "action": "click", "element": number(&page, "Under") })).await;
+    let covered = act(json!({ "action": "click", "locator": "text=Under" })).await;
     assert!(covered.unwrap_err().message.contains("covered by <div>"));
-    let page = act(json!({ "action": "scroll", "by": 500 })).await.unwrap();
+    let page = act(json!({ "action": "drag", "source": "css=#from", "target": "css=#to" }))
+        .await
+        .unwrap();
+    assert!(page.contains("\ndropped"), "{page}");
+    let file = setup.work.join("made.txt");
+    std::fs::write(&file, "x").unwrap();
+    let upload = json!({ "action": "upload", "locator": "css=#file" });
+    tab.agent_act(&upload, &[file]).await.unwrap();
+    let limit = Duration::from_secs(5);
+    let told = json!({ "text": "made.txt", "locator": "css=#file", "urlIncludes": "localhost" });
+    tab.wait_for(&told, limit).await.unwrap();
+    let never = tab
+        .wait_for(&json!({ "text": "never" }), Duration::from_millis(200))
+        .await;
+    assert_eq!(never.unwrap_err().code, "timeout");
+
+    // A dialog waits for the agent, and nothing else goes on before.
+    let delete = json!({ "action": "click", "locator": "text=Delete" });
+    let held = tab.until_dialog(tab.agent_act(&delete, &[])).await.unwrap();
+    assert!(held.is_none());
+    assert_eq!(tab.dialog().unwrap().message, "Really?");
+    assert!(tab.free().unwrap_err().message.contains("preview_dialog"));
+    tab.answer(false, None).await.unwrap();
+    tab.wait_for(&json!({ "text": "false" }), limit)
+        .await
+        .unwrap();
+
+    let sum = tab
+        .evaluate("Promise.resolve([document.title, 1 + 1])", true)
+        .await;
+    assert_eq!(sum.unwrap(), json!({ "value": ["Shop", 2] }));
+    assert!(tab.evaluate("nothing.at.all", true).await.is_err());
+    tab.evaluate("scrollTo(0, 0)", true).await.unwrap();
+    let page = act(json!({ "action": "scroll", "deltaY": 500 }))
+        .await
+        .unwrap();
     assert!(page.contains("scrolled to 500 of"), "{page}");
     // A link for a new tab stays in this one.
-    let page = act(json!({ "action": "click", "element": number(&page, "Next") }))
+    let page = act(json!({ "action": "click", "locator": "text=Next" }))
         .await
         .unwrap();
     assert!(
         page.contains("/next") && page.contains("## Next page"),
         "{page}"
     );
-    let page = act(json!({ "action": "back" })).await.unwrap();
+    tab.back(-1).await.unwrap();
+    let page = tab.look().await.unwrap();
     assert!(page.contains("# Shop"), "{page}");
-    let small = json!({ "action": "size", "width": 400, "height": 700, "mobile": true });
-    assert!(act(small).await.unwrap().contains("Window 400x700"));
-    let old = act(json!({ "action": "click", "element": 9999 })).await;
-    assert!(old.unwrap_err().message.contains("Look again"));
-    let picture = tab.picture().await.unwrap();
+    let small = Screen {
+        width: 400,
+        height: 700,
+        mobile: true,
+        ..Screen::default()
+    };
+    tab.resize(host, Some(small));
+    assert!(tab.look().await.unwrap().contains("Window 400x700"));
+    let old = act(json!({ "action": "click", "locator": "aria-ref=9999" })).await;
+    assert!(old.unwrap_err().message.contains("preview_snapshot"));
+    let picture = tab.picture("jpeg").await.unwrap();
     assert!(picture.starts_with("/9j/"));
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let nobody = format!("localhost:{}", free.local_addr().unwrap().port());
@@ -158,6 +209,52 @@ async fn an_agent_uses_a_page() {
         refused.message.contains("Is the server running?"),
         "{}",
         refused.message
+    );
+    host.previews.end().await;
+}
+
+#[tokio::test]
+async fn a_tab_is_recorded_and_pages_are_checked() {
+    let Some(setup) = with_browser() else { return };
+    let host = &setup.host;
+    let port = site().await;
+    let tab = host.previews.open(host, THREAD).await.unwrap();
+    tab.go(host, &format!("localhost:{port}")).await.unwrap();
+    let file = setup.work.join("page.webm");
+    assert!(tab.recorded(&file).await.is_err());
+    tab.record(host).await.unwrap();
+    assert!(tab.record(host).await.is_err());
+    for y in [300, 0, 600] {
+        tab.evaluate(&format!("scrollTo(0, {y})"), true)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let size = tab.recorded(&file).await.unwrap();
+    let video = std::fs::read(&file).unwrap();
+    assert_eq!(video.len() as u64, size);
+    // The start of every WebM.
+    assert!(
+        size > 3000 && video.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+        "{size}"
+    );
+    assert!(!tab.records());
+
+    let html = r#"<!doctype html><style>html{margin:0} div{height:300px}</style><div></div>
+        <script>console.log("wide", innerWidth); fetch("http://localhost:PORT/").catch(() => console.log("no network"))</script>"#;
+    let html = html.replace("PORT", &port.to_string());
+    let looked = sheet::look(host, &html, 500, true).await.unwrap();
+    assert!((300..400).contains(&looked.height), "{}", looked.height);
+    assert!(looked.picture.starts_with("iVBOR"));
+    assert!(
+        looked.log.contains(&"log: wide 500".to_owned()),
+        "{:?}",
+        looked.log
+    );
+    assert!(
+        looked.log.contains(&"log: no network".to_owned()),
+        "{:?}",
+        looked.log
     );
     host.previews.end().await;
 }

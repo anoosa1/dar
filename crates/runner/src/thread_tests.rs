@@ -309,12 +309,12 @@ async fn a_secret_reaches_the_agent_and_no_entry() {
         *setup.host.programs.lock().unwrap() = programs;
         let mut agent = Caller::new(&setup.host).await;
         let arguments = json!({ "label": "Token", "reason": "To sign in" });
-        let ask = json!({ "name": "ask_secret", "arguments": arguments });
+        let ask = json!({ "name": "request_secret", "arguments": arguments });
         agent.call("tools/call", ask).await.unwrap()
     };
     let replying = async {
         let entry = waiting.await;
-        let answers = [("secret".to_owned(), vec!["hunter2!".to_owned()])].into();
+        let answers = [("value".to_owned(), vec!["hunter2!".to_owned()])].into();
         setup.order(Order::Reply(entry.id, Reply::Answer { answers }));
     };
     let (answer, ()) = tokio::join!(asking, replying);
@@ -334,8 +334,14 @@ async fn the_user_decides_which_sites_an_agent_sees() {
     let setup = setup();
     let visit = |host: &str| {
         let (answer, allowed) = oneshot::channel();
-        let (host, url) = (host.to_owned(), format!("https://{host}/a"));
-        setup.order(Order::AskVisit(Visit { host, url, answer }));
+        let leave = Leave {
+            what: ApprovalKind::Network,
+            title: format!("Open {host}"),
+            detail: format!("https://{host}/a"),
+            same: Some(host.to_owned()),
+            answer,
+        };
+        setup.order(Order::AskLeave(Box::new(leave)));
         allowed
     };
     let decide = async |decision: Decision| {
