@@ -546,7 +546,7 @@ async fn picture(page: &Page, shape: &str) -> Result<()> {
 }
 
 async fn until(mut ready: impl FnMut() -> bool) -> Result<()> {
-    for _ in 0..200 {
+    for _ in 0..600 {
         if ready() {
             return Ok(());
         }

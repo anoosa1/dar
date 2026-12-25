@@ -141,7 +141,7 @@ fn held(alt: bool, ctrl: bool, meta: bool, shift: bool) -> u8 {
 }
 
 /// What the agent reads about an element the user pointed at.
-fn chip(element: Element, url: &str) -> ContextChip {
+fn chip(id: String, element: Element, url: &str) -> ContextChip {
     let Element {
         selector,
         label,
@@ -149,7 +149,7 @@ fn chip(element: Element, url: &str) -> ContextChip {
         ..
     } = element;
     ContextChip {
-        id: random_uuid(),
+        id,
         content: format!(
             "This element of {url} in the preview: {label}\nSelector: `{selector}`\n```html\n{html}\n```"
         ),
@@ -263,7 +263,7 @@ pub fn PcPreview(
                 found.set(None);
                 if let Some(element) = element {
                     let url = state.with_untracked(|s| s.as_ref().map(|s| s.url.clone()));
-                    on_attach.run(chip(element, &url.unwrap_or_default()));
+                    on_attach.run(chip(random_uuid(), element, &url.unwrap_or_default()));
                 }
             } else {
                 found.set(element);
@@ -796,7 +796,7 @@ mod tests {
             html: "<button id=\"save\">Save</button>".into(),
             ..Element::default()
         };
-        let chip = chip(element, "http://localhost:3000/");
+        let chip = chip("a".into(), element, "http://localhost:3000/");
         for part in ["localhost:3000", "`#save`", "<button id"] {
             assert!(chip.content.contains(part), "{}", chip.content);
         }
