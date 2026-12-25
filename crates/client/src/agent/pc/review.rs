@@ -175,6 +175,8 @@ pub fn PcReview(
         ChangeScope::Turn { .. } => "One turn",
     };
     let git = Memo::new(move |_| tree.status.get().filter(|g| g.git));
+    // The bar stays while the status changes, with what it says and what is typed in it.
+    let has_git = Memo::new(move |_| git.with(Option::is_some));
 
     view! {
         <div class="agent-review-toolbar">
@@ -207,7 +209,7 @@ pub fn PcReview(
                 on:click=move |_| all_open.update(|a| *a = (a.0 + 1, !a.1))><Icon name="list"/></button>
             <button type="button" class="icon-button" aria-label="Refresh" title="Refresh" disabled=loading on:click=move |_| { load(); tree.changed(); }><Icon name="refresh"/></button>
         </div>
-        {move || git.with(Option::is_some).then(|| view! {
+        {move || has_git.get().then(|| view! {
             <GitBar pcs=pcs tree=tree git=git form=form picked=picked active=active/>
         })}
         {move || { let e = error.get(); (!e.is_empty()).then(|| view! { <p role="alert" class="error pc-review-note">{e}</p> }) }}

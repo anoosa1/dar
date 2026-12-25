@@ -511,7 +511,9 @@ async fn agents_and_automations_are_seen(t: &Ctx) -> Result<()> {
     card.get_by_role("button", "Pause").wait_for().await?;
     look(t, &page, "automations").await?;
     card.get_by_role("button", "Run now").click().await?;
-    page.get_by_text(contains("Started by")).wait_for().await?;
+    page.get_by_text(contains("Started by \u{201c}"))
+        .wait_for()
+        .await?;
     turns(&page, 1).await?;
     look(t, &page, "automations-run").await?;
     pages.get_by_role("button", "Automations").click().await?;

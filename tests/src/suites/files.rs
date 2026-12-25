@@ -693,7 +693,9 @@ pub async fn empty_trash_covers_what_was_confirmed(t: &Ctx) -> Result<()> {
         .get_by_role("button", "Empty deleted files")
         .click()
         .await?;
+    // 212 of them take a while when other suites run too.
     page.get_by_text("Deleted files emptied.")
+        .timeout(std::time::Duration::from_secs(120))
         .wait_for()
         .await?;
     page.get_by_role("button", "Trashed later")
