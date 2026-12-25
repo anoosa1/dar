@@ -263,7 +263,10 @@ impl Hub {
         tokio::spawn(async move {
             for device in devices {
                 // Only sessions that still exist, with an app that is still on.
-                let gone = match hub.page(&device.session_id, "runners", json!({})).await {
+                let gone = match hub
+                    .page(device.session_id.as_str(), "runners", json!({}))
+                    .await
+                {
                     Ok(_) => matches!(
                         hub.0.push.deliver(&device, &topic, &message).await,
                         Ok(false)

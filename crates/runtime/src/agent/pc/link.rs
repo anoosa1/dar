@@ -66,6 +66,7 @@ impl Hub {
             out,
             next: AtomicU64::new(1),
             waiting: Mutex::default(),
+            apps: Mutex::default(),
             end: CancelToken::new(),
         });
         let old = self
@@ -84,6 +85,7 @@ impl Hub {
     fn unregister(&self, connection: &Connection) -> bool {
         connection.end.cancel();
         connection.waiting.lock().expect("waiting").clear();
+        self.apps_left(connection);
         let mut runners = self.0.runners.lock().expect("runners");
         let current = runners
             .get(&connection.runner_id)
@@ -160,6 +162,8 @@ impl Hub {
                 }
             }
             FromRunner::Ask { id, thread_id, ask } => self.asked(connection, id, thread_id, ask),
+            FromRunner::App { id, app, request } => self.app_asked(connection, id, app, request),
+            FromRunner::AppLeft { app } => self.app_left(connection, app),
             FromRunner::Preview { thread_id, event } => {
                 self.previewed(connection, thread_id, event);
             }

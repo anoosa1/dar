@@ -16,7 +16,7 @@ const PING: Duration = Duration::from_secs(25);
 const SILENCE: Duration = Duration::from_secs(80);
 
 impl Hub {
-    fn watch(&self, serial: u64, thread: Option<String>) {
+    pub(super) fn watch(&self, serial: u64, thread: Option<String>) {
         self.leave_preview(serial);
         let mut pages = self.0.pages.lock().expect("pages");
         if let Some(page) = pages.get_mut(&serial) {
@@ -42,6 +42,7 @@ pub async fn live_socket(
         Page {
             owner_id,
             session_id,
+            runner_id: None,
             watching: None,
             preview: false,
             out,

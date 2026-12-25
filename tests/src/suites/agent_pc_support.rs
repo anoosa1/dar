@@ -8,6 +8,8 @@ use dar_acceptance::stack::{stack, terminate};
 use futures_util::{SinkExt, StreamExt};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
@@ -184,6 +186,64 @@ impl Pc {
             service.wait()?;
         }
         Ok(())
+    }
+}
+
+/// A program on the PC that uses its threads through the runner, such as `aagent`.
+pub struct Program {
+    from: BufReader<UnixStream>,
+    calls: u64,
+    /// What it heard that no call was waiting for.
+    pub heard: Vec<Value>,
+}
+
+impl Program {
+    pub fn open(pc: &Pc) -> Result<Self> {
+        // A socket's address must be short; through its open folder it always is.
+        let folder = fs::File::open(pc.home.join("state/dar-runner/app"))?;
+        let near = format!("/proc/self/fd/{}/socket", folder.as_raw_fd());
+        let stream = UnixStream::connect(near)?;
+        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        Ok(Self {
+            from: BufReader::new(stream),
+            calls: 0,
+            heard: Vec::new(),
+        })
+    }
+
+    fn next(&mut self) -> Result<Value> {
+        let mut line = String::new();
+        ensure!(self.from.read_line(&mut line)? > 0, "the runner hung up");
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    /// Asks Dar (`to` is `dar`) or the PC (`pc`).
+    pub fn ask(&mut self, to: &str, method: &str, params: Value) -> Result<Value> {
+        self.calls += 1;
+        let id = self.calls;
+        let call = json!({ "id": id, "to": to, "request": { "method": method, "params": params } });
+        self.from
+            .get_mut()
+            .write_all(format!("{call}\n").as_bytes())?;
+        loop {
+            let event = self.next()?;
+            if event["type"] == "answer" && event["id"] == id {
+                ensure!(event["error"].is_null(), "{method}: {}", event["error"]);
+                return Ok(event["result"].clone());
+            }
+            self.heard.push(event);
+        }
+    }
+
+    /// Reads until something like this is heard.
+    pub fn until(&mut self, ready: impl Fn(&Value) -> bool) -> Result<Value> {
+        loop {
+            if let Some(at) = self.heard.iter().position(&ready) {
+                return Ok(self.heard.drain(..=at).next_back().expect("heard"));
+            }
+            let event = self.next()?;
+            self.heard.push(event);
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! Agents on the user's PCs. A `dar-runner` on each PC connects here; pages talk to it only
 //! through this hub, which stores what it reports and tells every open page.
 
+mod app;
 mod feed;
 mod http;
 mod link;
@@ -92,13 +93,32 @@ struct Connection {
     out: mpsc::UnboundedSender<ToRunner>,
     next: AtomicU64,
     waiting: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
+    /// Pages of programs on the PC, by the runner's number for them.
+    apps: Mutex<HashMap<u64, u64>>,
     /// Ends the connection: the PC was removed, or connected again.
     end: CancelToken,
+}
+
+/// Who uses a thread.
+#[derive(Clone, Copy)]
+enum Who<'a> {
+    /// A page, by its session.
+    Session(&'a str),
+    /// A program on the PC of this runner. It reaches only the threads there.
+    App(&'a str),
+}
+
+impl<'a> From<&'a str> for Who<'a> {
+    fn from(session_id: &'a str) -> Self {
+        Self::Session(session_id)
+    }
 }
 
 struct Page {
     owner_id: String,
     session_id: String,
+    /// For a program on a PC: its runner, the only one it hears of.
+    runner_id: Option<String>,
     watching: Option<String>,
     /// It shows the preview of the thread it watches.
     preview: bool,
@@ -191,7 +211,20 @@ impl Hub {
         self.0.serial.fetch_add(1, Ordering::Relaxed)
     }
 
-    async fn page(&self, session_id: &str, operation: &str, document: Value) -> Result<Value> {
+    async fn page(
+        &self,
+        who: impl Into<Who<'_>>,
+        operation: &str,
+        mut document: Value,
+    ) -> Result<Value> {
+        let session_id = match who.into() {
+            Who::Session(id) => id,
+            Who::App(runner_id) => {
+                document["runnerId"] = json!(runner_id);
+                let operation = format!("app/{operation}");
+                return self.runner_call(&operation, document).await;
+            }
+        };
         self.0
             .db
             .operation(
@@ -209,7 +242,15 @@ impl Hub {
             .operation(
                 "service_agent_runner",
                 operation,
-                &["connect", "thread", "due"],
+                &[
+                    "connect",
+                    "thread",
+                    "due",
+                    "app/threads",
+                    "app/open",
+                    "app/entries",
+                    "app/waiting",
+                ],
                 json!([operation, document.to_string()]),
             )
             .await
@@ -229,34 +270,34 @@ impl Hub {
     /// Changes a thread for a page, then tells every page and the runner.
     async fn change(
         &self,
-        session_id: &str,
+        who: impl Into<Who<'_>>,
         thread_id: &str,
         operation: &str,
         mut document: Value,
     ) -> Result<Change> {
         document["threadId"] = json!(thread_id);
         let _turn = self.lock(thread_id).await;
-        let change: Change = typed(self.page(session_id, operation, document).await?)?;
+        let change: Change = typed(self.page(who, operation, document).await?)?;
         self.announce(&change, &|_| true);
         Ok(change)
     }
 
     /// A thread as it is now. `notFound` also for threads that are not on a PC.
-    async fn open(&self, session_id: &str, thread_id: &str) -> Result<Change> {
+    async fn open(&self, who: impl Into<Who<'_>>, thread_id: &str) -> Result<Change> {
         let document = json!({ "threadId": thread_id });
-        typed(self.page(session_id, "open", document).await?)
+        typed(self.page(who, "open", document).await?)
     }
 
     /// Entries before a sequence, with the text that is not stored yet.
     async fn entries(
         &self,
-        session_id: &str,
+        who: impl Into<Who<'_>>,
         thread_id: &str,
         before: Option<u32>,
     ) -> Result<Value> {
         let _turn = self.lock(thread_id).await;
         let document = json!({ "threadId": thread_id, "before": before });
-        let mut value = self.page(session_id, "entries", document).await?;
+        let mut value = self.page(who, "entries", document).await?;
         if let Some(entries) = value["entries"].as_array_mut() {
             self.overlay(thread_id, entries);
         }
@@ -285,9 +326,9 @@ impl Hub {
                 },
             );
         }
-        self.tell(
+        self.tell_state(
             &change.owner_id,
-            None,
+            &change.runner_id,
             &LiveEvent::State {
                 thread_id: change.thread_id.clone(),
                 revision: change.revision,
@@ -312,7 +353,18 @@ impl Hub {
     /// Sends an event to the owner's pages, or only to those that show `thread`.
     fn tell(&self, owner_id: &str, thread: Option<&str>, event: &LiveEvent) {
         self.tell_pages(event, |page| {
-            page.owner_id == owner_id && (thread.is_none() || page.watching.as_deref() == thread)
+            page.owner_id == owner_id
+                && match thread {
+                    Some(_) => page.watching.as_deref() == thread,
+                    None => page.runner_id.is_none(),
+                }
+        });
+    }
+
+    /// Sends the state of a thread to every page of its owner.
+    fn tell_state(&self, owner_id: &str, runner_id: &str, event: &LiveEvent) {
+        self.tell_pages(event, |page| {
+            page.owner_id == owner_id && page.runner_id.as_deref().is_none_or(|r| r == runner_id)
         });
     }
 
@@ -526,6 +578,7 @@ pub(super) mod tests {
         let page = Page {
             owner_id: owner_id.into(),
             session_id: serial.to_string(),
+            runner_id: None,
             watching: Some("t".into()),
             preview: false,
             out,
@@ -598,6 +651,7 @@ pub(super) mod tests {
                 Page {
                     owner_id: owner.into(),
                     session_id: String::new(),
+                    runner_id: None,
                     watching: watching.map(str::to_owned),
                     preview: false,
                     out,

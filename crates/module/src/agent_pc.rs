@@ -5,6 +5,7 @@
 //! those already in the conversation that the runner has not confirmed: they are sent again when
 //! it reconnects, and the runner ignores the ones it knows.
 
+mod app;
 mod ask;
 
 use dar_agent_protocol::{
@@ -1046,7 +1047,10 @@ pub fn runner_operation(ctx: &ReducerContext, operation: &str, document: &str) -
         "ask" => ask::ask(ctx, parse(document)?),
         "due" => Ok(ask::due(ctx)),
         "startSchedule" => ask::start(ctx, None, parse(document)?),
-        _ => fail("invalidInput"),
+        _ => match operation.strip_prefix("app/") {
+            Some(operation) => app::operation(ctx, operation, document),
+            None => fail("invalidInput"),
+        },
     }
 }
 

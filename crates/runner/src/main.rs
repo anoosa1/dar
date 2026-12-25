@@ -1,6 +1,7 @@
 //! `dar-runner`: lets the user's Dar run coding agents on this PC.
 
 mod acp;
+mod app;
 mod cdp;
 mod claude;
 mod codex;
@@ -250,6 +251,9 @@ async fn serve(paths: Paths) -> Result<(), String> {
         let host = Arc::new(host(paths.clone(), account).await?);
         if let Err(e) = tools::listen(&host) {
             eprintln!("Agents get no tools of Dar: {e}");
+        }
+        if let Err(e) = app::listen(&host) {
+            eprintln!("Programs on this PC cannot use its threads: {e}");
         }
         let watching = tokio::spawn(watch::run(host.clone()));
         let stopped = tokio::select! {

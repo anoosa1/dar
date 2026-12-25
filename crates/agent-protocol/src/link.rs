@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Ask, Attachment, Context, Entry, Outcome, Permission, PreviewAct, PreviewEvent, Queued, Reply,
-    Settings, ThreadState, ThreadStatus, Workspace,
+    AppRequest, Ask, Attachment, Context, Entry, Outcome, Permission, PreviewAct, PreviewEvent,
+    Queued, Reply, Settings, ThreadState, ThreadStatus, Workspace,
 };
 
 /// What a runner says about itself.
@@ -156,6 +156,16 @@ pub enum FromRunner {
         thread_id: String,
         event: PreviewEvent,
     },
+    /// A program on the PC wants something; answered with `ToRunner::Answer`. `app` is a number
+    /// of its own for each of them.
+    App {
+        id: u64,
+        app: u64,
+        request: AppRequest,
+    },
+    AppLeft {
+        app: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -195,6 +205,15 @@ pub enum ToRunner {
     Preview {
         thread_id: String,
         act: PreviewAct,
+    },
+    /// What a program on the PC hears.
+    Live {
+        app: u64,
+        event: Box<LiveEvent>,
+    },
+    /// It hears nothing more and must begin again.
+    LiveEnd {
+        app: u64,
     },
 }
 

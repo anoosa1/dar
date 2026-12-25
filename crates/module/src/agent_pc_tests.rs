@@ -590,3 +590,62 @@ fn a_schedule_runs_once_for_each_time() {
     pc.page("removeSchedule", json!({ "id": uuid(1) })).unwrap();
     assert_eq!(pc.runner("due", json!({})).unwrap()["items"], json!([]));
 }
+
+#[test]
+fn a_program_on_the_pc_uses_only_its_threads() {
+    let pc = Pc::new();
+    let made = |n: u32, folder: &str| {
+        let document = json!({ "id": uuid(n), "folder": folder });
+        pc.runner("app/newThread", document).unwrap()
+    };
+    // A known folder keeps its project, another one gets its own.
+    assert_eq!(made(1, "/home/a/dar")["projectId"], PROJECT);
+    let other = made(2, "/home/a/site");
+    assert_eq!(other["folder"], "/home/a/site");
+    let settings = json!({ "model": "claude/haiku", "permission": "workspace", "plan": false });
+    let message = json!({ "threadId": uuid(2), "id": uuid(3), "content": "Look around", "settings": settings });
+    let sent = pc.runner("app/send", message).unwrap();
+    assert_eq!(sent["title"], "Look around");
+    assert_eq!(sent["deliver"][0]["content"], "Look around");
+    let named = json!({ "threadId": uuid(1), "title": "Mine" });
+    assert_eq!(pc.runner("app/rename", named).unwrap()["title"], "Mine");
+
+    let list = pc.runner("app/threads", json!({})).unwrap();
+    let projects = list["projects"].as_array().unwrap();
+    let names: Vec<&str> = projects
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["dar", "site"]);
+    assert_eq!(list["threads"].as_array().unwrap().len(), 3);
+    let sent = list["threads"].as_array().unwrap().iter();
+    let sent = sent.clone().find(|t| t["id"] == uuid(2).as_str()).unwrap();
+    assert_eq!(sent["status"], "queued");
+
+    // Threads of another PC are out of its reach.
+    let another = "66666666-6666-4666-8666-666666666666";
+    let digest = "cd".repeat(32);
+    pc.page(
+        "addRunner",
+        json!({ "id": another, "name": "laptop", "digest": digest }),
+    )
+    .unwrap();
+    for (operation, more) in [("entries", json!({})), ("rename", json!({ "title": "x" }))] {
+        let mut document = json!({ "runnerId": another, "threadId": THREAD });
+        document
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let answer = tx(&pc.test, |ctx| {
+            runner_operation(ctx, &format!("app/{operation}"), &stringify(&document))
+        });
+        assert_eq!(answer.unwrap_err(), "notFound");
+    }
+    let page = json!({ "threadId": THREAD });
+    assert!(pc.runner("app/entries", page).is_ok());
+    assert_eq!(
+        pc.runner("app/removeRunner", json!({ "id": RUNNER }))
+            .unwrap_err(),
+        "invalidInput"
+    );
+}

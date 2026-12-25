@@ -54,6 +54,13 @@ Install Chromium, Chrome, Brave, Edge or Vivaldi, or name one in `DAR_RUNNER_BRO
 yours. An agent's sandbox has a network of its own, so a server for the preview has to be started outside it: by you in
 the terminal, or by the agent after it asked.
 
+## Programs on the PC
+
+A program that you run on the PC, such as the app `aagent`, uses the threads of that PC through the runner's private
+socket `~/.local/state/dar-runner/app/socket`: one line of JSON for each request (`crates/agent-protocol/src/app.rs`).
+It needs no sign-in to Dar and sees no other PC's threads. The runner refuses its own agents there, because they could
+answer their own approvals, and hides the folder from their sandboxes.
+
 ## How it works
 
 - `crates/agent-protocol`: the types that the module, runtime, runner and client share.

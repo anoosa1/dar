@@ -75,9 +75,22 @@ pub async fn pass_on(socket: &str) -> std::result::Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// Opens the socket. It works until the runner ends.
+/// Opens the socket for agents.
 pub fn listen(host: &Arc<Host>) -> std::io::Result<()> {
-    let path = &host.tools.socket;
+    accept(host, &host.tools.socket, |host, pid, stream| {
+        if let Some(thread_id) = thread_of(&host, pid) {
+            tokio::spawn(serve(host, thread_id, stream));
+        }
+    })
+}
+
+/// Opens a private socket, and hands every connection on with the process that made it. It
+/// works until the runner ends.
+pub fn accept(
+    host: &Arc<Host>,
+    path: &Path,
+    on_connection: impl Fn(Arc<Host>, i32, UnixStream) + Send + 'static,
+) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         private_folder(folder)?;
     }
@@ -89,8 +102,8 @@ pub fn listen(host: &Arc<Host>) -> std::io::Result<()> {
         while let Ok((stream, _)) = listener.accept().await {
             let Some(host) = host.upgrade() else { return };
             let pid = stream.peer_cred().ok().and_then(|c| c.pid());
-            if let Some(thread_id) = pid.and_then(|pid| thread_of(&host, pid)) {
-                tokio::spawn(serve(host, thread_id, stream));
+            if let Some(pid) = pid {
+                on_connection(host, pid, stream);
             }
         }
     });
@@ -98,7 +111,7 @@ pub fn listen(host: &Arc<Host>) -> std::io::Result<()> {
 }
 
 /// The thread whose agent program started this process, directly or not.
-fn thread_of(host: &Host, mut pid: i32) -> Option<String> {
+pub fn thread_of(host: &Host, mut pid: i32) -> Option<String> {
     let programs = host.programs.lock().expect("programs");
     for _ in 0..64 {
         if pid <= 1 {

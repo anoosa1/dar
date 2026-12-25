@@ -140,12 +140,15 @@ pub async fn connect(
     let mut active = host.threads.active();
     active.extend(host.outbox.threads());
     let working = host.threads.active();
+    let info = info(host, providers);
+    host.apps.set_info(&info);
     let hello = FromRunner::Hello {
-        info: info(host, providers),
+        info,
         active: active.into_iter().collect(),
     };
     let _ = send.send(hello);
     *host.link.lock().expect("link") = Some(send.clone());
+    host.apps.tell_pc(host);
     for thread_id in working {
         host.threads.order(host, &thread_id, Order::Report);
     }
@@ -224,6 +227,8 @@ fn receive(host: &Arc<Host>, message: ToRunner, answers: &mpsc::UnboundedSender<
         ToRunner::Stop { thread_id } => host.threads.order(host, &thread_id, Order::Stop),
         ToRunner::Answer { id, result, error } => host.answered(id, result, error),
         ToRunner::Stored { versions } => host.outbox.stored(&versions),
+        ToRunner::Live { app, event } => host.apps.live(app, event),
+        ToRunner::LiveEnd { app } => host.apps.end(app),
         ToRunner::Preview { thread_id, act } => host.previews.act(host, &thread_id, act),
         ToRunner::Request { id, request } => {
             let host = host.clone();
@@ -239,7 +244,7 @@ fn receive(host: &Arc<Host>, message: ToRunner, answers: &mpsc::UnboundedSender<
     }
 }
 
-async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<Value, Failure> {
+pub async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<Value, Failure> {
     let policy = host.policy()?;
     let work = |place: &dar_agent_protocol::Place| -> Result<std::path::PathBuf> {
         if !is_id(&place.thread_id) {
@@ -260,6 +265,8 @@ async fn answer(host: &Arc<Host>, request: Request) -> std::result::Result<Value
         Request::Refresh {} => {
             let info = info(host, host.providers.detect().await);
             host.send(FromRunner::Info { info: info.clone() });
+            host.apps.set_info(&info);
+            host.apps.tell_pc(host);
             Ok(json!(info))
         }
         Request::Limits {} => Ok(host.providers.limits().await),

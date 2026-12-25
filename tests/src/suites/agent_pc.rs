@@ -1,7 +1,7 @@
 //! Agents on the user's PCs: the real `dar-runner` with a stand-in for Claude Code.
 
 use super::agent_git_support::create_user;
-use super::agent_pc_support::{Page, Pc, Thread, as_program};
+use super::agent_pc_support::{Page, Pc, Program, Thread, as_program};
 use dar_acceptance::prelude::*;
 use std::fs;
 use std::path::Path;
@@ -16,6 +16,7 @@ pub const SUITE: Suite = Suite {
         case!(files_terminals_and_worktrees),
         case!(threads_are_edited_forked_and_talked_about),
         case!(agents_start_others_and_prompts_start_by_themselves),
+        case!(a_program_on_the_pc_needs_no_page),
         case!(devices_are_told_while_no_page_is_open),
     ],
 };
@@ -425,6 +426,65 @@ async fn agents_start_others_and_prompts_start_by_themselves(t: &Ctx) -> Result<
     page.turns(6).await?;
     session.delete(&route).await?.expect(200)?;
     session.post(&run, &json!({})).await?.expect(404)?;
+    Ok(())
+}
+
+async fn a_program_on_the_pc_needs_no_page(t: &Ctx) -> Result<()> {
+    let desk = Desk::new(t).await?;
+    // Something else of the user, which the program must not see.
+    let elsewhere = uuid();
+    desk.session
+        .post(
+            "/api/v1/agent/projects",
+            &json!({ "id": elsewhere, "name": "Notes", "sourceType": "scratch", "sourceRef": "scratch" }),
+        )
+        .await?
+        .expect(201)?;
+    let mut program = Program::open(&desk.pc)?;
+    let hello = program.until(|e| e["type"] == "pc")?;
+    assert_eq!(hello["online"], true);
+    assert_eq!(hello["info"]["providers"][0]["id"], "claude");
+
+    let id = uuid();
+    let folder = desk.pc.work.display().to_string();
+    program.ask("dar", "newThread", json!({ "id": id, "folder": folder }))?;
+    let list = program.ask("dar", "threads", json!({}))?;
+    assert_eq!(list["projects"].as_array().map(Vec::len), Some(1));
+    assert_eq!(list["projects"][0]["id"], desk.project.as_str());
+    assert_eq!(list["threads"][0]["id"], id.as_str());
+
+    // A page sees the whole turn too, with the answer the program gave.
+    let mut page = Page::open(&desk.session, &id).await?;
+    program.ask("dar", "watch", json!({ "threadId": id }))?;
+    let settings = json!({ "model": "claude/haiku", "permission": "supervised", "plan": false });
+    let message = json!({ "threadId": id, "id": uuid(), "content": "ask", "settings": settings });
+    program.ask("dar", "send", message)?;
+    let entry = program
+        .until(|e| e["event"]["type"] == "entry" && e["event"]["entry"]["status"] == "waiting")?;
+    let entry = entry["event"]["entry"]["id"].clone();
+    let reply = json!({ "kind": "decide", "decision": "once" });
+    program.ask(
+        "dar",
+        "reply",
+        json!({ "threadId": id, "entryId": entry, "reply": reply }),
+    )?;
+    program.until(|e| e["event"]["type"] == "state" && e["event"]["state"]["status"] == "idle")?;
+    page.turns(1).await?;
+    let entries = program.ask("dar", "entries", json!({ "threadId": id }))?;
+    let kinds: Vec<&str> = entries["entries"]
+        .as_array()
+        .context("entries")?
+        .iter()
+        .filter_map(|e| e["body"]["kind"].as_str())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"user"));
+    assert_eq!(kinds.last(), Some(&"turn"));
+
+    let place = json!({ "threadId": id, "folder": folder });
+    let status = program.ask("pc", "gitStatus", json!({ "place": place }))?;
+    assert!(status["branch"].is_string(), "{status}");
+    let refused = program.ask("dar", "entries", json!({ "threadId": uuid() }));
+    assert!(refused.is_err(), "a thread that is not there");
     Ok(())
 }
 

@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::app::Apps;
 use crate::git::Git;
 use crate::outbox::Outbox;
 use crate::preview::Previews;
@@ -39,6 +40,7 @@ pub struct Host {
     /// The present connection, for what is not worth keeping for the next one.
     pub link: Mutex<Option<mpsc::UnboundedSender<FromRunner>>>,
     pub tools: Tools,
+    pub apps: Apps,
     /// Threads by the process of their agent.
     pub programs: Mutex<HashMap<u32, String>>,
     /// Held while the list of watched pull requests changes.
@@ -54,6 +56,7 @@ impl Host {
                 program: std::env::current_exe().unwrap_or_else(|_| "dar-runner".into()),
                 socket: paths.state.join("tools").join("socket"),
             },
+            apps: Apps::default(),
             programs: Mutex::default(),
             watching: Mutex::default(),
             asks: Mutex::default(),
@@ -94,6 +97,13 @@ impl Host {
 
     /// Asks Dar something for the agent of a thread.
     pub async fn ask(&self, thread_id: &str, ask: Ask) -> Result<Value> {
+        let thread_id = thread_id.to_owned();
+        self.ask_dar(|id| FromRunner::Ask { id, thread_id, ask })
+            .await
+    }
+
+    /// Sends what has an answer.
+    pub async fn ask_dar(&self, message: impl FnOnce(u64) -> FromRunner) -> Result<Value> {
         let away = || failure("offline", "This PC is not connected to Dar at the moment.");
         let id = self.asked.fetch_add(1, Ordering::Relaxed);
         let (send, answer) = oneshot::channel();
@@ -101,11 +111,7 @@ impl Host {
             return Err(away());
         }
         self.asks.lock().expect("asks").insert(id, send);
-        self.send(FromRunner::Ask {
-            id,
-            thread_id: thread_id.to_owned(),
-            ask,
-        });
+        self.send(message(id));
         let answer = tokio::time::timeout(ANSWER, answer).await;
         self.asks.lock().expect("asks").remove(&id);
         match answer {
@@ -124,6 +130,7 @@ impl Host {
     pub fn disconnected(&self) {
         *self.link.lock().expect("link") = None;
         self.asks.lock().expect("asks").clear();
+        self.apps.tell_pc(self);
     }
 
     pub fn accepted(&self, thread_id: &str, message_id: &str) {
@@ -133,7 +140,7 @@ impl Host {
         });
     }
 
-    /// Sockets through which a sandboxed command could start one outside.
+    /// Sockets through which a sandboxed command could start one outside, or answer for the user.
     pub fn hidden_sockets(&self) -> Vec<PathBuf> {
         let uid = nix::unistd::getuid();
         [
@@ -147,7 +154,7 @@ impl Host {
         ]
         .into_iter()
         .map(PathBuf::from)
-        .chain([self.paths.account()])
+        .chain([self.paths.account(), self.paths.state.join("app")])
         .filter(|p| p.exists())
         .collect()
     }

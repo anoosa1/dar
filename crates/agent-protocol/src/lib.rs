@@ -4,6 +4,7 @@
 //! acknowledges that version. So nothing depends on a message arriving once or in order, and a
 //! lost connection needs no special case.
 
+mod app;
 mod ask;
 mod link;
 mod preview;
@@ -12,6 +13,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use app::*;
 pub use ask::*;
 pub use link::*;
 pub use preview::*;
