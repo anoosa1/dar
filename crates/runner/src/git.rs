@@ -339,7 +339,7 @@ impl Git {
             .await?;
         let index = std::env::temp_dir().join(format!("dar-index-{}", uuid()));
         // Starting from the real index saves reading every file again.
-        if let Err(e) = tokio::fs::copy(&own, &index).await
+        if let Err(e) = copy_index(Path::new(&own), &index)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             return fail("gitFailed", e.to_string());
@@ -843,6 +843,15 @@ fn parse_diff(text: &str) -> Vec<FileEdit> {
         files.push(file_edit(path, change, diff));
     }
     files
+}
+
+/// Copies an index with its time. Git reads a file again when it is as new as the index, so a
+/// newer copy would hide changes made in the same instant as the index.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    let written = std::fs::metadata(from)?.modified()?;
+    std::fs::copy(from, to)?;
+    let copy = std::fs::File::options().write(true).open(to)?;
+    copy.set_modified(written)
 }
 
 #[cfg(test)]

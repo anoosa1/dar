@@ -181,6 +181,33 @@ async fn a_worktree_can_have_a_named_branch() {
 }
 
 #[tokio::test]
+async fn a_change_in_the_same_instant_as_the_index_is_seen() {
+    let p = place().await;
+    let work = p.root.join("work");
+    // Git also looks at the time of the last change, which cannot be set.
+    let args = ["config", "core.trustctime", "false"];
+    p.git.run(&work, &args).await.unwrap();
+    let instant = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let stamp = |path: PathBuf| {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(instant).unwrap();
+    };
+    stamp(work.join("a.txt"));
+    p.git.run(&work, &["add", "."]).await.unwrap();
+    // As long as before, and at the same time.
+    std::fs::write(work.join("a.txt"), "changed\n").unwrap();
+    stamp(work.join("a.txt"));
+    stamp(work.join(".git/index"));
+    let workspace = Workspace::default();
+    let shown = p
+        .git
+        .changes(&work, THREAD, &workspace, &ChangeScope::Uncommitted)
+        .await
+        .unwrap();
+    assert_eq!(shown["files"][0]["path"], "a.txt", "{shown:#}");
+}
+
+#[tokio::test]
 async fn changes_are_committed_or_discarded() {
     let p = place().await;
     let work = p.root.join("work");
