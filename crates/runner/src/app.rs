@@ -143,7 +143,8 @@ async fn answer(host: &Arc<Host>, app: u64, to: AppTo) -> Result<Value> {
             | Request::Files { .. }
             | Request::GitStatus { .. }
             | Request::Changes { .. }
-            | Request::GitAction { .. }),
+            | Request::GitAction { .. }
+            | Request::Restore { .. }),
         ) => link::answer(host, request).await,
         AppTo::Pc(_) => fail("invalidInput", "This is only for pages of Dar."),
     }
