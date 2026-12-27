@@ -26,9 +26,13 @@ use crate::error::{AppError, Result};
 use super::bridge::{Bridge, BridgeHandler};
 use super::live::{LiveHandler, LiveSocket, spawn_live_socket};
 use super::media::ChatMedia;
+use super::outgoing::{FILES_PER_MESSAGE, split};
 use super::{
     CHAT_LIMIT_DISCORD_TEXT, CHAT_READ_OPERATIONS, is_account_id, json_i64, now_ms, value_to_string,
 };
+
+/// The longest a message with files may take; the database calls it lost a little later.
+const SEND_FILES: Duration = Duration::from_secs(30 * 60);
 
 fn reason_message(code: &str) -> &'static str {
     match code {
@@ -473,7 +477,16 @@ impl ChatRuntime {
         .await
     }
 
-    async fn deliver(&self, session_id: &str, thread_id: &str, target: Value) -> Result<Value> {
+    /// Sends a stored message and records how it went. This runs on its own: a browser that goes
+    /// away, or signs out, does not leave the message pending.
+    async fn deliver(&self, thread_id: &str, target: Value) -> Result<Value> {
+        let (chat, thread_id) = (self.clone(), thread_id.to_owned());
+        tokio::spawn(async move { chat.deliver_now(&thread_id, target).await })
+            .await
+            .map_err(|_| AppError::internal())?
+    }
+
+    async fn deliver_now(&self, thread_id: &str, target: Value) -> Result<Value> {
         let account_id = target["accountId"].as_str().unwrap_or_default();
         let platform = target["platform"].as_str().unwrap_or("whatsapp");
         let chat = target["chat"].as_str().unwrap_or_default();
@@ -502,12 +515,27 @@ impl ChatRuntime {
 
         let mut ok = false;
         let mut real_id = String::new();
-        if let Ok(sent) = self
-            .inner
-            .bridge
-            .call("send", Value::Object(send_params), Duration::from_secs(45))
-            .await
-        {
+        let files = target["files"].as_array().cloned().unwrap_or_default();
+        let sent = async {
+            let mut limit = Duration::from_secs(45);
+            // The folder with the prepared files lasts until the bridge has read them.
+            let mut work = None;
+            if !files.is_empty() {
+                limit = SEND_FILES;
+                let (kept, ready) = self.inner.media.stage(platform, &files).await?;
+                work = Some(kept);
+                send_params.insert("files".to_owned(), json!(ready));
+            }
+            let sent = self
+                .inner
+                .bridge
+                .call("send", Value::Object(send_params), limit)
+                .await;
+            drop(work);
+            sent
+        }
+        .await;
+        if let Ok(sent) = sent {
             ok = true;
             if platform == "discord"
                 && let Some(sid) = sent["id"].as_str()
@@ -517,13 +545,14 @@ impl ChatRuntime {
         }
 
         let mut result_params = Map::new();
+        result_params.insert("accountId".to_owned(), json!(account_id));
         result_params.insert("threadId".to_owned(), json!(thread_id));
         result_params.insert("messageId".to_owned(), json!(message_id));
         result_params.insert("ok".to_owned(), json!(ok));
         if !real_id.is_empty() {
             result_params.insert("id".to_owned(), json!(real_id));
         }
-        self.call(session_id, "sendResult", Value::Object(result_params))
+        self.worker("sendResult", Value::Object(result_params))
             .await
     }
 
@@ -556,7 +585,15 @@ impl ChatRuntime {
         thread_id: &str,
         text: &str,
         quoted_id: Option<&str>,
+        uploads: &[String],
     ) -> Result<Value> {
+        if uploads.len() > FILES_PER_MESSAGE {
+            return Err(AppError::with(
+                "invalidInput",
+                400,
+                "Send up to 10 files at a time.",
+            ));
+        }
         let platform = self.platform_of(session_id, &account_of(thread_id)).await?;
         if platform == "discord" && text.chars().count() > CHAT_LIMIT_DISCORD_TEXT {
             return Err(AppError::with(
@@ -565,22 +602,50 @@ impl ChatRuntime {
                 "Discord messages can be up to 4,000 characters.",
             ));
         }
-        let message_id = if platform == "discord" {
-            discord_nonce()
-        } else {
-            whatsapp_message_id()
-        };
-        let mut params = Map::new();
-        params.insert("threadId".to_owned(), json!(thread_id));
-        params.insert("messageId".to_owned(), json!(message_id));
-        params.insert("text".to_owned(), json!(text));
-        if let Some(q) = quoted_id {
-            params.insert("quotedId".to_owned(), json!(q));
+        let files = self.inner.media.uploads().find(session_id, uploads)?;
+        // Every part is stored before the first goes out, so none is lost on the way.
+        let mut targets = Vec::new();
+        for (i, (text, files)) in split(&platform, text, files).into_iter().enumerate() {
+            let message_id = if platform == "discord" {
+                discord_nonce()
+            } else {
+                whatsapp_message_id()
+            };
+            let mut params = Map::new();
+            params.insert("threadId".to_owned(), json!(thread_id));
+            params.insert("messageId".to_owned(), json!(message_id));
+            params.insert("text".to_owned(), json!(text));
+            if let Some(q) = quoted_id.filter(|_| i == 0) {
+                params.insert("quotedId".to_owned(), json!(q));
+            }
+            if !files.is_empty() {
+                let files: Vec<Value> = files.iter().map(|f| f.file()).collect();
+                params.insert("files".to_owned(), json!(files));
+            }
+            targets.push(
+                self.call(session_id, "prepareSend", Value::Object(params))
+                    .await?,
+            );
         }
-        let target = self
-            .call(session_id, "prepareSend", Value::Object(params))
-            .await?;
-        self.deliver(session_id, thread_id, target).await
+        if uploads.is_empty() {
+            return self.deliver(thread_id, targets.swap_remove(0)).await;
+        }
+        self.inner.media.uploads().forget(session_id, uploads);
+        Ok(self.deliver_later(thread_id, targets))
+    }
+
+    /// Files can take minutes: the answer is the pending message, and the change feed says more.
+    fn deliver_later(&self, thread_id: &str, targets: Vec<Value>) -> Value {
+        let first = targets[0]["message"].clone();
+        let (chat, thread_id) = (self.clone(), thread_id.to_owned());
+        tokio::spawn(async move {
+            for target in targets {
+                if let Err(error) = chat.deliver_now(&thread_id, target).await {
+                    eprintln!("dar: chat: a sent file was not recorded: {}", error.code);
+                }
+            }
+        });
+        first
     }
 
     pub(crate) async fn retry(
@@ -596,7 +661,10 @@ impl ChatRuntime {
                 json!({ "threadId": thread_id, "messageId": message_id }),
             )
             .await?;
-        self.deliver(session_id, thread_id, target).await
+        if target["files"].as_array().is_some_and(|f| !f.is_empty()) {
+            return Ok(self.deliver_later(thread_id, vec![target]));
+        }
+        self.deliver(thread_id, target).await
     }
 
     pub(crate) async fn mark_read(&self, session_id: &str, thread_id: &str) -> Result<Value> {
@@ -1230,12 +1298,13 @@ impl ChatRuntime {
         session_id: &str,
         thread_id: &str,
         message_id: &str,
+        index: usize,
         attachment: bool,
     ) -> Result<Response> {
         self.inner
             .media
             .serve(
-                method, headers, session_id, thread_id, message_id, attachment,
+                method, headers, session_id, thread_id, message_id, index, attachment,
             )
             .await
     }
@@ -1245,12 +1314,17 @@ impl ChatRuntime {
         session_id: &str,
         thread_id: &str,
         message_id: &str,
+        index: usize,
         folder_id: &str,
     ) -> Result<Value> {
         self.inner
             .media
-            .save(session_id, thread_id, message_id, folder_id)
+            .save(session_id, thread_id, message_id, index, folder_id)
             .await
+    }
+
+    pub(crate) fn files(&self) -> &ChatMedia {
+        &self.inner.media
     }
 
     pub async fn close(&self) {

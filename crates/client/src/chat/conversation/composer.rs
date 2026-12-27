@@ -7,14 +7,18 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use super::super::{
-    CHAT_EMOJI_PALETTE, CHAT_LIMITS_DISCORD_TEXT, CHAT_LIMITS_TEXT, ChatMessage, ChatPrefs,
+    CHAT_EMOJI_PALETTE, CHAT_LIMITS_DISCORD_TEXT, CHAT_LIMITS_TEXT, ChatMessage, ChatPrefs, clock,
     kind_label,
 };
+use super::files_from_list;
+use super::outbox::{FromFilesDialog, Outbox, OutboxStrip};
+use super::recorder::{Recorder, Recording};
 use crate::icons::Icon;
 use crate::markdown::{byte_index, utf16_len};
-use crate::ui::{document, listen};
+use crate::ui::{ActionMenu, MenuAction, document, listen};
 
-/// Conversation composer with per-thread drafts, emoji popover, reply/edit bar, and keyboard shortcuts.
+/// Conversation composer with per-thread drafts, files, voice notes, emoji popover, reply/edit bar,
+/// and keyboard shortcuts.
 #[component]
 pub(super) fn Composer(
     thread_id: String,
@@ -30,8 +34,51 @@ pub(super) fn Composer(
     #[prop(into)] prefs: Signal<ChatPrefs>,
     drafts: RwSignal<BTreeMap<String, String>>,
     input: NodeRef<html::Textarea>,
+    outbox: Outbox,
+    recorder: Recorder,
     on_send: Callback<()>,
+    on_send_voice: Callback<()>,
+    on_notice: Callback<String>,
 ) -> impl IntoView {
+    let media_input = NodeRef::<html::Input>::new();
+    let file_input = NodeRef::<html::Input>::new();
+    let from_files = RwSignal::new(false);
+    let recording = Memo::new(move |_| recorder.state.get() != Recording::Off);
+    let is_editing = Memo::new(move |_| editing.with(Option::is_some));
+    // With nothing to send, the send button is a microphone.
+    let can_speak = Memo::new(move |_| {
+        !is_editing.get() && outbox.is_empty() && text.with(|t| t.trim().is_empty())
+    });
+    let choose = |field: NodeRef<html::Input>| {
+        if let Some(el) = field.get_untracked() {
+            el.click();
+        }
+    };
+    let attach = move |_: ()| {
+        let mut items = vec![
+            MenuAction::new("Photos and videos", "image").run(move || choose(media_input)),
+            MenuAction::new("File", "file").run(move || choose(file_input)),
+            MenuAction::new("From Dar's Files\u{2026}", "folder").run(move || from_files.set(true)),
+        ];
+        if !discord.get_untracked() {
+            items[1].hint = Some("Sent as it is, photos too");
+        }
+        items
+    };
+    let chosen = move |field: NodeRef<html::Input>, wish: &'static str| {
+        if let Some(el) = field.get_untracked() {
+            outbox.add(files_from_list(el.files()), wish);
+            el.set_value("");
+        }
+        if let Some(el) = input.get_untracked() {
+            let _ = el.focus();
+        }
+    };
+    let speak = move |_| {
+        recorder.start(Callback::new(move |_| {
+            on_notice.try_run("The browser did not allow the microphone.".to_owned());
+        }));
+    };
     let emoji_open = RwSignal::new(false);
     let compose_ref = NodeRef::<html::Form>::new();
     let thread_sv = StoredValue::new(thread_id);
@@ -176,6 +223,14 @@ pub(super) fn Composer(
                     </div>
                 }
             })}
+            <Show when=move || !outbox.is_empty()>
+                <OutboxStrip outbox=outbox/>
+            </Show>
+            <input node_ref=media_input type="file" accept="image/*,video/*" multiple hidden aria-label="Choose photos and videos" on:change=move |_| chosen(media_input, "")/>
+            <input node_ref=file_input type="file" multiple hidden aria-label="Choose files" on:change=move |_| chosen(file_input, if discord.get_untracked() { "" } else { "file" })/>
+            {move || from_files.get().then(|| view! {
+                <FromFilesDialog outbox=outbox on_close=Callback::new(move |_| from_files.set(false))/>
+            })}
             <Show when=move || emoji_open.get() && prefs.get().show_emoji && can_send.get()>
                 <div class="chat-emoji-pop" role="group" aria-label="Emoji picker">
                     {CHAT_EMOJI_PALETTE.into_iter().map(|emoji| {
@@ -185,7 +240,30 @@ pub(super) fn Composer(
                     }).collect_view()}
                 </div>
             </Show>
-            <div class="chat-compose-box">
+            <Show when=move || recording.get()>
+                <div class="chat-compose-box is-recording" role="group" aria-label="Recording a voice message">
+                    <button type="button" class="icon-button chat-emoji-trigger" aria-label="Discard recording" title="Discard recording" on:click=move |_| recorder.cancel()>
+                        <Icon name="trash"/>
+                    </button>
+                    <span class="chat-recording" role="status">
+                        <i aria-hidden="true"></i>
+                        {move || if recorder.state.get() == Recording::Asking {
+                            "Waiting for the microphone\u{2026}".to_owned()
+                        } else {
+                            format!("Recording {}", clock(recorder.seconds.get()))
+                        }}
+                    </span>
+                    <button type="button" class="chat-send" aria-label="Send voice message" disabled=move || recorder.state.get() != Recording::On || sending.get() on:click=move |_| { on_send_voice.try_run(()); }>
+                        <Icon name="send"/>
+                    </button>
+                </div>
+            </Show>
+            <div class="chat-compose-box" hidden=move || recording.get()>
+                {move || (can_send.get() && !is_editing.get()).then(|| view! {
+                    <ActionMenu label="Attach" class="chat-attach" align_start=true actions=Callback::new(attach)>
+                        <Icon name="plus"/>
+                    </ActionMenu>
+                })}
                 {move || prefs.get().show_emoji.then(|| view! {
                     <button
                         type="button"
@@ -237,6 +315,13 @@ pub(super) fn Composer(
                         }
                     }
                     on:keydown=keys
+                    on:paste=move |event: web_sys::ClipboardEvent| {
+                        let pasted = files_from_list(event.clipboard_data().and_then(|d| d.files()));
+                        if !pasted.is_empty() && !is_editing.get_untracked() {
+                            event.prevent_default();
+                            outbox.add(pasted, "");
+                        }
+                    }
                 ></textarea>
                 {move || discord.get().then(|| {
                     let count = text.with(|t| t.chars().count());
@@ -253,11 +338,25 @@ pub(super) fn Composer(
                         </span>
                     }
                 })}
+                {move || can_speak.get().then(|| view! {
+                    <button type="button" class="chat-send" aria-label="Record voice message" title="Record voice message" disabled=move || !can_send.get() || sending.get() on:click=speak>
+                        <Icon name="mic"/>
+                    </button>
+                })}
                 <button
                     type="submit"
                     class="chat-send"
+                    hidden=move || can_speak.get()
                     aria-label=move || if editing.with(Option::is_some) { "Save edit" } else { "Send" }
-                    disabled=move || !can_send.get() || text.with(|t| t.trim().is_empty()) || sending.get()
+                    disabled=move || {
+                        !can_send.get()
+                            || sending.get()
+                            || if is_editing.get() {
+                                text.with(|t| t.trim().is_empty())
+                            } else {
+                                can_speak.get() || !outbox.is_ready()
+                            }
+                    }
                 >
                     <Icon name=Signal::derive(move || if editing.with(Option::is_some) { "check" } else { "send" })/>
                 </button>

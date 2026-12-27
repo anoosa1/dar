@@ -5,6 +5,8 @@ mod find;
 mod format;
 mod lightbox;
 mod messages;
+mod outbox;
+mod recorder;
 mod voice_note;
 
 pub use format::render_message_text;
@@ -24,12 +26,13 @@ use wasm_bindgen::JsCast;
 use composer::Composer;
 use find::FindBar;
 use messages::Bubble;
+use outbox::{Outbox, done, upload, upload_ids};
+use recorder::Recorder;
 
 use super::{
-    BASE, ChatAccount, ChatAvatar, ChatMessage, ChatMessagePage, ChatPrefs, ChatSetting, Confirm,
-    ConfirmAction, LightboxItem, RunFuture, chat_time_key, day_label, message_of,
-    mute_menu_items, muted, narrow, phone_of, platform_name, search_params,
-    window_clipboard_write,
+    BASE, ChatAccount, ChatAvatar, ChatFile, ChatMessage, ChatMessagePage, ChatPrefs, ChatSetting,
+    Confirm, ConfirmAction, LightboxItem, RunFuture, chat_time_key, day_label, message_of,
+    mute_menu_items, muted, narrow, phone_of, platform_name, search_params, window_clipboard_write,
 };
 use crate::api::{self, BrowserSession};
 use crate::icons::Icon;
@@ -78,6 +81,17 @@ fn scroll_to_message(el: &web_sys::Element, smooth: bool) {
     el.scroll_into_view_with_scroll_into_view_options(&options);
 }
 
+fn has_files(event: &web_sys::DragEvent) -> bool {
+    event
+        .data_transfer()
+        .is_some_and(|d| d.types().includes(&"Files".into(), 0))
+}
+
+fn files_from_list(list: Option<web_sys::FileList>) -> Vec<web_sys::File> {
+    list.map(|l| (0..l.length()).filter_map(|i| l.get(i)).collect())
+        .unwrap_or_default()
+}
+
 #[component]
 pub fn Conversation(
     thread_id: String,
@@ -90,7 +104,7 @@ pub fn Conversation(
     drafts: RwSignal<BTreeMap<String, String>>,
     on_close: Callback<()>,
     on_notice: Callback<String>,
-    on_save: Callback<ChatMessage>,
+    on_save: Callback<ChatFile>,
     on_info: Callback<()>,
     on_setting: Callback<ChatSetting>,
     on_lightbox: Callback<LightboxItem>,
@@ -105,11 +119,14 @@ pub fn Conversation(
     let reply: RwSignal<Option<ChatMessage>> = RwSignal::new(None);
     let editing: RwSignal<Option<ChatMessage>> = RwSignal::new(None);
     let sending = RwSignal::new(false);
+    let outbox = Outbox::new(session.csrf_token.clone(), on_notice);
+    let recorder = Recorder::new();
     let asked = RwSignal::new(false);
     let confirm: RwSignal<Option<Confirm>> = RwSignal::new(None);
     let start = RwSignal::new(false);
     let new_cutoff: RwSignal<Option<String>> = RwSignal::new(None);
     let show_latest = RwSignal::new(false);
+    let dropping = RwSignal::new(false);
     let find_open = RwSignal::new(false);
     let find_query = RwSignal::new(String::new());
     let find_idx = RwSignal::new(0usize);
@@ -402,7 +419,9 @@ pub fn Conversation(
                 .filter(|m| {
                     !m.deleted
                         && (m.text.to_lowercase().contains(&q)
-                            || m.file_name.to_lowercase().contains(&q))
+                            || m.files
+                                .iter()
+                                .any(|f| f.file_name.to_lowercase().contains(&q)))
                 })
                 .map(|m| m.message_id.clone())
                 .collect()
@@ -551,10 +570,13 @@ pub fn Conversation(
     };
     let send = move || {
         let body = text.get_untracked().trim().to_owned();
-        if body.is_empty() || sending.get_untracked() || !can_send.get_untracked() {
+        if sending.get_untracked() || !can_send.get_untracked() {
             return;
         }
         if let Some(target) = editing.get_untracked() {
+            if body.is_empty() {
+                return;
+            }
             sending.set(true);
             spawn_local(async move {
                 match post(
@@ -581,7 +603,12 @@ pub fn Conversation(
             });
             return;
         }
+        let nothing = body.is_empty() && untrack(move || outbox.is_empty());
+        if nothing || !untrack(move || outbox.is_ready()) {
+            return;
+        }
         // The composer clears at once and drops the thread's draft synchronously; both restore on failure.
+        let files = outbox.take();
         let quoted = reply.get_untracked();
         let id = thread_id.get_value();
         sending.set(true);
@@ -593,13 +620,17 @@ pub fn Conversation(
             d.remove(&id);
         });
         spawn_local(async move {
-            let mut payload = json!({ "text": body });
+            let mut payload = json!({ "text": body, "uploads": upload_ids(&files) });
             if let Some(q) = &quoted {
                 payload["quotedId"] = Value::String(q.message_id.clone());
             }
             match post("send", payload).await {
-                Ok(()) => load().await,
+                Ok(()) => {
+                    done(&files);
+                    load().await;
+                }
                 Err(cause) => {
+                    outbox.put_back(files);
                     text.try_update(|t| {
                         if t.is_empty() {
                             *t = body.clone();
@@ -614,6 +645,38 @@ pub fn Conversation(
                         }
                     });
                     on_notice.try_run(message_of(&cause));
+                }
+            }
+            sending.try_set(false);
+            focus_input();
+        });
+    };
+    let send_voice = move || {
+        let quoted = reply.get_untracked();
+        sending.set(true);
+        spawn_local(async move {
+            let sent: Result<(), String> = async {
+                let sound = recorder
+                    .stop()
+                    .await
+                    .ok_or("Nothing was recorded. Try again.")?;
+                let csrf = csrf.get_value();
+                let id = upload(&csrf, &sound, "voice-message", "voice", |_| {}, |_| {}).await?;
+                let mut payload = json!({ "uploads": [id] });
+                if let Some(q) = &quoted {
+                    payload["quotedId"] = Value::String(q.message_id.clone());
+                }
+                post("send", payload).await.map_err(|e| message_of(&e))
+            }
+            .await;
+            match sent {
+                Ok(()) => {
+                    stick.try_set_value(true);
+                    reply.try_set(None);
+                    load().await;
+                }
+                Err(message) => {
+                    on_notice.try_run(message);
                 }
             }
             sending.try_set(false);
@@ -774,8 +837,37 @@ pub fn Conversation(
         c
     };
 
+    let takes_files = move || can_send.get_untracked() && editing.with_untracked(Option::is_none);
     view! {
-        <section class=conv_class>
+        <section
+            class=conv_class
+            on:dragover=move |e: web_sys::DragEvent| {
+                if takes_files() && has_files(&e) {
+                    e.prevent_default();
+                    dropping.set(true);
+                }
+            }
+            on:dragleave=move |e: web_sys::DragEvent| {
+                // Moving onto something inside the chat is not leaving it.
+                let inside = e.related_target().and_then(|t| t.dyn_into::<web_sys::Node>().ok()).is_some_and(|to| {
+                    e.current_target().and_then(|t| t.dyn_into::<web_sys::Node>().ok()).is_some_and(|here| here.contains(Some(&to)))
+                });
+                if !inside {
+                    dropping.set(false);
+                }
+            }
+            on:drop=move |e: web_sys::DragEvent| {
+                dropping.set(false);
+                if takes_files() && has_files(&e) {
+                    e.prevent_default();
+                    outbox.add(files_from_list(e.data_transfer().and_then(|d| d.files())), "");
+                    focus_input();
+                }
+            }
+        >
+            {move || dropping.get().then(|| view! {
+                <div class="chat-drop" aria-hidden="true"><span><Icon name="paperclip"/>{format!("Send to {}", shown.get())}</span></div>
+            })}
             <header class="chat-conversation-head">
                 <button type="button" class="icon-button chat-back" aria-label="Back to chats" on:click=move |_| { on_close.try_run(()); }>
                     <Icon name="back"/>
@@ -956,7 +1048,7 @@ pub fn Conversation(
                         m.status.hash(&mut h);
                         m.edited.hash(&mut h);
                         m.deleted.hash(&mut h);
-                        if let Some(ref media) = m.media {
+                        for media in &m.files {
                             media.kind.hash(&mut h);
                             media.mime.hash(&mut h);
                             media.size.to_bits().hash(&mut h);
@@ -964,6 +1056,7 @@ pub fn Conversation(
                             media.width.hash(&mut h);
                             media.height.hash(&mut h);
                             media.state.hash(&mut h);
+                            media.file_name.hash(&mut h);
                         }
                         m.reactions.len().hash(&mut h);
                         for r in &m.reactions {
@@ -997,7 +1090,7 @@ pub fn Conversation(
                                 prefs=prefs
                                 found_id=found
                                 flash_id=flashed
-                                on_save=Callback::new(move |_| { on_save.try_run(m_save.get_value()); })
+                                on_save=on_save
                                 on_reply=Callback::new(move |_| {
                                     editing.set(None);
                                     reply.set(Some(m_save.get_value()));
@@ -1090,7 +1183,11 @@ pub fn Conversation(
                 prefs=prefs
                 drafts=drafts
                 input=input
+                outbox=outbox
+                recorder=recorder
                 on_send=Callback::new(move |_| send())
+                on_send_voice=Callback::new(move |_| send_voice())
+                on_notice=on_notice
             />
             {move || confirm.get().map(|c| view! {
                 <ConfirmAction confirm=c on_close=Callback::new(move |_| confirm.set(None))/>

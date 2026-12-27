@@ -299,6 +299,8 @@ type sendParams struct {
 	QuotedID     string `json:"quotedId"`
 	QuotedSender string `json:"quotedSender"`
 	QuotedText   string `json:"quotedText"`
+	// WhatsApp has one file per message, with the text as its caption.
+	Files []outFile `json:"files"`
 }
 
 func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -311,16 +313,22 @@ func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	chat, err := types.ParseJID(p.Chat)
-	if err != nil || strings.TrimSpace(p.Text) == "" || len(p.Text) > 65536 {
+	if err != nil || strings.TrimSpace(p.Text) == "" && len(p.Files) == 0 || len(p.Text) > 65536 || len(p.Files) > 1 {
 		return nil, fail("invalidInput", "The message could not be sent.")
 	}
 	msg := &waE2E.Message{Conversation: proto.String(p.Text)}
+	var ci *waE2E.ContextInfo
 	if p.QuotedID != "" {
-		ci := &waE2E.ContextInfo{StanzaID: proto.String(p.QuotedID), QuotedMessage: &waE2E.Message{Conversation: proto.String(p.QuotedText)}}
+		ci = &waE2E.ContextInfo{StanzaID: proto.String(p.QuotedID), QuotedMessage: &waE2E.Message{Conversation: proto.String(p.QuotedText)}}
 		if p.QuotedSender != "" {
 			ci.Participant = proto.String(p.QuotedSender)
 		}
 		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(p.Text), ContextInfo: ci}}
+	}
+	if len(p.Files) == 1 {
+		if msg, err = a.waMessage(ctx, p.Files[0], p.Text, ci); err != nil {
+			return nil, err
+		}
 	}
 	extra := whatsmeow.SendRequestExtra{}
 	if p.ID != "" {

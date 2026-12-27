@@ -66,6 +66,11 @@ fn str_query(value: Option<&String>, max: usize) -> Result<String> {
     Ok(s.to_owned())
 }
 
+/// Which of a message's files; the first when nothing is said.
+fn file_index(value: Option<u64>) -> usize {
+    value.unwrap_or(0).min(100) as usize
+}
+
 fn valid_link_phone(phone: &str) -> bool {
     let rest = phone.strip_prefix('+').unwrap_or(phone);
     (7..=30).contains(&rest.len())
@@ -201,6 +206,7 @@ async fn dispatch(
         let thread_id = str_query(query.get("threadId"), 300)?;
         let message_id = str_query(query.get("messageId"), 128)?;
         let attachment = query.get("download").map(String::as_str) == Some("1");
+        let index = file_index(query.get("index").and_then(|s| s.parse().ok()));
         return Ok(Some(
             chat.serve_media(
                 method,
@@ -208,18 +214,25 @@ async fn dispatch(
                 session_id,
                 &thread_id,
                 &message_id,
+                index,
                 attachment,
             )
             .await?,
         ));
     }
     if path == "/save" && *method == Method::POST {
-        let v = input(body, headers, &["threadId", "messageId", "folderId"]).await?;
+        let v = input(
+            body,
+            headers,
+            &["threadId", "messageId", "index", "folderId"],
+        )
+        .await?;
         let thread_id = str_req(v.get("threadId"), 300)?;
         let message_id = str_req(v.get("messageId"), 128)?;
         let folder_id = str_default(v.get("folderId"), 100)?;
+        let index = file_index(v.get("index").and_then(Value::as_u64));
         let value = chat
-            .save_media(session_id, &thread_id, &message_id, &folder_id)
+            .save_media(session_id, &thread_id, &message_id, index, &folder_id)
             .await?;
         return Ok(Some(json_response(&value, StatusCode::CREATED)));
     }
@@ -346,10 +359,43 @@ async fn dispatch(
         let thread_id = str_req(v.get("threadId"), 300)?;
         return Ok(Some(ok(chat.mark_read(session_id, &thread_id).await?)?));
     }
+    if path == "/uploads" && *method == Method::POST {
+        let name = str_query(query.get("name"), 200)?;
+        let mime = str_query(query.get("type"), 150)?;
+        let wish = str_query(query.get("as"), 20)?;
+        let size = headers
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(AppError::invalid)?;
+        let value = chat
+            .files()
+            .upload(session_id, &name, &mime, &wish, size, body)
+            .await?;
+        return Ok(Some(json_response(&value, StatusCode::CREATED)));
+    }
+    if path == "/uploads/fromFiles" && *method == Method::POST {
+        let v = input(body, headers, &["fileId", "as"]).await?;
+        let file_id = str_req(v.get("fileId"), 100)?;
+        let wish = str_default(v.get("as"), 20)?;
+        let value = chat
+            .files()
+            .upload_from_files(session_id, &file_id, &wish)
+            .await?;
+        return Ok(Some(json_response(&value, StatusCode::CREATED)));
+    }
     if path == "/send" && *method == Method::POST {
-        let v = input(body, headers, &["threadId", "text", "quotedId"]).await?;
-        let text = str_req(v.get("text"), CHAT_LIMIT_TEXT)?;
-        if text.trim().is_empty() {
+        let v = input(body, headers, &["threadId", "text", "quotedId", "uploads"]).await?;
+        let text = str_default(v.get("text"), CHAT_LIMIT_TEXT)?;
+        let uploads = match v.get("uploads") {
+            None => Vec::new(),
+            Some(Value::Array(ids)) => ids
+                .iter()
+                .map(|id| str_req(Some(id), 64))
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(AppError::invalid()),
+        };
+        if text.trim().is_empty() && uploads.is_empty() {
             return Err(AppError::with(
                 "invalidInput",
                 400,
@@ -359,7 +405,13 @@ async fn dispatch(
         let thread_id = str_req(v.get("threadId"), 300)?;
         let quoted_id = str_opt(v.get("quotedId"), 128)?;
         let value = chat
-            .send(session_id, &thread_id, &text, quoted_id.as_deref())
+            .send(
+                session_id,
+                &thread_id,
+                &text,
+                quoted_id.as_deref(),
+                &uploads,
+            )
             .await?;
         return Ok(Some(json_response(&value, StatusCode::CREATED)));
     }

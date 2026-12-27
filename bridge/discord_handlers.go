@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -159,20 +160,28 @@ func (b *bridge) dcLogout(ctx context.Context, raw json.RawMessage) (any, error)
 }
 
 type dcChatParams struct {
-	Account  string `json:"account"`
-	Chat     string `json:"chat"`
-	ID       string `json:"id"`
-	Text     string `json:"text"`
-	QuotedID string `json:"quotedId"`
-	Emoji    string `json:"emoji"`
-	Remove   bool   `json:"remove"`
-	Last     string `json:"last"`
-	Before   string `json:"before"`
-	After    string `json:"after"`
-	ServerID string `json:"serverId"`
-	Muted    *int64 `json:"mutedUntil"`
-	User     string `json:"user"`
-	Path     string `json:"path"`
+	Account  string    `json:"account"`
+	Chat     string    `json:"chat"`
+	ID       string    `json:"id"`
+	Text     string    `json:"text"`
+	QuotedID string    `json:"quotedId"`
+	Emoji    string    `json:"emoji"`
+	Remove   bool      `json:"remove"`
+	Last     string    `json:"last"`
+	Before   string    `json:"before"`
+	After    string    `json:"after"`
+	ServerID string    `json:"serverId"`
+	Muted    *int64    `json:"mutedUntil"`
+	User     string    `json:"user"`
+	Path     string    `json:"path"`
+	Files    []outFile `json:"files"`
+}
+
+// validFileID accepts what fileID makes, for downloads.
+func validFileID(id string) bool {
+	id, n, _ := strings.Cut(id, "#")
+	index, err := strconv.Atoi(n)
+	return validSnowflake(id) && err == nil && index > 0 && index < filesPerMessage
 }
 
 func (b *bridge) dcTarget(raw json.RawMessage) (*dcAccount, dcChatParams, error) {
@@ -184,7 +193,7 @@ func (b *bridge) dcTarget(raw json.RawMessage) (*dcAccount, dcChatParams, error)
 	if err != nil {
 		return nil, p, err
 	}
-	if p.Chat != "" && !validSnowflake(p.Chat) || p.ID != "" && !validSnowflake(p.ID) {
+	if p.Chat != "" && !validSnowflake(p.Chat) || p.ID != "" && !validSnowflake(p.ID) && (p.Path == "" || !validFileID(p.ID)) {
 		return nil, p, fail("invalidInput", "Unknown chat or message.")
 	}
 	return a, p, nil
@@ -195,12 +204,20 @@ func (b *bridge) dcSend(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(p.Text) == "" || len([]rune(p.Text)) > 4000 {
-		return nil, fail("invalidInput", "Discord messages can be up to 4,000 characters.")
+	if strings.TrimSpace(p.Text) == "" && len(p.Files) == 0 || len([]rune(p.Text)) > 4000 || len(p.Files) > filesPerMessage {
+		return nil, fail("invalidInput", "Discord messages can be up to 4,000 characters and 10 files.")
 	}
 	body := map[string]any{"content": p.Text, "nonce": p.ID, "enforce_nonce": true, "tts": false, "flags": 0}
 	if p.QuotedID != "" && validSnowflake(p.QuotedID) {
 		body["message_reference"] = map[string]any{"message_id": p.QuotedID, "channel_id": p.Chat, "fail_if_not_exists": false}
+	}
+	if len(p.Files) > 0 {
+		if body["attachments"], err = a.api.upload(ctx, p.Chat, p.Files); err != nil {
+			return nil, err
+		}
+		if p.Files[0].Kind == "voice" {
+			body["flags"] = 1 << 13
+		}
 	}
 	var sent dcMessage
 	if err = a.api.do(ctx, http.MethodPost, "/channels/"+p.Chat+"/messages", body, &sent); err != nil {

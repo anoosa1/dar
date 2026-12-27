@@ -128,6 +128,36 @@ struct BridgeState {
 const WHATSAPP_JID: &str = "15550001111@s.whatsapp.net";
 const DISCORD_ME: &str = "100";
 
+/// What the bridge finds at a prepared file: its place, its first bytes and what came with it.
+fn seen_file(file: &Value) -> Value {
+    let path = Path::new(file["path"].as_str().unwrap_or_default());
+    let downloads = std::env::var("DAR_CHAT_DOWNLOADS").unwrap_or_default();
+    let place = regex::Regex::new(r"^[0-9a-f-]{36}\.out/\d{1,2}\.part$").unwrap();
+    let inside = path
+        .strip_prefix(&downloads)
+        .ok()
+        .and_then(Path::to_str)
+        .is_some_and(|p| place.is_match(p));
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let mut out = file.clone();
+    out["inside"] = json!(inside);
+    out["starts"] = json!(
+        bytes
+            .iter()
+            .take(4)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    out["sizeMatches"] = json!(file["size"].as_u64() == Some(bytes.len() as u64));
+    out["thumb"] = json!(
+        b64_decode(file["thumb"].as_str().unwrap_or_default())
+            .is_ok_and(|b| b.starts_with(&[0xff, 0xd8]))
+    );
+    out["waveform"] =
+        json!(b64_decode(file["waveform"].as_str().unwrap_or_default()).map_or(0, |b| b.len()));
+    out
+}
+
 impl BridgeState {
     fn write_frame(&self, frame: Value) {
         let _ = self.writer.send(frame.to_string());
@@ -149,6 +179,10 @@ impl BridgeState {
 
     fn log_with_params(&self, method: &str, params: &Value) {
         let mut map = params.as_object().cloned().unwrap_or_default();
+        if let Some(files) = map.get("files").and_then(Value::as_array) {
+            let seen: Vec<Value> = files.iter().map(seen_file).collect();
+            map.insert("files".into(), json!(seen));
+        }
         map.insert("method".into(), json!(method));
         self.log(Value::Object(map));
     }
@@ -536,6 +570,17 @@ impl BridgeState {
                     .get("text")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let files = params
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let refused = text.contains("fail")
+                    || files.iter().any(|f| {
+                        f["fileName"]
+                            .as_str()
+                            .is_some_and(|name| name.contains("fail"))
+                    });
                 let id_str = params.get("id").and_then(Value::as_str).unwrap_or_default();
                 let chat = params
                     .get("chat")
@@ -550,7 +595,7 @@ impl BridgeState {
                             "notConnected",
                         ));
                     }
-                    if text.contains("fail") {
+                    if refused {
                         return Err(BridgeError::new(
                             "Discord did not accept this.",
                             "invalidInput",
@@ -577,6 +622,19 @@ impl BridgeState {
                         {
                             msg["quotedId"] = json!(quoted_id);
                         }
+                        // The gateway's copy of a message with files names them at Discord's own place.
+                        let shown: Vec<Value> = files
+                            .iter()
+                            .map(|f| json!({ "kind": f["kind"], "fileName": f["fileName"], "media": { "mime": f["mime"], "size": f["size"] } }))
+                            .collect();
+                        if let Some((first, more)) = shown.split_first() {
+                            msg["kind"] = first["kind"].clone();
+                            msg["fileName"] = first["fileName"].clone();
+                            msg["media"] = first["media"].clone();
+                            if !more.is_empty() {
+                                msg["more"] = json!(more);
+                            }
+                        }
                         self.call(
                             "ingest",
                             json!({ "account": account, "kind": "messages", "messages": [msg] }),
@@ -591,7 +649,7 @@ impl BridgeState {
                         "notConnected",
                     ));
                 }
-                if text.contains("fail") {
+                if refused {
                     return Err(BridgeError::new(
                         "WhatsApp did not accept the message.",
                         "sendFailed",
@@ -875,7 +933,7 @@ impl BridgeState {
                         .map_err(|e| BridgeError::new(e.to_string(), "bridgeError"))
                 };
                 if self.discord.lock().unwrap().contains(&account) {
-                    if id != "1300000000000000013" {
+                    if !["1300000000000000013", "1300000000000000031#1"].contains(&id) {
                         return Err(BridgeError::new(
                             "This attachment cannot be downloaded.",
                             "noMedia",

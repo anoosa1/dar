@@ -467,7 +467,7 @@ pub async fn chat_whatsapp_lifecycle(t: &Ctx) -> Result<()> {
     let photo_size = photo["media"]["size"].clone();
     assert_eq!(
         photo["media"],
-        json!({ "kind": "image", "mime": "image/png", "size": photo_size, "seconds": 0, "width": 1200, "height": 900, "state": "remote" })
+        json!({ "kind": "image", "mime": "image/png", "size": photo_size, "seconds": 0, "width": 1200, "height": 900, "state": "remote", "fileName": "" })
     );
     let resp = media_get(&session, &sara_id, "H3", "").await?;
     assert_eq!(resp.status, 200);

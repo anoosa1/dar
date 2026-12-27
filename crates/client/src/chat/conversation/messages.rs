@@ -3,8 +3,8 @@
 use leptos::prelude::*;
 
 use super::super::{
-    CHAT_QUICK_REACTIONS, ChatAvatar, ChatMessage, ChatPrefs, LightboxItem, Ticks, clock,
-    emoji_label, fit, iso, kind_icon, kind_label, local_name, media_url, now, phone_of,
+    CHAT_QUICK_REACTIONS, ChatAvatar, ChatFile, ChatMedia, ChatMessage, ChatPrefs, LightboxItem,
+    Ticks, clock, emoji_label, fit, iso, kind_icon, kind_label, media_url, now, phone_of,
     platform_name,
 };
 use super::format::render_message_text;
@@ -30,7 +30,7 @@ pub(super) fn Bubble(
     prefs: Signal<ChatPrefs>,
     found_id: RwSignal<String>,
     flash_id: RwSignal<String>,
-    on_save: Callback<()>,
+    on_save: Callback<ChatFile>,
     on_reply: Callback<()>,
     on_copy: Callback<()>,
     on_react: Callback<(String, bool)>,
@@ -50,15 +50,16 @@ pub(super) fn Bubble(
     };
     let icon = kind_icon(&m.kind);
     let discord = platform == "discord";
-    let file = if m
-        .media
-        .as_ref()
-        .is_some_and(|media| media.state != "expired")
-    {
-        media_url(&thread_id, &m.message_id)
-    } else {
-        String::new()
-    };
+    let files: Vec<(String, ChatFile)> = m
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, media)| media.state != "expired")
+        .map(|(i, _)| {
+            let url = media_url(&thread_id, &m.message_id, i);
+            (format!("{url}&download=1"), m.file(i, &platform))
+        })
+        .collect();
     let mine = m
         .reactions
         .iter()
@@ -70,8 +71,8 @@ pub(super) fn Bubble(
     let reactions = StoredValue::new(m.reactions.clone());
     let mine_sv = StoredValue::new(mine.clone());
     let actions = {
-        let (file, mine, deleted, text, from_me, kind, at) = (
-            file.clone(),
+        let (files, mine, deleted, text, from_me, kind, at) = (
+            files,
             mine,
             m.deleted,
             m.text.clone(),
@@ -152,17 +153,31 @@ pub(super) fn Bubble(
                     on_edit.try_run(());
                 }));
             }
-            if !file.is_empty() {
+            let download =
+                |label: &str, url: &str| MenuAction::new(label, "download").href(url).download();
+            let save = |label: &str, file: &ChatFile| {
+                let file = file.clone();
+                MenuAction::new(label, "folder").run(move || {
+                    on_save.try_run(file.clone());
+                })
+            };
+            if let [(url, file)] = files.as_slice() {
+                actions.push(download("Download", url).separator());
+                actions.push(save("Save to Files\u{2026}", file));
+            } else if !files.is_empty() {
+                let each = files.iter();
                 actions.push(
                     MenuAction::new("Download", "download")
-                        .href(format!("{file}&download=1"))
-                        .download()
+                        .items(
+                            each.clone()
+                                .map(|(url, f)| download(&f.name, url))
+                                .collect(),
+                        )
                         .separator(),
                 );
                 actions.push(
-                    MenuAction::new("Save to Files\u{2026}", "folder").run(move || {
-                        on_save.try_run(());
-                    }),
+                    MenuAction::new("Save to Files\u{2026}", "folder")
+                        .items(each.map(|(_, f)| save(&f.name, f)).collect()),
                 );
             }
             let revoke = can_change && live && from_me;
@@ -186,12 +201,7 @@ pub(super) fn Bubble(
             actions
         }
     };
-    let photo = !m.deleted
-        && m.media.as_ref().is_some_and(|media| {
-            (m.kind == "image" || m.kind == "sticker")
-                && media.state != "expired"
-                && media.state != "retrying"
-        });
+    let photo = !m.deleted && m.files.first().is_some_and(is_shown_photo);
     let who = if m.from_me && discord {
         "You".to_owned()
     } else if !m.sender_name.is_empty() {
@@ -296,20 +306,35 @@ pub(super) fn Bubble(
         }
         .into_any()
     } else {
-        let media = if m.media.is_some() {
-            Some(
-                view! {
-                    <MediaView
-                        thread_id=thread_id.clone()
-                        message=m.clone()
-                        platform=platform.clone()
-                        sender=who.clone()
-                        time_title=time_title.clone()
-                        on_open_lightbox=on_open_lightbox
-                    />
-                }
-                .into_any(),
-            )
+        let media = if !m.files.is_empty() {
+            // Several photos make a grid; everything else is one below the other.
+            let photos = m.files.iter().filter(|f| is_shown_photo(f)).count();
+            let show = |tile: bool| {
+                m.files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| (photos > 1 && is_shown_photo(f)) == tile)
+                    .map(|(i, media)| {
+                        view! {
+                            <MediaView
+                                url=media_url(&thread_id, &m.message_id, i)
+                                media=media.clone()
+                                file=m.file(i, &platform)
+                                tile=tile
+                                caption=m.text.clone()
+                                platform=platform.clone()
+                                sender=who.clone()
+                                time_title=time_title.clone()
+                                on_open_lightbox=on_open_lightbox
+                            />
+                        }
+                    })
+                    .collect_view()
+            };
+            let grid =
+                (photos > 1).then(|| view! { <div class="chat-photo-grid">{show(true)}</div> });
+            let rest = show(false);
+            Some(view! { {grid}{rest} }.into_any())
         } else if !label.is_empty() {
             let text = if m.kind == "document" && !m.file_name.is_empty() {
                 m.file_name.clone()
@@ -429,22 +454,29 @@ pub(super) fn Bubble(
     }
 }
 
+fn is_shown_photo(media: &ChatMedia) -> bool {
+    matches!(media.kind.as_str(), "image" | "sticker")
+        && !matches!(media.state.as_str(), "expired" | "retrying")
+}
+
 /// An attachment in a bubble. Opening it downloads it from the bridge first if Dar does not have it yet.
 #[component]
 pub(super) fn MediaView(
-    thread_id: String,
-    message: ChatMessage,
+    url: String,
+    media: ChatMedia,
+    file: ChatFile,
+    /// One of several photos: a square in the grid.
+    tile: bool,
+    caption: String,
     platform: String,
     sender: String,
     time_title: String,
     on_open_lightbox: Callback<LightboxItem>,
 ) -> impl IntoView {
-    let m = message;
-    let media = m.media.clone().unwrap_or_default();
     let attempt = RwSignal::new(0u32);
     let failed = RwSignal::new(false);
     let play = RwSignal::new(false);
-    let base_url = media_url(&thread_id, &m.message_id);
+    let base_url = url;
     let url = Memo::new(move |_| {
         let a = attempt.get();
         if a > 0 {
@@ -453,8 +485,8 @@ pub(super) fn MediaView(
             base_url.clone()
         }
     });
-    let label = kind_label(&m.kind);
-    let name = local_name(&m.kind, &media.mime, &m.file_name, m.at, &platform);
+    let label = kind_label(&media.kind);
+    let name = file.name.clone();
     if media.state == "expired" {
         return view! {
             <span class="chat-media is-missing">
@@ -472,9 +504,9 @@ pub(super) fn MediaView(
         }
         .into_any();
     }
-    let kind = m.kind.clone();
-    let text = m.text.clone();
-    let msg_sv = StoredValue::new(m);
+    let kind = media.kind.clone();
+    let text = caption;
+    let file = StoredValue::new(file);
     (move || {
         if failed.get() {
             return view! {
@@ -503,7 +535,7 @@ pub(super) fn MediaView(
                 view! {
                     <button
                         type="button"
-                        class=if sticker { "chat-photo is-sticker" } else { "chat-photo" }
+                        class=if tile { "chat-photo is-tile" } else if sticker { "chat-photo is-sticker" } else { "chat-photo" }
                         aria-label=format!("Open {}", label.to_lowercase())
                         on:click=move |_| {
                             on_open_lightbox.try_run(LightboxItem {
@@ -513,7 +545,7 @@ pub(super) fn MediaView(
                                 sender: open_sender.clone(),
                                 time: open_time.clone(),
                                 caption: open_caption.clone(),
-                                message: Some(msg_sv.get_value()),
+                                file: Some(file.get_value()),
                             });
                         }
                     >

@@ -300,14 +300,19 @@ func TestMessagesRenderMentionsRepliesAndAttachments(t *testing.T) {
 		t.Fatalf("%+v", msgs)
 	}
 	m := msgs[0]
-	if m.Text != "hi @Anas see #rules and :party:\nAlso attached: notes.pdf" || m.SenderName != "lina.k" || !m.Mention || m.Kind != "image" ||
+	if m.Text != "hi @Anas see #rules and :party:" || m.SenderName != "lina.k" || !m.Mention || m.Kind != "image" ||
 		m.QuotedSender != "You" || m.QuotedText != "question?" || m.Media.Mime != "image/png" || m.At != time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC).UnixMilli() ||
+		len(m.More) != 1 || m.More[0].Kind != "document" || m.More[0].FileName != "notes.pdf" || m.More[0].Media.Size != 10 ||
 		len(m.Reactions) != 1 || !m.Reactions[0].Me {
 		t.Fatalf("%+v", m)
 	}
 	stored, ok, err := getJSON[dcStoredMedia](context.Background(), a.kv, mediaName("911", m.ID))
 	if err != nil || !ok || !strings.Contains(stored.URL, "photo.png") {
 		t.Fatalf("media url %+v %v %v", stored, ok, err)
+	}
+	stored, ok, err = getJSON[dcStoredMedia](context.Background(), a.kv, mediaName("911", m.ID+"#1"))
+	if err != nil || !ok || !strings.Contains(stored.URL, "notes.pdf") {
+		t.Fatalf("second media url %+v %v %v", stored, ok, err)
 	}
 	// A channel the account cannot see is ignored.
 	a.dispatch(context.Background(), "MESSAGE_CREATE", json.RawMessage(strings.Replace(create, `"channel_id":"911"`, `"channel_id":"913"`, 1)))

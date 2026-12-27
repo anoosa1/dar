@@ -46,6 +46,7 @@ web-sys = { version = "0.3", features = [
   "AudioContext", "AudioContextOptions", "AudioContextLatencyCategory", "AudioDestinationNode", "AudioNode",
   "GainNode", "AudioParam", "AudioWorklet", "AudioWorkletNode", "AudioBuffer", "AudioBufferSourceNode",
   "MediaStream", "MediaStreamAudioSourceNode", "MediaStreamTrack", "MediaDevices", "MediaStreamConstraints",
+  "MediaRecorder", "MediaRecorderOptions", "RecordingState", "BlobEvent",
 ] }
 
 spacetimedb-sdk.workspace = true

@@ -16,7 +16,7 @@ use wasm_bindgen::JsCast;
 use super::conversation::{Conversation, MediaLightbox};
 use super::inspector::ChatInfoSheet;
 use super::model::{
-    BASE, ChatAccount, ChatMessage, ChatOverview, ChatPrefs, ChatServer, ChatSetting, ChatThread,
+    BASE, ChatAccount, ChatFile, ChatOverview, ChatPrefs, ChatServer, ChatSetting, ChatThread,
     ChatThreadPage, ChatView, Confirm, ConfirmAction, LightboxItem, QuickFilter, RunFuture,
     message_of, search_params,
 };
@@ -45,7 +45,7 @@ enum Pane {
     Rename(ChatAccount),
     Save {
         thread_id: String,
-        message: ChatMessage,
+        file: ChatFile,
     },
     AddContact(ChatThread),
 }
@@ -1242,10 +1242,10 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                                     drafts=drafts
                                     on_close=Callback::new(move |_| chat.close_thread())
                                     on_notice=Callback::new(move |text: String| chat.notice.set(text))
-                                    on_save=Callback::new(move |message: ChatMessage| {
+                                    on_save=Callback::new(move |file: ChatFile| {
                                         chat.pane.set(Some(Pane::Save {
                                             thread_id: save_id.clone(),
-                                            message,
+                                            file,
                                         }))
                                     })
                                     on_info=Callback::new(move |_| info.update(|i| *i = !*i))
@@ -1340,12 +1340,11 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                             }.into_any()
                         }
                     }).into_any(),
-                    Pane::Save { thread_id, message } => view! {
+                    Pane::Save { thread_id, file } => view! {
                         <SaveMediaPane
                             session=session
                             thread_id=thread_id
-                            message=message
-                            platform=account.get().map(|a| a.platform).unwrap_or_else(|| "whatsapp".into())
+                            file=file
                             on_close=close
                             on_saved=Callback::new(move |name: String| {
                                 chat.pane.set(None);
@@ -1396,11 +1395,11 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                     <MediaLightbox
                         item=item
                         can_save=can_save
-                        on_save=Callback::new(move |message: ChatMessage| {
+                        on_save=Callback::new(move |file: ChatFile| {
                             if !save_tid.is_empty() {
                                 chat.pane.set(Some(Pane::Save {
                                     thread_id: save_tid.clone(),
-                                    message,
+                                    file,
                                 }));
                             }
                         })

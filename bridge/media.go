@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"go.mau.fi/whatsmeow"
@@ -35,6 +36,14 @@ type storedMedia struct {
 	Sender  string `json:"sender"`
 	FromMe  bool   `json:"fromMe"`
 	IsGroup bool   `json:"isGroup"`
+}
+
+// fileID names one file of a message: the message's ID, then "#1" and on for the files after the first.
+func fileID(id string, n int) string {
+	if n == 0 {
+		return id
+	}
+	return id + "#" + strconv.Itoa(n)
 }
 
 func mediaName(chat, id string) string { return "media/" + chat + "/" + id }

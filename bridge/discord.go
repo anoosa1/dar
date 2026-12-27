@@ -588,8 +588,14 @@ type dcStoredMedia struct {
 	URL string `json:"url"`
 }
 
-// convertMessage maps a Discord message to what Dar stores, with the attachment's URL to remember.
-func (a *dcAccount) convertMessage(m *dcMessage) (dcMessageOut, string, bool) {
+// fileOut is one attachment as Dar stores it.
+func fileOut(at dcAttachment, flags int) dcFileOut {
+	kind, mime := attachmentKind(at, flags)
+	return dcFileOut{Kind: kind, FileName: at.Filename, Media: &mediaInfo{Mime: mime, Size: at.Size, Width: at.Width, Height: at.Height, Seconds: uint32(at.Duration + 0.5)}}
+}
+
+// convertMessage maps a Discord message to what Dar stores, with the URLs of its files to remember.
+func (a *dcAccount) convertMessage(m *dcMessage) (dcMessageOut, []string, bool) {
 	var out dcMessageOut
 	at := snowflakeTime(m.ID)
 	if t, err := time.Parse(time.RFC3339Nano, m.Timestamp); err == nil {
@@ -607,31 +613,28 @@ func (a *dcAccount) convertMessage(m *dcMessage) (dcMessageOut, string, bool) {
 	case 8, 9, 10, 11:
 		out.Text = "boosted the server."
 	default:
-		return out, "", false
+		return out, nil, false
 	}
-	url := ""
+	var urls []string
 	if len(m.Attachments) > 0 {
-		first := m.Attachments[0]
-		kind, mime := attachmentKind(first, m.Flags)
-		out.Kind, out.FileName, url = kind, first.Filename, first.URL
-		out.Media = &mediaInfo{Mime: mime, Size: first.Size, Width: first.Width, Height: first.Height, Seconds: uint32(first.Duration + 0.5)}
-		if len(m.Attachments) > 1 {
-			names := make([]string, 0, len(m.Attachments)-1)
-			for _, more := range m.Attachments[1:] {
-				names = append(names, more.Filename)
+		for i, at := range m.Attachments[:min(len(m.Attachments), filesPerMessage)] {
+			file := fileOut(at, m.Flags)
+			urls = append(urls, at.URL)
+			if i == 0 {
+				out.Kind, out.FileName, out.Media = file.Kind, file.FileName, file.Media
+			} else {
+				out.More = append(out.More, file)
 			}
-			extra := "Also attached: " + strings.Join(names, ", ")
-			out.Text = strings.TrimSpace(out.Text + "\n" + extra)
 		}
 	} else if len(m.Stickers) > 0 {
 		s := m.Stickers[0]
 		out.Kind, out.FileName = "sticker", s.Name
 		switch s.FormatType {
 		case 1, 2:
-			url = "https://media.discordapp.net/stickers/" + s.ID + ".png?size=320"
+			urls = []string{"https://media.discordapp.net/stickers/" + s.ID + ".png?size=320"}
 			out.Media = &mediaInfo{Mime: "image/png"}
 		case 4:
-			url = "https://media.discordapp.net/stickers/" + s.ID + ".gif?size=320"
+			urls = []string{"https://media.discordapp.net/stickers/" + s.ID + ".gif?size=320"}
 			out.Media = &mediaInfo{Mime: "image/gif"}
 		}
 		if out.Text == "" {
@@ -643,7 +646,7 @@ func (a *dcAccount) convertMessage(m *dcMessage) (dcMessageOut, string, bool) {
 		out.Text = strings.TrimSpace(strings.TrimSpace(e.Title+"\n"+e.Description) + "\n" + e.URL)
 	}
 	if out.Text == "" && out.Media == nil {
-		return out, "", false
+		return out, nil, false
 	}
 	if len(out.Text) > 65536 {
 		out.Text = out.Text[:65536]
@@ -670,7 +673,7 @@ func (a *dcAccount) convertMessage(m *dcMessage) (dcMessageOut, string, bool) {
 		out.Reactions = append(out.Reactions, dcReactionOut{Emoji: r.Emoji.key(), Count: r.Count, Me: r.Me})
 	}
 	out.Mention = !out.FromMe && a.mentions(m)
-	return out, url, true
+	return out, urls, true
 }
 
 // mentions is whether a message calls the account: always in DMs, otherwise by name, role or @everyone.
@@ -705,13 +708,13 @@ func (a *dcAccount) storeMessages(ctx context.Context, kind string, list []dcMes
 	out := make([]dcMessageOut, 0, len(list))
 	urls := map[string]string{}
 	for i := range list {
-		msg, url, ok := a.convertMessage(&list[i])
+		msg, links, ok := a.convertMessage(&list[i])
 		if !ok {
 			continue
 		}
 		out = append(out, msg)
-		if url != "" {
-			urls[mediaName(msg.Chat, msg.ID)] = url
+		for n, link := range links {
+			urls[mediaName(msg.Chat, fileID(msg.ID, n))] = link
 		}
 	}
 	a.mu.Unlock()

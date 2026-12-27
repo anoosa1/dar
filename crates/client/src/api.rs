@@ -237,9 +237,20 @@ pub fn loaded_pim_revision() -> f64 {
     PIM_REVISION.with(|r| r.get())
 }
 
-/// Uploads `blob` via `XMLHttpRequest` PUT with throttled progress callbacks, returning the
-/// response body on 2xx or a user-facing error message.
 pub async fn put_file_xhr(
+    url: &str,
+    csrf: Option<&str>,
+    blob: &web_sys::Blob,
+    on_xhr: impl FnOnce(web_sys::XmlHttpRequest),
+    on_progress: impl Fn(f64) + 'static,
+) -> Result<String, String> {
+    send_file_xhr("PUT", url, csrf, blob, on_xhr, on_progress).await
+}
+
+/// Uploads `blob` via `XMLHttpRequest` with throttled progress callbacks, returning the
+/// response body on 2xx or a user-facing error message.
+pub async fn send_file_xhr(
+    method: &str,
     url: &str,
     csrf: Option<&str>,
     blob: &web_sys::Blob,
@@ -262,7 +273,7 @@ pub async fn put_file_xhr(
             }
         }
     };
-    let _ = xhr.open("PUT", url);
+    let _ = xhr.open(method, url);
     if let Some(token) = csrf {
         let _ = xhr.set_request_header("x-csrf-token", token);
     }

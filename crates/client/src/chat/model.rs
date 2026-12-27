@@ -24,6 +24,7 @@ pub const CHAT_LIMITS_ACCOUNTS: usize = 10;
 pub const CHAT_LIMITS_NAME: usize = 64;
 pub const CHAT_LIMITS_TEXT: usize = 65536;
 pub const CHAT_LIMITS_DISCORD_TEXT: usize = 4000;
+pub const CHAT_LIMITS_FILES: usize = 10;
 
 pub const CHAT_QUICK_REACTIONS: [&str; 6] = [
     "\u{1f44d}",
@@ -197,7 +198,17 @@ pub struct LightboxItem {
     pub sender: String,
     pub time: String,
     pub caption: String,
-    pub message: Option<ChatMessage>,
+    pub file: Option<ChatFile>,
+}
+
+/// One attachment, with what showing, downloading and saving it needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatFile {
+    pub message_id: String,
+    pub index: usize,
+    pub name: String,
+    pub mime: String,
+    pub size: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -388,6 +399,7 @@ pub struct ChatMedia {
     pub width: u32,
     pub height: u32,
     pub state: String,
+    pub file_name: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -417,8 +429,27 @@ pub struct ChatMessage {
     pub status: String,
     pub edited: bool,
     pub deleted: bool,
-    pub media: Option<ChatMedia>,
+    pub files: Vec<ChatMedia>,
     pub reactions: Vec<ChatReaction>,
+}
+
+impl ChatMessage {
+    pub fn file(&self, index: usize, platform: &str) -> ChatFile {
+        let media = self.files.get(index).cloned().unwrap_or_default();
+        ChatFile {
+            message_id: self.message_id.clone(),
+            index,
+            name: local_name(
+                &media.kind,
+                &media.mime,
+                &media.file_name,
+                self.at,
+                platform,
+            ),
+            mime: media.mime,
+            size: media.size,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -460,6 +491,7 @@ pub struct ChatInfoServer {
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatInfoMedia {
     pub message_id: String,
+    pub index: usize,
     pub kind: String,
     pub mime: String,
     pub state: String,
@@ -655,10 +687,16 @@ pub fn search_params(pairs: &[(&str, &str)]) -> String {
     params.to_string().as_string().unwrap_or_default()
 }
 
-pub fn media_url(thread_id: &str, message_id: &str) -> String {
+/// Where a message's nth file is.
+pub fn media_url(thread_id: &str, message_id: &str, index: usize) -> String {
+    let index = index.to_string();
     format!(
         "{BASE}/media?{}",
-        search_params(&[("threadId", thread_id), ("messageId", message_id)])
+        search_params(&[
+            ("threadId", thread_id),
+            ("messageId", message_id),
+            ("index", &index)
+        ])
     )
 }
 

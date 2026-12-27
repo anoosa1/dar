@@ -1,4 +1,4 @@
-//! The inline Files folder picker shared by app forms (`file-picker.tsx`, folder mode).
+//! The inline Files picker shared by app forms: a folder to save in, or a file to take.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -31,13 +31,15 @@ struct Page {
 }
 
 /// Folder mode: the destination is the highlighted folder row, otherwise the folder being
-/// viewed; a row's chevron (or double-click) opens it.
+/// viewed; a row's chevron (or double-click) opens it. With `files`, folders open and a file is
+/// what can be chosen.
 #[component]
 pub fn FolderPicker(
     #[prop(into)] initial_folder_id: String,
     exclude_ids: Vec<String>,
     #[prop(into)] disabled: Signal<bool>,
     on_change: Callback<Option<Selection>>,
+    #[prop(optional)] files: bool,
 ) -> impl IntoView {
     let parent = RwSignal::new(initial_folder_id);
     let cursor = RwSignal::new(String::new());
@@ -48,7 +50,10 @@ pub fn FolderPicker(
     let query = RwSignal::new(String::new());
     let selected: RwSignal<Option<Selection>> = RwSignal::new(None);
     let sequence = RwSignal::new(0u32);
-    let here = |value: &Option<Page>| -> Option<Selection> {
+    let here = move |value: &Option<Page>| -> Option<Selection> {
+        if files {
+            return None;
+        }
         Some(match value.as_ref().and_then(|p| p.folder.clone()) {
             Some(folder) => Selection {
                 kind: "folder".into(),
@@ -64,9 +69,10 @@ pub fn FolderPicker(
     Effect::new(move |_| {
         attempt.track();
         let params = format!(
-            "parentId={}&cursor={}&kind=folder",
+            "parentId={}&cursor={}&kind={}",
             js_sys::encode_uri_component(&parent.get()),
-            js_sys::encode_uri_component(&cursor.get())
+            js_sys::encode_uri_component(&cursor.get()),
+            if files { "file" } else { "folder" }
         );
         let id = sequence.get_untracked() + 1;
         sequence.set(id);
@@ -139,7 +145,7 @@ pub fn FolderPicker(
     };
     let destination = move || selected.get().or_else(|| page.with(here));
     view! {
-        <section class="dar-file-picker" aria-label="Dar folder picker" aria-busy=move || (page.with(Option::is_none) && error.with(String::is_empty)).to_string()>
+        <section class="dar-file-picker" aria-label=if files { "Dar file picker" } else { "Dar folder picker" } aria-busy=move || (page.with(Option::is_none) && error.with(String::is_empty)).to_string()>
             <div class="dar-picker-head">
                 <button type="button" class="icon-button" aria-label="Up one folder" title="Up one folder" disabled=move || disabled.get() || up().is_none() on:click=move |_| browse(up().unwrap_or_default())><Icon name="back"/></button>
                 <nav class="dar-picker-path" aria-label="Folder path">
@@ -155,12 +161,12 @@ pub fn FolderPicker(
                     }}
                 </nav>
             </div>
-            <div class="dar-picker-search"><Icon name="search"/><input type="search" aria-label="Filter folders in this folder" placeholder="Filter folders" prop:value=move || query.get() disabled=move || disabled.get() || page.with(Option::is_none)
+            <div class="dar-picker-search"><Icon name="search"/><input type="search" aria-label=if files { "Filter files in this folder" } else { "Filter folders in this folder" } placeholder=if files { "Filter files" } else { "Filter folders" } prop:value=move || query.get() disabled=move || disabled.get() || page.with(Option::is_none)
                 on:input=move |e| query.set(event_target_value(&e)) on:keydown=move |e| if e.key() == "Enter" { e.prevent_default() }/></div>
             {move || if !error.get().is_empty() {
                 view! { <div class="dar-picker-state" role="alert"><p class="error">{error.get()}</p><button type="button" class="secondary-button" on:click=move |_| attempt.update(|n| *n += 1)>"Retry"</button></div> }.into_any()
             } else if page.with(Option::is_none) {
-                view! { <p class="dar-picker-state muted" role="status">"Loading folders…"</p> }.into_any()
+                view! { <p class="dar-picker-state muted" role="status">{if files { "Loading files…" } else { "Loading folders…" }}</p> }.into_any()
             } else {
                 let label = page.with(|p| p.as_ref().and_then(|p| p.folder.as_ref().map(|f| f.name.clone())).unwrap_or_else(|| "All files".into()));
                 let next_cursor = page.with(|p| p.as_ref().and_then(|p| p.next_cursor.clone()));
@@ -174,7 +180,7 @@ pub fn FolderPicker(
                             view! {
                                 <li class=if pressed { "is-selected" } else { "" }>
                                     <button type="button" class="dar-picker-row" disabled=move || disabled.get() aria-pressed=pressed.to_string()
-                                        on:click=move |_| choose(chosen.clone())
+                                        on:click=move |_| if files && folder { browse(chosen.id.clone()) } else { choose(chosen.clone()) }
                                         on:dblclick=move |_| if folder { browse(open_id.clone()) }
                                         on:keydown=move |e| if folder && (e.key() == "ArrowRight" || (e.key() == "Enter" && e.shift_key())) { e.prevent_default(); browse(open_id2.clone()); }>
                                         <FileTile kind=item.kind.clone() name=item.name.clone() media_type=""/><span>{item.name.clone()}</span>{pressed.then(|| view! { <Icon name="check"/> })}
@@ -184,7 +190,12 @@ pub fn FolderPicker(
                             }
                         }).collect_view()}
                     </ul>
-                    {items.with(Vec::is_empty).then(|| view! { <p class="dar-picker-state muted">{if query.with(String::is_empty) { "No folders here." } else { "No matching folders here." }}</p> })}
+                    {items.with(Vec::is_empty).then(|| view! { <p class="dar-picker-state muted">{match (files, query.with(String::is_empty)) {
+                        (false, true) => "No folders here.",
+                        (false, false) => "No matching folders here.",
+                        (true, true) => "No files here.",
+                        (true, false) => "No matching files here.",
+                    }}</p> })}
                     {(!previous.with(Vec::is_empty) || next_cursor.is_some()).then(|| {
                         let next = next_cursor.clone();
                         view! {
@@ -197,8 +208,8 @@ pub fn FolderPicker(
                 }.into_any()
             }}
             <p class="dar-picker-selection" role="status">{move || match destination() {
-                Some(d) => view! { <Icon name=if d.kind == "folder" { "folder" } else { "file" }/><span>"Destination: "<strong>{d.name}</strong></span> }.into_any(),
-                None => view! { <span>"Open a folder to use it."</span> }.into_any(),
+                Some(d) => view! { <Icon name=if d.kind == "folder" { "folder" } else { "file" }/><span>{if files { "Chosen: " } else { "Destination: " }}<strong>{d.name}</strong></span> }.into_any(),
+                None => view! { <span>{if files { "Choose a file." } else { "Open a folder to use it." }}</span> }.into_any(),
             }}</p>
         </section>
     }

@@ -100,13 +100,13 @@ func (m dcMember) id() string {
 // dcGuild is a guild in READY or GUILD_CREATE; without the CLIENT_STATE_V2 capability its
 // properties are inline, with it they are under "properties". Both are read.
 type dcGuild struct {
-	ID          string      `json:"id"`
-	Name        string      `json:"name"`
-	OwnerID     string      `json:"owner_id"`
-	Unavailable bool        `json:"unavailable"`
-	Roles       []dcRole    `json:"roles"`
-	Channels    []dcChannel `json:"channels"`
-	Members     []dcMember  `json:"members"`
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	OwnerID     string         `json:"owner_id"`
+	Unavailable bool           `json:"unavailable"`
+	Roles       []dcRole       `json:"roles"`
+	Channels    []dcChannel    `json:"channels"`
+	Members     []dcMember     `json:"members"`
 	VoiceStates []dcVoiceState `json:"voice_states"`
 	Properties  *struct {
 		Name    string `json:"name"`
@@ -210,8 +210,16 @@ type dcReactionOut struct {
 	Me    bool   `json:"me"`
 }
 
+type dcFileOut struct {
+	Kind     string     `json:"kind"`
+	FileName string     `json:"fileName,omitempty"`
+	Media    *mediaInfo `json:"media"`
+}
+
 type dcMessageOut struct {
 	chatMessage
+	// More are the files after the first.
+	More      []dcFileOut     `json:"more,omitempty"`
 	Nonce     string          `json:"nonce,omitempty"`
 	Mention   bool            `json:"mention,omitempty"`
 	Reactions []dcReactionOut `json:"reactions,omitempty"`

@@ -7,8 +7,8 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use super::{
-    BASE, ChatAvatar, ChatInfo, ChatSetting, ChatThread, LightboxItem, local_name, media_url,
-    mute_menu_items, muted, phone_of, platform_name, search_params,
+    BASE, ChatAvatar, ChatFile, ChatInfo, ChatSetting, ChatThread, LightboxItem, local_name,
+    media_url, mute_menu_items, muted, phone_of, platform_name, search_params,
 };
 use crate::api::{self, BrowserSession, format_bytes};
 use crate::dates::local_date_time;
@@ -293,7 +293,7 @@ pub fn ChatInfoSheet(
                                                 <h4 class="chat-info-heading">"Photos"</h4>
                                                 <div class="chat-info-grid">
                                                     {pictures.iter().map(|m| {
-                                                        let url = media_url(&tid, &m.message_id);
+                                                        let url = media_url(&tid, &m.message_id, m.index);
                                                         let file_name = local_name(&m.kind, &m.mime, &m.file_name, m.at, &platform);
                                                         let time = local_date_time(m.at, &[("dateStyle", "medium"), ("timeStyle", "short")]);
                                                         let caption = m.file_name.clone();
@@ -304,7 +304,13 @@ pub fn ChatInfoSheet(
                                                             sender: sender.clone(),
                                                             time,
                                                             caption,
-                                                            message: None,
+                                                            file: Some(ChatFile {
+                                                                message_id: m.message_id.clone(),
+                                                                index: m.index,
+                                                                name: file_name.clone(),
+                                                                mime: m.mime.clone(),
+                                                                size: m.size,
+                                                            }),
                                                         };
                                                         view! {
                                                             <button
@@ -329,7 +335,7 @@ pub fn ChatInfoSheet(
                                                     {files.iter().map(|m| {
                                                         let file = local_name(&m.kind, &m.mime, &m.file_name, m.at, &platform);
                                                         view! {
-                                                            <a class="chat-file" href=format!("{}&download=1", media_url(&tid, &m.message_id)) download=file.clone()>
+                                                            <a class="chat-file" href=format!("{}&download=1", media_url(&tid, &m.message_id, m.index)) download=file.clone()>
                                                                 <FileTile kind="file" name=file.clone() media_type=m.mime.clone()/>
                                                                 <span class="chat-file-name">
                                                                     <b>{file.clone()}</b>

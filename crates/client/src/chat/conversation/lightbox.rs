@@ -5,7 +5,7 @@ use leptos::portal::Portal;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use super::super::{ChatMessage, LightboxItem};
+use super::super::{ChatFile, LightboxItem};
 use crate::icons::Icon;
 use crate::ui::{active_element, document, listen};
 
@@ -14,7 +14,7 @@ use crate::ui::{active_element, document, listen};
 pub fn MediaLightbox(
     item: LightboxItem,
     can_save: bool,
-    on_save: Callback<ChatMessage>,
+    on_save: Callback<ChatFile>,
     on_close: Callback<()>,
 ) -> impl IntoView {
     let backdrop_ref = NodeRef::<html::Div>::new();
@@ -57,7 +57,7 @@ pub fn MediaLightbox(
     let sender = StoredValue::new(item.sender);
     let time_opt = StoredValue::new((!item.time.is_empty()).then_some(item.time));
     let caption_opt = StoredValue::new((!item.caption.is_empty()).then_some(item.caption));
-    let save_message = StoredValue::new(item.message.filter(|_| can_save));
+    let save_file = StoredValue::new(item.file.filter(|_| can_save));
     let url = StoredValue::new(item.url);
     let download_url = StoredValue::new(item.download_url);
     let file_name = StoredValue::new(item.file_name);
@@ -107,13 +107,13 @@ pub fn MediaLightbox(
                             <span class="chat-lightbox-caption">{caption}</span>
                         })}
                         <div class="chat-lightbox-actions">
-                            {save_message.get_value().map(|msg| view! {
+                            {save_file.get_value().map(|file| view! {
                                 <button
                                     type="button"
                                     class="secondary-button"
                                     on:click=move |_| {
                                         on_close.try_run(());
-                                        on_save.try_run(msg.clone());
+                                        on_save.try_run(file.clone());
                                     }
                                 >
                                     <Icon name="folder"/>"Save to Files"

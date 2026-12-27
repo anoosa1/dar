@@ -21,6 +21,12 @@ const PAGE: f64 = 50.0;
 const MESSAGE_PAGE: f64 = 60.0;
 const MESSAGES_PER_ACCOUNT: u32 = 500_000;
 const AUTO_DOWNLOAD: f64 = 16.0 * 1024.0 * 1024.0;
+/// Files in one message, Discord's limit; WhatsApp sends one each.
+const FILES: usize = 10;
+/// A message still pending after this was lost with the runtime that was sending it.
+const SENDING_MS: f64 = 35.0 * 60_000.0;
+/// What may be written, sent and downloaded as an attachment.
+const FILE_KINDS: [&str; 6] = ["image", "video", "audio", "voice", "document", "sticker"];
 const STATES: [&str; 6] = [
     "linking",
     "connecting",
@@ -381,16 +387,84 @@ fn expose_thread(r: &ChatThread, names: Option<&ContactNames>) -> Value {
     v
 }
 
-fn expose_message(r: &ChatMessage, media: Option<&ChatMedia>, reactions: Vec<Value>) -> Value {
-    let media = match media {
-        Some(m) if !r.deleted => {
-            json!({ "kind": m.kind, "mime": m.mime, "size": m.size, "seconds": m.seconds, "width": m.width, "height": m.height, "state": m.state })
+/// What the chat list says about a message: its text, or a file's name where that tells something.
+fn preview_of(kind: &str, text: &str, file_name: &str) -> String {
+    if text.is_empty() && !["image", "video", "voice", "sticker"].contains(&kind) {
+        file_name.to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The row of a message's nth file: the first has the message's own ID.
+fn file_row(row_id: &str, index: usize) -> String {
+    if index == 0 {
+        row_id.to_owned()
+    } else {
+        format!("{row_id}#{index}")
+    }
+}
+
+fn files_of(ctx: &ReducerContext, row_id: &str) -> Vec<ChatMedia> {
+    (0..FILES)
+        .map_while(|i| ctx.db.chat_media().id().find(file_row(row_id, i)))
+        .collect()
+}
+
+fn drop_files(ctx: &ReducerContext, row_id: &str) {
+    for media in files_of(ctx, row_id) {
+        drop_media(ctx, &media);
+    }
+}
+
+/// Files Dar sent move with the message to the ID Discord gave it. When Discord's own copy is
+/// there already, it takes over what Dar has stored instead of being downloaded again.
+fn move_files(ctx: &ReducerContext, from: &str, to: &str) {
+    for (i, file) in files_of(ctx, from).into_iter().enumerate() {
+        ctx.db.chat_media().id().delete(file.id.clone());
+        let id = file_row(to, i);
+        match ctx.db.chat_media().id().find(id.clone()) {
+            None => {
+                ctx.db.chat_media().insert(ChatMedia { id, ..file });
+            }
+            Some(there) if there.blob_id.is_empty() => {
+                ctx.db.chat_media().id().update(ChatMedia {
+                    blob_id: file.blob_id,
+                    size: file.size,
+                    state: file.state,
+                    ..there
+                });
+            }
+            Some(_) => release_blob(ctx, &file.blob_id),
         }
-        _ => Value::Null,
+    }
+}
+
+/// What the bridge needs to send a message's files.
+fn files_to_send(files: &[ChatMedia]) -> Vec<Value> {
+    files
+        .iter()
+        .map(|m| json!({ "blobId": m.blob_id, "kind": m.kind, "mime": m.mime, "size": m.size, "fileName": m.file_name, "seconds": m.seconds, "width": m.width, "height": m.height }))
+        .collect()
+}
+
+fn lost(ctx: &ReducerContext, r: &ChatMessage) -> bool {
+    r.status == "pending" && now(ctx) - r.at > SENDING_MS
+}
+
+fn expose_message(ctx: &ReducerContext, r: &ChatMessage, reactions: Vec<Value>) -> Value {
+    let files: Vec<Value> = if r.deleted {
+        Vec::new()
+    } else {
+        files_of(ctx, &r.id)
+            .iter()
+            .map(|m| json!({ "kind": m.kind, "mime": m.mime, "size": m.size, "seconds": m.seconds, "width": m.width, "height": m.height, "state": m.state, "fileName": m.file_name }))
+            .collect()
     };
+    let status = if lost(ctx, r) { "failed" } else { &r.status };
     json!({ "id": r.id, "messageId": r.message_id, "sender": r.sender, "senderName": r.sender_name, "fromMe": r.from_me, "at": r.at, "kind": r.kind,
         "text": if r.deleted { String::new() } else { r.text.clone() }, "fileName": r.file_name, "quotedId": r.quoted_id, "quotedSender": r.quoted_sender,
-        "quotedText": r.quoted_text, "status": r.status, "edited": r.edited, "deleted": r.deleted, "media": media, "reactions": if r.deleted { Vec::new() } else { reactions } })
+        "quotedText": r.quoted_text, "status": status, "edited": r.edited, "deleted": r.deleted, "media": files.first().cloned(), "files": files, "reactions": if r.deleted { Vec::new() } else { reactions } })
 }
 
 /// Reactions grouped by emoji, with who reacted and whether the account did.
@@ -484,9 +558,7 @@ fn revise_message(
     };
     ctx.db.chat_messages().id().update(next.clone());
     if next.deleted {
-        if let Some(media) = ctx.db.chat_media().id().find(target.id.clone()) {
-            drop_media(ctx, &media);
-        }
+        drop_files(ctx, &target.id);
         for r in ctx
             .db
             .chat_reactions()
@@ -707,6 +779,61 @@ fn valid_media(value: Option<&Value>) -> Res<Option<MediaInput>> {
     }))
 }
 
+/// One file of an outgoing message, already in the blob store.
+fn sent_file(value: &Value) -> Res<ChatMedia> {
+    let v = record(value)?;
+    let mut shape = v.clone();
+    for k in ["blobId", "kind", "fileName"] {
+        shape.remove(k);
+    }
+    let Some(media) = valid_media(Some(&Value::Object(shape)))? else {
+        return fail("invalidInput");
+    };
+    let blob_id = text(v.get("blobId"), 64, true)?;
+    let kind = text(v.get("kind"), 20, true)?;
+    if !is_blob_id(&blob_id) || !FILE_KINDS.contains(&kind.as_str()) {
+        return fail("invalidInput");
+    }
+    Ok(ChatMedia {
+        id: String::new(),
+        account_id: String::new(),
+        blob_id,
+        kind,
+        mime: media.mime,
+        size: media.size,
+        file_name: optional(v.get("fileName"), 500)?,
+        seconds: media.seconds,
+        width: media.width,
+        height: media.height,
+        state: "stored".into(),
+        at: 0.0,
+    })
+}
+
+/// A Discord message's files after the first.
+fn more_files(value: Option<&Value>) -> Res<Vec<(String, String, MediaInput)>> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(list) = value.as_array().filter(|l| l.len() < FILES) else {
+        return fail("invalidInput");
+    };
+    list.iter()
+        .map(|item| {
+            let v = record(item)?;
+            keys(v, &["kind", "fileName", "media"])?;
+            let kind = text(v.get("kind"), 20, true)?;
+            if !FILE_KINDS.contains(&kind.as_str()) {
+                return fail("invalidInput");
+            }
+            match valid_media(v.get("media"))? {
+                Some(media) => Ok((kind, optional(v.get("fileName"), 500)?, media)),
+                None => fail("invalidInput"),
+            }
+        })
+        .collect()
+}
+
 struct ChatInput {
     id: String,
     kind: String,
@@ -786,6 +913,8 @@ struct MessageInput {
     quoted_text: String,
     status: String,
     media: Option<MediaInput>,
+    /// Kind, name and shape of the files after the first.
+    more: Vec<(String, String, MediaInput)>,
     nonce: String,
     mention: bool,
     reactions: Option<Vec<(String, u32, bool)>>,
@@ -848,6 +977,7 @@ fn valid_message(value: &Value) -> Res<MessageInput> {
         quoted_text: optional(m.get("quotedText"), 2000)?,
         status,
         media: valid_media(m.get("media"))?,
+        more: Vec::new(),
         nonce: String::new(),
         mention: false,
         reactions: None,
@@ -884,27 +1014,37 @@ fn insert_message(
     id
 }
 
-fn insert_media(
-    ctx: &ReducerContext,
-    account: &ChatAccount,
-    id: &str,
-    m: &MessageInput,
-    media: &MediaInput,
-) {
-    ctx.db.chat_media().insert(ChatMedia {
-        id: id.into(),
-        account_id: account.id.clone(),
-        blob_id: String::new(),
-        kind: m.kind.clone(),
-        mime: media.mime.clone(),
-        size: media.size,
-        file_name: m.file_name.clone(),
-        seconds: media.seconds,
-        width: media.width,
-        height: media.height,
-        state: "remote".into(),
-        at: m.at,
-    });
+fn insert_media(ctx: &ReducerContext, account: &ChatAccount, id: &str, m: &MessageInput) {
+    let first = m.media.as_ref().map(|media| (&m.kind, &m.file_name, media));
+    let more = m.more.iter().map(|(kind, name, media)| (kind, name, media));
+    for (i, (kind, name, media)) in first.into_iter().chain(more).enumerate() {
+        ctx.db.chat_media().insert(ChatMedia {
+            id: file_row(id, i),
+            account_id: account.id.clone(),
+            blob_id: String::new(),
+            kind: kind.clone(),
+            mime: media.mime.clone(),
+            size: media.size,
+            file_name: name.clone(),
+            seconds: media.seconds,
+            width: media.width,
+            height: media.height,
+            state: "remote".into(),
+            at: m.at,
+        });
+    }
+}
+
+/// New photos, stickers and voice notes download right away; the rest when opened.
+fn wanted_now(ctx: &ReducerContext, row_id: &str) -> impl Iterator<Item = String> {
+    files_of(ctx, row_id)
+        .into_iter()
+        .filter(|f| {
+            f.state == "remote"
+                && ["image", "sticker", "voice"].contains(&f.kind.as_str())
+                && f.size <= AUTO_DOWNLOAD
+        })
+        .map(|f| f.id)
 }
 
 /// Stores chats and messages from the bridge; history keeps the phone's unread counts, live
@@ -1055,25 +1195,15 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
             },
         );
         stored += 1;
-        if let Some(media) = &m.media {
-            insert_media(ctx, account, &id, m, media);
-            // New photos, stickers and voice notes download right away; the rest when opened.
-            if live
-                && ["image", "sticker", "voice"].contains(&m.kind.as_str())
-                && media.size <= AUTO_DOWNLOAD
-            {
-                download.push(id.clone());
-            }
+        insert_media(ctx, account, &id, m);
+        if live {
+            download.extend(wanted_now(ctx, &id));
         }
         let mut next = t.clone();
         if m.at >= t.at {
             next.at = m.at;
             next.list_key = list_key(&account.id, m.at, &t.jid);
-            next.preview = if m.text.is_empty() {
-                m.file_name.clone()
-            } else {
-                m.text.clone()
-            };
+            next.preview = preview_of(&m.kind, &m.text, &m.file_name);
             next.preview_kind = m.kind.clone();
             next.preview_from_me = m.from_me;
             next.preview_sender = if t.kind == "group" && !m.from_me {
@@ -1297,11 +1427,7 @@ fn message_page(
                 },
                 None => r.clone(),
             };
-            expose_message(
-                &named,
-                ctx.db.chat_media().id().find(r.id.clone()).as_ref(),
-                reactions_of(ctx, &r.id),
-            )
+            expose_message(ctx, &named, reactions_of(ctx, &r.id))
         })
         .collect();
     json!({ "thread": expose_thread(thread, Some(names)), "messages": messages, "before": more })
@@ -1586,15 +1712,26 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
         }
         "prepareSend" => {
             // Stores the outgoing message as pending under the ID the bridge will send it with.
-            keys(p, &["threadId", "messageId", "text", "quotedId"])?;
+            keys(p, &["threadId", "messageId", "text", "quotedId", "files"])?;
             let t = thread(p.get("threadId"))?;
             let a = account(Some(&json!(t.account_id)))?;
             if !["connected", "connecting", "disconnected"].contains(&a.state.as_str()) {
                 return fail("conflict");
             }
-            let body = text(p.get("text"), TEXT, false)?;
+            let files = match p.get("files") {
+                None => Vec::new(),
+                Some(v) => {
+                    let Some(list) = v.as_array().filter(|l| (1..=FILES).contains(&l.len())) else {
+                        return fail("invalidInput");
+                    };
+                    list.iter().map(sent_file).collect::<Res<Vec<_>>>()?
+                }
+            };
+            let body = text(p.get("text"), TEXT, !files.is_empty())?;
             let id = message_id(p.get("messageId"))?;
             let at = now(ctx);
+            let kind = files.first().map_or("text", |f| &f.kind).to_owned();
+            let name = files.first().map_or("", |f| &f.file_name).to_owned();
             let quoted = match p.get("quotedId") {
                 None => None,
                 Some(v) if v.as_str() == Some("") => None,
@@ -1624,9 +1761,9 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 sender_name: String::new(),
                 from_me: true,
                 at,
-                kind: "text".into(),
+                kind: kind.clone(),
                 text: body.clone(),
-                file_name: String::new(),
+                file_name: name.clone(),
                 quoted_id: quoted
                     .as_ref()
                     .map(|q| q.message_id.clone())
@@ -1658,14 +1795,23 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 deleted: false,
             };
             ctx.db.chat_messages().insert(created.clone());
+            for (i, file) in files.into_iter().enumerate() {
+                store_blob(ctx, &file.blob_id, file.size)?;
+                ctx.db.chat_media().insert(ChatMedia {
+                    id: file_row(&created.id, i),
+                    account_id: a.id.clone(),
+                    at,
+                    ..file
+                });
+            }
             set_thread(
                 ctx,
                 &t,
                 ChatThread {
                     at,
                     list_key: list_key(&a.id, at, &t.jid),
-                    preview: body,
-                    preview_kind: "text".into(),
+                    preview: preview_of(&kind, &body, &name),
+                    preview_kind: kind,
                     preview_from_me: true,
                     preview_sender: String::new(),
                     preview_sender_jid: String::new(),
@@ -1681,7 +1827,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             changed(ctx, user_id);
             let quoted = quoted.map(|q| json!({ "id": q.message_id, "sender": if q.from_me { a.jid.clone() } else { q.sender.clone() }, "text": q.text })).unwrap_or(Value::Null);
             Ok(
-                json!({ "accountId": a.id, "platform": a.platform, "chat": t.jid, "message": expose_message(&created, None, Vec::new()), "quoted": quoted }),
+                json!({ "accountId": a.id, "platform": a.platform, "chat": t.jid, "message": expose_message(ctx, &created, Vec::new()), "files": files_to_send(&files_of(ctx, &created.id)), "quoted": quoted }),
             )
         }
         "sendResult" => {
@@ -1706,7 +1852,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                     .id()
                     .find(format!("{}/{real_id}", t.id))
             {
-                return Ok(expose_message(&sent, None, Vec::new()));
+                return Ok(expose_message(ctx, &sent, Vec::new()));
             }
             let Some(r) = pending else {
                 return fail("notFound");
@@ -1714,7 +1860,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             let ok = p.get("ok") == Some(&json!(true));
             let status = if ok { "sent" } else { "failed" };
             if r.status != "pending" {
-                return Ok(expose_message(&r, None, Vec::new()));
+                return Ok(expose_message(ctx, &r, Vec::new()));
             }
             let mut next = ChatMessage {
                 status: status.into(),
@@ -1728,6 +1874,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                     thread_key: thread_key(&t.id, r.at, &real_id),
                     ..next
                 };
+                move_files(ctx, &r.id, &next.id);
                 if let Some(existing) = ctx.db.chat_messages().id().find(next.id.clone()) {
                     let a = account(Some(&json!(t.account_id)))?;
                     ctx.db.chat_accounts().id().update(ChatAccount {
@@ -1735,7 +1882,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                         ..a
                     });
                     changed(ctx, user_id);
-                    return Ok(expose_message(&existing, None, Vec::new()));
+                    return Ok(expose_message(ctx, &existing, Vec::new()));
                 }
                 ctx.db.chat_messages().insert(next.clone());
             } else {
@@ -1748,7 +1895,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 });
             }
             changed(ctx, user_id);
-            Ok(expose_message(&next, None, Vec::new()))
+            Ok(expose_message(ctx, &next, Vec::new()))
         }
         "retry" => {
             keys(p, &["threadId", "messageId"])?;
@@ -1758,9 +1905,13 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 t.id,
                 message_id(p.get("messageId"))?
             ));
-            let Some(r) = r.filter(|r| r.from_me && r.status == "failed") else {
+            let Some(r) = r.filter(|r| r.from_me && (r.status == "failed" || lost(ctx, r))) else {
                 return fail("conflict");
             };
+            let files = files_of(ctx, &r.id);
+            if files.iter().any(|f| f.state != "stored") {
+                return fail("conflict");
+            }
             let next = ChatMessage {
                 status: "pending".into(),
                 ..r
@@ -1773,13 +1924,17 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 json!({ "id": next.quoted_id, "sender": "", "text": next.quoted_text })
             };
             Ok(
-                json!({ "accountId": t.account_id, "platform": account(Some(&json!(t.account_id)))?.platform, "chat": t.jid, "message": expose_message(&next, None, Vec::new()), "quoted": quoted }),
+                json!({ "accountId": t.account_id, "platform": account(Some(&json!(t.account_id)))?.platform, "chat": t.jid, "message": expose_message(ctx, &next, Vec::new()), "files": files_to_send(&files), "quoted": quoted }),
             )
         }
         "media" => {
             // What the runtime needs to serve, fetch or save one attachment.
-            keys(p, &["threadId", "messageId"])?;
+            keys(p, &["threadId", "messageId", "index"])?;
             let t = thread(p.get("threadId"))?;
+            let index = match p.get("index") {
+                None => 0,
+                v => num(v)?.clamp(0.0, FILES as f64) as usize,
+            };
             let r = ctx.db.chat_messages().id().find(format!(
                 "{}/{}",
                 t.id,
@@ -1788,7 +1943,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             let media = r
                 .as_ref()
                 .filter(|r| !r.deleted)
-                .and_then(|r| ctx.db.chat_media().id().find(r.id.clone()));
+                .and_then(|r| ctx.db.chat_media().id().find(file_row(&r.id, index)));
             let (Some(r), Some(media)) = (r, media) else {
                 return fail("notFound");
             };
@@ -1878,9 +2033,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             keys(p, &["threadId", "messageId"])?;
             let t = thread(p.get("threadId"))?;
             let r = message(&t, p.get("messageId"))?;
-            if let Some(media) = ctx.db.chat_media().id().find(r.id.clone()) {
-                drop_media(ctx, &media);
-            }
+            drop_files(ctx, &r.id);
             for x in ctx
                 .db
                 .chat_reactions()
@@ -1896,10 +2049,8 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                     Some(latest) => ChatThread {
                         preview: if latest.deleted {
                             String::new()
-                        } else if latest.text.is_empty() {
-                            latest.file_name.clone()
                         } else {
-                            latest.text.clone()
+                            preview_of(&latest.kind, &latest.text, &latest.file_name)
                         },
                         preview_kind: if latest.deleted {
                             "deleted".into()
@@ -1993,11 +2144,11 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 if scanned > 20000 {
                     break;
                 }
-                if media.len() < 60
-                    && let Some(m) = ctx.db.chat_media().id().find(r.id.clone())
-                    && !r.deleted
-                {
-                    media.push(json!({ "messageId": r.message_id, "kind": m.kind, "mime": m.mime, "state": m.state, "fileName": m.file_name, "size": m.size, "at": m.at }));
+                if media.len() >= 60 || r.deleted {
+                    continue;
+                }
+                for (i, m) in files_of(ctx, &r.id).into_iter().enumerate() {
+                    media.push(json!({ "messageId": r.message_id, "index": i, "kind": m.kind, "mime": m.mime, "state": m.state, "fileName": m.file_name, "size": m.size, "at": m.at }));
                 }
             }
             let server = if t.server_id.is_empty() {
@@ -2125,9 +2276,10 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 t.id,
                 message_id(p.get("messageId"))?
             ));
-            let Some(r) = r.filter(|r| r.from_me && r.status == "failed") else {
+            let Some(r) = r.filter(|r| r.from_me && (r.status == "failed" || lost(ctx, r))) else {
                 return fail("conflict");
             };
+            drop_files(ctx, &r.id);
             ctx.db.chat_messages().id().delete(r.id);
             changed(ctx, user_id);
             Ok(json!({ "ok": true }))
@@ -2323,6 +2475,13 @@ pub fn chat_worker(ctx: &ReducerContext, operation: &str, p: &Doc) -> Res<Value>
             ctx.db.chat_accounts().id().update(next);
             changed(ctx, &a.owner_id);
             Ok(json!({ "ok": true, "ownerId": a.owner_id }))
+        }
+        "sendResult" => {
+            // How sending went, recorded for the owner whether or not they are still signed in.
+            let a = account(p.get("accountId"))?;
+            let mut rest = p.clone();
+            rest.remove("accountId");
+            chat_operation(ctx, &a.owner_id, operation, &rest)
         }
         "mediaStored" => {
             keys(p, &["accountId", "id", "blobId", "size"])?;
@@ -2773,6 +2932,7 @@ fn discord_message(value: &Value) -> Res<MessageInput> {
             "quotedText",
             "status",
             "media",
+            "more",
             "nonce",
             "mention",
             "reactions",
@@ -2833,6 +2993,7 @@ fn discord_message(value: &Value) -> Res<MessageInput> {
         quoted_text: optional(m.get("quotedText"), 2000)?,
         status: String::new(),
         media: valid_media(m.get("media"))?,
+        more: more_files(m.get("more"))?,
         nonce: empty_or("nonce", &message_id)?,
         mention: m.get("mention") == Some(&json!(true)),
         reactions,
@@ -2850,9 +3011,7 @@ fn delete_thread(ctx: &ReducerContext, t: &ChatThread) -> u32 {
         .filter(crate::bounds(&range))
         .collect::<Vec<_>>()
     {
-        if let Some(media) = ctx.db.chat_media().id().find(m.id.clone()) {
-            drop_media(ctx, &media);
-        }
+        drop_files(ctx, &m.id);
         for r in ctx
             .db
             .chat_reactions()
@@ -3132,6 +3291,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                 }
                 let id = format!("{}/{}", t.id, m.id);
                 // Our own message coming back under its real ID replaces the pending copy stored under the nonce.
+                let mut replaced = None;
                 if m.from_me
                     && !m.nonce.is_empty()
                     && m.nonce != m.id
@@ -3141,8 +3301,9 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                         .id()
                         .find(format!("{}/{}", t.id, m.nonce))
                 {
-                    ctx.db.chat_messages().id().delete(pending.id);
+                    ctx.db.chat_messages().id().delete(pending.id.clone());
                     stored -= 1;
+                    replaced = Some(pending.id);
                 }
                 if let Some(old) = ctx.db.chat_messages().id().find(id.clone()) {
                     // Fetched again: reaction counts may have changed meanwhile.
@@ -3150,6 +3311,9 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                         && !old.deleted
                     {
                         replace_reactions(ctx, &account.id, &old.id, list, m.at);
+                    }
+                    if let Some(pending) = &replaced {
+                        move_files(ctx, pending, &old.id);
                     }
                     continue;
                 }
@@ -3171,14 +3335,12 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                 if let Some(list) = m.reactions.as_ref().filter(|l| !l.is_empty()) {
                     replace_reactions(ctx, &account.id, &id, list, m.at);
                 }
-                if let Some(media) = &m.media {
-                    insert_media(ctx, account, &id, m, media);
-                    if live
-                        && ["image", "sticker", "voice"].contains(&m.kind.as_str())
-                        && media.size <= AUTO_DOWNLOAD
-                    {
-                        download.push(id.clone());
-                    }
+                insert_media(ctx, account, &id, m);
+                if let Some(pending) = &replaced {
+                    move_files(ctx, pending, &id);
+                }
+                if live {
+                    download.extend(wanted_now(ctx, &id));
                 }
                 let current = ctx
                     .db
@@ -3190,11 +3352,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                 if m.at >= current.at {
                     next.at = m.at;
                     next.list_key = list_key(&account.id, m.at, &current.jid);
-                    next.preview = if m.text.is_empty() {
-                        m.file_name.clone()
-                    } else {
-                        m.text.clone()
-                    };
+                    next.preview = preview_of(&m.kind, &m.text, &m.file_name);
                     next.preview_kind = m.kind.clone();
                     next.preview_from_me = m.from_me;
                     next.preview_sender = if current.kind != "direct" && !m.from_me {

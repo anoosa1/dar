@@ -20,6 +20,7 @@ use crate::db::Database;
 use crate::error::{AppError, Result};
 
 use super::bridge::Bridge;
+use super::outgoing::{FILE_LIMIT, Upload, Uploads, Work, describe};
 use super::{CHAT_READ_OPERATIONS, local_name};
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +58,7 @@ struct MediaInner {
     downloads: PathBuf,
     blobs: Blobs,
     bridge: Bridge,
+    uploads: Uploads,
     state: Mutex<MediaState>,
 }
 
@@ -99,6 +101,12 @@ impl ChatMedia {
                 .is_some_and(|n| n.ends_with(".part"))
             {
                 let _ = tokio::fs::remove_file(entry.path()).await;
+            } else if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".out"))
+            {
+                let _ = tokio::fs::remove_dir_all(entry.path()).await;
             }
         }
         Ok(Self {
@@ -107,6 +115,7 @@ impl ChatMedia {
                 downloads,
                 blobs,
                 bridge,
+                uploads: Uploads::default(),
                 state: Mutex::new(MediaState {
                     running: HashMap::new(),
                     queue: VecDeque::new(),
@@ -115,6 +124,92 @@ impl ChatMedia {
                 }),
             }),
         })
+    }
+
+    /// Takes a file for a later message. `wish` is "voice", "sticker" or "file" (sent as it is).
+    pub async fn upload(
+        &self,
+        session_id: &str,
+        name: &str,
+        mime: &str,
+        wish: &str,
+        size: u64,
+        body: axum::body::Body,
+    ) -> Result<Value> {
+        // Only for someone who may use Chat.
+        self.call(session_id, "access", json!({})).await?;
+        if size == 0 || size > FILE_LIMIT {
+            return Err(AppError::with(
+                "uploadTooLarge",
+                413,
+                "Files in a chat can be up to 2 GB, and not empty.",
+            ));
+        }
+        let blobs = &self.inner.blobs;
+        let blob_id = blobs.receive(body.into_data_stream(), size).await?;
+        let upload = describe(blobs, session_id, blob_id, size, mime, name, wish).await?;
+        self.keep(upload)
+    }
+
+    /// Takes a file that is already in Dar's Files.
+    pub async fn upload_from_files(
+        &self,
+        session_id: &str,
+        file_id: &str,
+        wish: &str,
+    ) -> Result<Value> {
+        self.call(session_id, "access", json!({})).await?;
+        let entry: BlobFile = serde_json::from_value(
+            self.inner
+                .db
+                .read("service_download", json!([session_id, file_id, ""]))
+                .await?,
+        )
+        .map_err(|_| AppError::not_found())?;
+        let size = entry.size as u64;
+        if entry.locked || size == 0 || size > FILE_LIMIT {
+            return Err(AppError::with(
+                "invalidInput",
+                400,
+                "This file can't be sent in a chat.",
+            ));
+        }
+        let blobs = &self.inner.blobs;
+        let blob_id = blobs.touch(&entry.blob_id, size).await?;
+        let upload = describe(
+            blobs,
+            session_id,
+            blob_id,
+            size,
+            &entry.media_type,
+            &entry.name,
+            wish,
+        )
+        .await?;
+        self.keep(upload)
+    }
+
+    fn keep(&self, upload: Upload) -> Result<Value> {
+        let mut shown = upload.file();
+        if let Some(o) = shown.as_object_mut() {
+            o.remove("blobId");
+        }
+        shown["uploadId"] = json!(self.inner.uploads.add(upload)?);
+        Ok(shown)
+    }
+
+    pub fn uploads(&self) -> &Uploads {
+        &self.inner.uploads
+    }
+
+    /// The files of a message, ready for the bridge while the returned folder is kept.
+    pub async fn stage(&self, platform: &str, files: &[Value]) -> Result<(Work, Vec<Value>)> {
+        let work = Work::new(&self.inner.downloads)?;
+        let mut ready = Vec::with_capacity(files.len());
+        for (n, file) in files.iter().enumerate() {
+            ready.push(work.file(&self.inner.blobs, platform, file, n).await?);
+        }
+        Ok((work, ready))
     }
 
     async fn worker(&self, operation: &str, value: Value) -> Result<Value> {
@@ -273,16 +368,17 @@ impl ChatMedia {
         }
     }
 
-    async fn ready(&self, session_id: &str, thread_id: &str, message_id: &str) -> Result<MediaRow> {
-        let mut row: MediaRow = serde_json::from_value(
-            self.call(
-                session_id,
-                "media",
-                json!({ "threadId": thread_id, "messageId": message_id }),
-            )
-            .await?,
-        )
-        .map_err(|_| AppError::internal())?;
+    async fn ready(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        message_id: &str,
+        index: usize,
+    ) -> Result<MediaRow> {
+        let which = json!({ "threadId": thread_id, "messageId": message_id, "index": index });
+        let mut row: MediaRow =
+            serde_json::from_value(self.call(session_id, "media", which.clone()).await?)
+                .map_err(|_| AppError::internal())?;
         if row.state == "stored" {
             return Ok(row);
         }
@@ -307,15 +403,8 @@ impl ChatMedia {
             let (status, msg) = state_error("failed").expect("failed error");
             return Err(AppError::with("failed", status, msg));
         }
-        row = serde_json::from_value(
-            self.call(
-                session_id,
-                "media",
-                json!({ "threadId": thread_id, "messageId": message_id }),
-            )
-            .await?,
-        )
-        .map_err(|_| AppError::internal())?;
+        row = serde_json::from_value(self.call(session_id, "media", which).await?)
+            .map_err(|_| AppError::internal())?;
         if row.state != "stored" {
             let (status, msg) = state_error("failed").expect("failed error");
             return Err(AppError::with("failed", status, msg));
@@ -382,9 +471,10 @@ impl ChatMedia {
         session_id: &str,
         thread_id: &str,
         message_id: &str,
+        index: usize,
         attachment: bool,
     ) -> Result<Response> {
-        let row = self.ready(session_id, thread_id, message_id).await?;
+        let row = self.ready(session_id, thread_id, message_id, index).await?;
         let entry = BlobFile {
             id: row.id,
             name: local_name(&row.kind, &row.mime, &row.file_name, row.at, &row.platform),
@@ -406,9 +496,10 @@ impl ChatMedia {
         session_id: &str,
         thread_id: &str,
         message_id: &str,
+        index: usize,
         folder_id: &str,
     ) -> Result<Value> {
-        let row = self.ready(session_id, thread_id, message_id).await?;
+        let row = self.ready(session_id, thread_id, message_id, index).await?;
         let name = local_name(&row.kind, &row.mime, &row.file_name, row.at, &row.platform);
         let (stem, extension) = match name.rfind('.') {
             Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),

@@ -625,6 +625,34 @@ button.chat-quote:focus-visible {
   height: auto;
 }
 
+.chat-photo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 3px;
+  width: min(300px, 100%);
+  margin: 0 0 3px;
+  overflow: hidden;
+  border-radius: 14px;
+}
+
+.chat-photo.is-tile {
+  width: 100%;
+  margin: 0;
+  aspect-ratio: 1;
+  border-radius: 4px;
+}
+
+.chat-photo.is-tile:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+  aspect-ratio: 2;
+}
+
+.chat-photo.is-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
 .chat-photo.is-sticker {
   background: none;
   cursor: default;
@@ -1103,6 +1131,124 @@ button.chat-quote:focus-visible {
   font-weight: 650;
 }
 
+/* Files waiting to be sent, and recording a voice message. */
+.chat-outbox {
+  display: flex;
+  gap: 8px;
+  margin: 0 0 6px;
+  padding: 2px;
+  overflow-x: auto;
+  list-style: none;
+}
+
+.chat-outbox li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  width: 220px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--raised);
+}
+
+.chat-outbox li.is-failed {
+  border-color: var(--danger);
+}
+
+.chat-outbox li.is-failed small {
+  color: var(--danger);
+  white-space: normal;
+}
+
+.chat-outbox img {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 9px;
+  object-fit: cover;
+}
+
+.chat-outbox progress {
+  width: 100%;
+  height: 4px;
+  margin-top: 4px;
+  accent-color: var(--accent);
+}
+
+.chat-outbox .icon-button {
+  flex: none;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: var(--muted);
+}
+
+.chat-attach .ui-menu-trigger {
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  margin-bottom: 1px;
+  border-radius: 50%;
+  color: var(--muted);
+}
+
+.chat-attach .ui-menu-trigger:is(:hover, [aria-expanded=true]) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.chat-compose-box[hidden],
+.chat-send[hidden] {
+  display: none;
+}
+
+.chat-recording {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-height: 36px;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-recording i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--danger);
+  animation: chat-recording 1.4s ease-in-out infinite;
+}
+
+@keyframes chat-recording {
+  50% { opacity: .25; }
+}
+
+.chat-drop {
+  position: absolute;
+  inset: 8px;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  pointer-events: none;
+}
+
+.chat-drop span {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+}
+
 .chat-send {
   display: grid;
   place-items: center;
@@ -1192,7 +1338,7 @@ button.chat-quote:focus-visible {
   width: 100%;
 }
 
-.chat-conversation.is-flat .chat-photo {
+.chat-conversation.is-flat .chat-photo:not(.is-tile) {
   margin-top: 4px;
 }
 
@@ -1320,6 +1466,10 @@ button.chat-quote:focus-visible {
   .chat-message-menu,
   .vn-bar {
     transition: none;
+  }
+
+  .chat-recording i {
+    animation: none;
   }
 }
 

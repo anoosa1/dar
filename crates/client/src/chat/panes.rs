@@ -11,9 +11,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::model::{
-    BASE, CHAT_LIMITS_NAME, ChatAccount, ChatAvatar, ChatFriend, ChatLinkState, ChatMessage,
-    ChatThread, local_name, narrow, now, phone_of, platform_name, qr_matrix, qr_path,
-    search_params, window_clipboard_write,
+    BASE, CHAT_LIMITS_NAME, ChatAccount, ChatAvatar, ChatFile, ChatFriend, ChatLinkState,
+    ChatThread, narrow, now, phone_of, platform_name, qr_matrix, qr_path, search_params,
+    window_clipboard_write,
 };
 use crate::api::{self, BrowserSession, Req, format_bytes};
 use crate::files::picker::{FolderPicker, Selection};
@@ -27,24 +27,15 @@ use crate::ui::{EditorPane, Select, unique_id};
 pub fn SaveMediaPane(
     session: BrowserSession,
     thread_id: String,
-    message: ChatMessage,
-    platform: String,
+    file: ChatFile,
     on_close: Callback<()>,
     on_saved: Callback<String>,
 ) -> impl IntoView {
     let folder: RwSignal<Option<Selection>> = RwSignal::new(None);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(String::new());
-    let media = message.media.clone().unwrap_or_default();
-    let name = local_name(
-        &message.kind,
-        &media.mime,
-        &message.file_name,
-        message.at,
-        &platform,
-    );
     let csrf = StoredValue::new(session.csrf_token.clone());
-    let request = StoredValue::new((thread_id, message.message_id.clone()));
+    let request = StoredValue::new((thread_id, file.message_id, file.index));
     let save = move |event: web_sys::SubmitEvent| {
         event.prevent_default();
         let Some(target) = folder.get_untracked() else {
@@ -52,7 +43,7 @@ pub fn SaveMediaPane(
         };
         busy.set(true);
         error.set(String::new());
-        let (thread_id, message_id) = request.get_value();
+        let (thread_id, message_id, index) = request.get_value();
         let csrf = csrf.get_value();
         spawn_local(async move {
             #[derive(Deserialize)]
@@ -62,7 +53,7 @@ pub fn SaveMediaPane(
             match api::send::<Saved>(
                 &format!("{BASE}/save"),
                 "POST",
-                Some(json!({ "threadId": thread_id, "messageId": message_id, "folderId": target.id })),
+                Some(json!({ "threadId": thread_id, "messageId": message_id, "index": index, "folderId": target.id })),
                 &csrf,
             )
             .await
@@ -77,9 +68,9 @@ pub fn SaveMediaPane(
             }
         });
     };
-    let name = StoredValue::new(name);
-    let mime = StoredValue::new(media.mime.clone());
-    let size = media.size;
+    let name = StoredValue::new(file.name);
+    let mime = StoredValue::new(file.mime);
+    let size = file.size;
     view! {
         <EditorPane title="Save to Files" on_close=on_close>
             <form class="chat-link" on:submit=save>

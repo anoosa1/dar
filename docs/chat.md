@@ -62,6 +62,16 @@ data is kept and every account disconnects.
   active types only download. Expired media is requested from the phone again. Saving to Files uses
   the shared folder picker (a taken name gets a number). Deleting a message for everyone removes its
   attachment.
+- **Sending files:** Attach takes photos and videos, any file, or one from Dar's Files; dropping on
+  the chat and pasting work too. Each file uploads at once into the blob store
+  (`POST /api/v1/chat/uploads`, or `/uploads/fromFiles`) and `/send` names the uploads, so the
+  message is stored with its files before anything goes out; Retry sends the same ones. An upload
+  belongs to the session that made it and is forgotten after six hours. WhatsApp gets one file per
+  message, the text under the first: photos as JPEG up to 4096 pixels without their metadata, GIFs as
+  looping MP4, and what its apps cannot play as a document (`runtime/src/chat/outgoing.rs`). “File”
+  sends a photo as it is. Up to 10 files at a time, 2 GB each.
+- **Voice messages:** with nothing written, the send button records. The browser's recording becomes
+  Opus in Ogg with its waveform, as both platforms expect.
 - **Dar contacts:** a chat whose number is in any address book you can read (owned or
   shared) takes the contact's name, in the list, the conversation, group senders and
   group members. Numbers saved without a country code (a trunk 0, or a short number) take
@@ -87,8 +97,8 @@ data is kept and every account disconnects.
   view (roles and overwrites computed in the bridge) are kept; channels and servers it
   loses go with their messages. Unread channels are bold; mentions show as counts; muted
   ones are dimmed. A channel takes the list sheet's place.
-- **Messages:** flat rows with replies, attachments (the first in the message; others are
-  named), stickers, mentions shown as names, reactions as counts (several per person,
+- **Messages:** flat rows with replies, up to ten attachments (several photos make a grid; sent
+  files stay together in one message), stickers, mentions shown as names, reactions as counts (several per person,
   each toggled), edits without a time limit and deletions. Sent messages are stored first
   under a nonce that Discord recognises when the message is sent again; the copy moves to
   Discord's ID whichever of the answer and the gateway arrives first. Opening a channel
@@ -137,7 +147,9 @@ data is kept and every account disconnects.
 - **Data:** `module/src/chat.ts` keeps accounts, chats and messages in private tables
   with newest-first range keys. Attachments are `chat_media` rows; their blob IDs keep the blobs
   through maintenance and put them in backups. The bridge keeps each attachment's download
-  keys in its encrypted store and decrypts into `<root>/chat-downloads`. Incoming messages are stored before whatsmeow
+  keys in its encrypted store and decrypts into `<root>/chat-downloads`. The first file of a message
+  has the message's ID, the next ones `#1`, `#2` and so on. Files to send are prepared in
+  `chat-downloads/<uuid>.out`, the only place the bridge reads them from, and removed afterwards. Incoming messages are stored before whatsmeow
   acknowledges them, so a failed write means WhatsApp delivers again.
 - **Privacy:** WhatsApp is end-to-end encrypted, but Dar is a linked device, so the
   server stores messages decrypted, like the rest of Dar's data. Account deletion

@@ -32,6 +32,8 @@ mod calendar_subscriptions;
 mod chat;
 mod chat_browser;
 mod chat_discord;
+mod chat_files;
+mod chat_files_browser;
 mod claude;
 mod codex;
 mod contacts_layout_browser;
@@ -111,8 +113,10 @@ pub const SUITES: &[Suite] = &[
     desktop::SUITE,
     chat::SUITE,
     chat_discord::SUITE,
+    chat_files::SUITE,
     shared_ui_browser::SUITE,
     chat_browser::SUITE,
+    chat_files_browser::SUITE,
     production_proxy::SUITE,
     pim_browser::SUITE,
     agent::SUITE,
