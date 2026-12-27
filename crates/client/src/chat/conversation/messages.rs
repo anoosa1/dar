@@ -4,10 +4,11 @@ use leptos::prelude::*;
 
 use super::super::{
     CHAT_QUICK_REACTIONS, ChatAvatar, ChatFile, ChatMedia, ChatMessage, ChatPrefs, LightboxItem,
-    Ticks, clock, emoji_label, fit, iso, kind_icon, kind_label, media_url, now, phone_of,
-    platform_name,
+    Ticks, clock, custom_emoji, emoji_label, fit, iso, kind_icon, kind_label, media_url, now,
+    phone_of, platform_name,
 };
-use super::format::render_message_text;
+use super::cards::{CardView, Of, PeopleView, PlaceView, PollView, only_names_picture};
+use super::format::{CustomEmoji, Style, render_message_text};
 use super::voice_note::VoiceNotePlayer;
 use crate::api::format_bytes;
 use crate::dates::{local_date_time, local_time};
@@ -18,6 +19,36 @@ use crate::ui::{ActionMenu, MenuAction};
 
 /// WhatsApp lets senders edit a message for a short while after sending it.
 const EDIT_WINDOW: f64 = 15.0 * 60_000.0;
+
+/// How long WhatsApp keeps a pin.
+const PIN_CHOICES: [(&str, u32); 3] = [
+    ("For 24 hours", 86_400),
+    ("For 7 days", 604_800),
+    ("For 30 days", 2_592_000),
+];
+
+/// What someone does with a message.
+#[derive(Clone, Debug)]
+pub(super) enum Act {
+    Reply,
+    Copy,
+    /// An emoji, and whether it is taken away again.
+    React(String, bool),
+    /// Choose any emoji to react with.
+    ReactMore,
+    Forward,
+    Star(bool),
+    /// For how many seconds; none takes the pin away.
+    Pin(Option<u32>),
+    Vote(Vec<String>),
+    /// Opens a chat with a number from a contact.
+    Message(String),
+    Edit,
+    Revoke,
+    DeleteForMe,
+    Retry,
+    Discard,
+}
 
 #[component]
 pub(super) fn Bubble(
@@ -31,14 +62,7 @@ pub(super) fn Bubble(
     found_id: RwSignal<String>,
     flash_id: RwSignal<String>,
     on_save: Callback<ChatFile>,
-    on_reply: Callback<()>,
-    on_copy: Callback<()>,
-    on_react: Callback<(String, bool)>,
-    on_edit: Callback<()>,
-    on_revoke: Callback<()>,
-    on_delete_for_me: Callback<()>,
-    on_retry: Callback<()>,
-    on_discard: Callback<()>,
+    on_act: Callback<Act>,
     on_jump_quote: Callback<String>,
     on_open_lightbox: Callback<LightboxItem>,
 ) -> impl IntoView {
@@ -70,38 +94,40 @@ pub(super) fn Bubble(
     // WhatsApp keeps one reaction per person; Discord allows several, each toggled on its own.
     let reactions = StoredValue::new(m.reactions.clone());
     let mine_sv = StoredValue::new(mine.clone());
+    let act = move |what: Act| {
+        on_act.try_run(what);
+    };
+    let details = m.details.clone();
+    let (starred, pinned) = (m.starred, m.pinned);
+    let passable = live
+        && m.kind != "unsupported"
+        && (!m.text.is_empty() || !m.files.is_empty() || !details.cards.is_empty());
+    let editable = m.from_me
+        && details.forwarded == 0
+        && matches!(m.kind.as_str(), "text" | "image" | "video" | "document");
     let actions = {
-        let (files, mine, deleted, text, from_me, kind, at) = (
-            files,
-            mine,
-            m.deleted,
-            m.text.clone(),
-            m.from_me,
-            m.kind.clone(),
-            m.at,
-        );
+        let (files, mine, deleted, text, from_me, at) =
+            (files, mine, m.deleted, m.text.clone(), m.from_me, m.at);
         move || -> Vec<MenuAction> {
             if deleted {
                 return vec![
                     MenuAction::new("Delete from Dar\u{2026}", "trash")
                         .danger()
-                        .run(move || {
-                            on_delete_for_me.try_run(());
-                        }),
+                        .run(move || act(Act::DeleteForMe)),
                 ];
             }
             let mut actions = Vec::new();
             if can_change && live {
-                let react_items: Vec<MenuAction> = if discord {
+                let mut react_items: Vec<MenuAction> = if discord {
                     CHAT_QUICK_REACTIONS
                         .iter()
                         .map(|emoji| {
                             let emoji = (*emoji).to_owned();
                             let on = reactions
                                 .with_value(|r| r.iter().any(|r| r.emoji == emoji && r.mine));
-                            MenuAction::plain(emoji.clone()).current(on).run(move || {
-                                on_react.try_run((emoji.clone(), on));
-                            })
+                            MenuAction::plain(emoji.clone())
+                                .current(on)
+                                .run(move || act(Act::React(emoji.clone(), on)))
                         })
                         .collect()
                 } else {
@@ -113,45 +139,62 @@ pub(super) fn Bubble(
                             MenuAction::plain(emoji.clone())
                                 .current(is_mine)
                                 .run(move || {
-                                    on_react.try_run((
-                                        if is_mine {
-                                            String::new()
-                                        } else {
-                                            emoji.clone()
-                                        },
-                                        false,
-                                    ));
+                                    let emoji = if is_mine {
+                                        String::new()
+                                    } else {
+                                        emoji.clone()
+                                    };
+                                    act(Act::React(emoji, false));
                                 })
                         })
                         .collect();
                     if !mine.is_empty() {
-                        items.push(MenuAction::new("Remove reaction", "close").separator().run(
-                            move || {
-                                on_react.try_run((String::new(), false));
-                            },
-                        ));
+                        items.push(
+                            MenuAction::new("Remove reaction", "close")
+                                .separator()
+                                .run(move || act(Act::React(String::new(), false))),
+                        );
                     }
                     items
                 };
+                react_items.push(
+                    MenuAction::new("More\u{2026}", "smile")
+                        .separator()
+                        .run(move || act(Act::ReactMore)),
+                );
                 actions.push(MenuAction::new("React", "star").items(react_items));
-                actions.push(MenuAction::new("Reply", "reply").run(move || {
-                    on_reply.try_run(());
-                }));
+                actions.push(MenuAction::new("Reply", "reply").run(move || act(Act::Reply)));
+            }
+            if passable {
+                actions.push(
+                    MenuAction::new("Forward\u{2026}", "forward").run(move || act(Act::Forward)),
+                );
             }
             if !text.is_empty() {
-                actions.push(MenuAction::new("Copy text", "copy").run(move || {
-                    on_copy.try_run(());
-                }));
+                actions.push(MenuAction::new("Copy text", "copy").run(move || act(Act::Copy)));
             }
-            if can_change
-                && live
-                && from_me
-                && kind == "text"
-                && (discord || now() - at < EDIT_WINDOW)
-            {
-                actions.push(MenuAction::new("Edit", "pencil").run(move || {
-                    on_edit.try_run(());
-                }));
+            if can_change && live && editable && (discord || now() - at < EDIT_WINDOW) {
+                actions.push(MenuAction::new("Edit", "pencil").run(move || act(Act::Edit)));
+            }
+            if can_change && live {
+                actions.push(
+                    MenuAction::new(if starred { "Unstar" } else { "Star" }, "star")
+                        .run(move || act(Act::Star(!starred))),
+                );
+                actions.push(if pinned {
+                    MenuAction::new("Unpin", "pin").run(move || act(Act::Pin(None)))
+                } else if discord {
+                    MenuAction::new("Pin", "pin").run(move || act(Act::Pin(Some(604_800))))
+                } else {
+                    MenuAction::new("Pin", "pin").items(
+                        PIN_CHOICES
+                            .into_iter()
+                            .map(|(label, seconds)| {
+                                MenuAction::plain(label).run(move || act(Act::Pin(Some(seconds))))
+                            })
+                            .collect(),
+                    )
+                });
             }
             let download =
                 |label: &str, url: &str| MenuAction::new(label, "download").href(url).download();
@@ -186,18 +229,14 @@ pub(super) fn Bubble(
                     MenuAction::new("Delete for everyone\u{2026}", "trash")
                         .danger()
                         .separator()
-                        .run(move || {
-                            on_revoke.try_run(());
-                        }),
+                        .run(move || act(Act::Revoke)),
                 );
             }
             let mut delete = MenuAction::new("Delete from Dar\u{2026}", "trash").danger();
             if !revoke {
                 delete = delete.separator();
             }
-            actions.push(delete.run(move || {
-                on_delete_for_me.try_run(());
-            }));
+            actions.push(delete.run(move || act(Act::DeleteForMe)));
             actions
         }
     };
@@ -257,17 +296,22 @@ pub(super) fn Bubble(
                         format!("{names}{}", if others { " and others" } else { "" })
                     };
                     let shown = emoji_label(&r.emoji);
+                    let custom = custom_emoji(&r.emoji);
+                    let (name, reacted) = (shown.clone(), move || match &custom {
+                        Some(emoji) => view! { <CustomEmoji emoji=emoji.clone()/> }.into_any(),
+                        None => shown.clone().into_any(),
+                    });
                     let count = r.count;
                     let class = if r.mine { "is-mine" } else { "" };
                     if can_change && live {
                         let (emoji, is_mine) = (r.emoji.clone(), r.mine);
                         let aria = format!(
-                            "{shown} {count}{}. {}",
+                            "{name} {count}{}. {}",
                             if who.is_empty() { String::new() } else { format!(", {who}") },
                             if is_mine {
                                 "Remove your reaction".to_owned()
                             } else {
-                                format!("React with {shown}")
+                                format!("React with {name}")
                             }
                         );
                         view! {
@@ -279,19 +323,19 @@ pub(super) fn Bubble(
                                 aria-label=aria
                                 on:click=move |_| {
                                     if discord {
-                                        on_react.try_run((emoji.clone(), is_mine));
+                                        act(Act::React(emoji.clone(), is_mine));
                                     } else {
-                                        on_react.try_run((if is_mine { String::new() } else { emoji.clone() }, false));
+                                        act(Act::React(if is_mine { String::new() } else { emoji.clone() }, false));
                                     }
                                 }
                             >
-                                {shown.clone()}{(count > 1).then(|| view! { <small>{count}</small> })}
+                                {reacted()}{(count > 1).then(|| view! { <small>{count}</small> })}
                             </button>
                         }.into_any()
                     } else {
                         view! {
                             <span class=class title=who>
-                                {shown.clone()}{(count > 1).then(|| view! { <small>{count}</small> })}
+                                {reacted()}{(count > 1).then(|| view! { <small>{count}</small> })}
                             </span>
                         }.into_any()
                     }
@@ -335,6 +379,8 @@ pub(super) fn Bubble(
                 (photos > 1).then(|| view! { <div class="chat-photo-grid">{show(true)}</div> });
             let rest = show(false);
             Some(view! { {grid}{rest} }.into_any())
+        } else if details.poll.is_some() || details.place.is_some() || !details.people.is_empty() {
+            None
         } else if !label.is_empty() {
             let text = if m.kind == "document" && !m.file_name.is_empty() {
                 m.file_name.clone()
@@ -348,24 +394,64 @@ pub(super) fn Bubble(
         } else {
             None
         };
-        let text_view = (!text_for_body.is_empty()).then(move || {
+        let of = Of {
+            thread_id: thread_id.clone(),
+            message_id: m.message_id.clone(),
+            sender: who.clone(),
+            time: time_title.clone(),
+        };
+        // A place and contacts say themselves what their text says.
+        let told = details.place.is_some()
+            || !details.people.is_empty()
+            || only_names_picture(&text_for_body, &details.cards);
+        let refs = details.refs.clone();
+        let place = details.place.clone().map(|place| {
+            view! { <PlaceView of=of.clone() name=text_for_body.clone() place=place/> }
+        });
+        let people = (!details.people.is_empty()).then(|| {
+            let on_message =
+                (can_change && !discord).then(|| Callback::new(move |n| act(Act::Message(n))));
+            view! { <PeopleView people=details.people.clone() on_message=on_message/> }
+        });
+        let text_view = (!told && !text_for_body.is_empty()).then(move || {
             view! {
                 <span class="chat-text">
-                    {move || render_message_text(&text_for_body, prefs.get().format_markdown, discord)}
+                    {move || render_message_text(
+                        &text_for_body,
+                        &Style::new(prefs.get().format_markdown, discord, &refs),
+                    )}
                 </span>
             }
         });
-        view! { {media}{text_view} }.into_any()
+        let poll = details.poll.clone().map(|poll| {
+            view! {
+                <PollView
+                    poll=poll
+                    discord=discord
+                    can_vote=can_change && live
+                    on_vote=Callback::new(move |ids| act(Act::Vote(ids)))
+                />
+            }
+        });
+        let cards = details
+            .cards
+            .iter()
+            .enumerate()
+            .map(|(i, card)| {
+                view! { <CardView of=of.clone() index=i card=card.clone() on_open_lightbox=on_open_lightbox/> }
+            })
+            .collect_view();
+        view! { {media}{place}{people}{text_view}{poll}{cards} }.into_any()
     };
 
     let quick_react = move |emoji: &'static str| {
         if discord {
             let already = reactions.with_value(|r| r.iter().any(|r| r.emoji == emoji && r.mine));
-            on_react.try_run((emoji.to_owned(), already));
+            act(Act::React(emoji.to_owned(), already));
         } else if mine_sv.with_value(|m| m == emoji) {
-            on_react.try_run((String::new(), false));
+            act(Act::React(String::new(), false));
         } else {
-            on_react.try_run((emoji.to_owned(), false));
+            act(Act::React(emoji.to_owned(), false));
         }
     };
     let quick_actions = (!m.deleted && can_change && live).then(|| {
@@ -394,7 +480,7 @@ pub(super) fn Bubble(
                     class="chat-quick-btn"
                     aria-label="Quick reply"
                     title="Reply"
-                    on:click=move |_| { on_reply.try_run(()); }
+                    on:click=move |_| act(Act::Reply)
                 >
                     <Icon name="reply"/>
                 </button>
@@ -417,6 +503,12 @@ pub(super) fn Bubble(
                             })}
                         </span>
                     })}
+                    {(details.forwarded > 0 && !m.deleted).then(|| view! {
+                        <small class="chat-forwarded">
+                            <Icon name="forward"/>
+                            {if details.forwarded > 4 { "Forwarded many times" } else { "Forwarded" }}
+                        </small>
+                    })}
                     {(!m.quoted_id.is_empty()).then(|| {
                         let qid = m.quoted_id.clone();
                         view! {
@@ -431,6 +523,8 @@ pub(super) fn Bubble(
                         <small class="chat-edited">"(edited)"</small>
                     })}
                     <span class="chat-meta">
+                        {(pinned && !m.deleted).then(|| view! { <span class="chat-mark" title="Pinned"><Icon name="pin"/><span class="sr-only">"Pinned"</span></span> })}
+                        {(starred && !m.deleted).then(|| view! { <span class="chat-mark" title="Starred"><Icon name="star"/><span class="sr-only">"Starred"</span></span> })}
                         {(m.edited && !m.deleted && !discord).then_some("edited \u{b7} ")}
                         <time datetime=at_iso.clone() title=time_title>{time_text.clone()}</time>
                         {m.from_me.then(|| view! { <Ticks status=m.status.clone()/> })}
@@ -445,9 +539,10 @@ pub(super) fn Bubble(
             {(m.status == "failed").then(|| view! {
                 <span class="chat-failed">
                     <Icon name="alert"/>"Not sent \u{b7} "
-                    <button type="button" class="text-button" on:click=move |_| { on_retry.try_run(()); }>"Retry"</button>
+                    {(!details.error.is_empty()).then(|| format!("{} \u{b7} ", details.error))}
+                    <button type="button" class="text-button" on:click=move |_| act(Act::Retry)>"Retry"</button>
                     " \u{b7} "
-                    <button type="button" class="text-button" on:click=move |_| { on_discard.try_run(()); }>"Delete"</button>
+                    <button type="button" class="text-button" on:click=move |_| act(Act::Discard)>"Delete"</button>
                 </span>
             })}
         </div>

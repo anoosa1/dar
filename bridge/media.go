@@ -89,6 +89,46 @@ func (a *account) rememberMedia(ctx context.Context, evt *events.Message, out *c
 	}, 0)
 }
 
+// rememberSent keeps the same for a file Dar sent: changing its caption needs it.
+func (a *account) rememberSent(ctx context.Context, chat types.JID, id string, msg *waE2E.Message) {
+	if wrapped := msg.GetDocumentWithCaptionMessage().GetMessage(); wrapped != nil {
+		msg = wrapped
+	}
+	kind, part, _, ok := attachment(msg)
+	if !ok {
+		return
+	}
+	raw, err := proto.Marshal(part)
+	if err == nil {
+		err = putJSON(ctx, a.kv, mediaName(chat.String(), id), storedMedia{
+			Kind: kind, Proto: raw, Chat: chat.String(), Sender: a.client.Store.GetJID().ToNonAD().String(), FromMe: true, IsGroup: chat.Server == types.GroupServer,
+		}, 0)
+	}
+	if err != nil {
+		a.bridge.log.Warnf("A sent file's description for %s was not kept: %v", a.id[:8], err)
+	}
+}
+
+// captioned is the stored file as a message with another caption.
+func (m storedMedia) captioned(caption string, ci *waE2E.ContextInfo) (*waE2E.Message, error) {
+	part, err := m.downloadable()
+	if err != nil {
+		return nil, err
+	}
+	switch part := part.(type) {
+	case *waE2E.ImageMessage:
+		part.Caption, part.ContextInfo = &caption, ci
+		return &waE2E.Message{ImageMessage: part}, nil
+	case *waE2E.VideoMessage:
+		part.Caption, part.ContextInfo = &caption, ci
+		return &waE2E.Message{VideoMessage: part}, nil
+	case *waE2E.DocumentMessage:
+		part.Caption, part.ContextInfo = &caption, ci
+		return &waE2E.Message{DocumentWithCaptionMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{DocumentMessage: part}}}, nil
+	}
+	return nil, fail("invalidInput", "This message has no caption.")
+}
+
 func (m storedMedia) downloadable() (whatsmeow.DownloadableMessage, error) {
 	var part interface {
 		proto.Message

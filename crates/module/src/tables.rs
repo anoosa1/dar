@@ -1254,6 +1254,17 @@ pub struct ChatMessage {
     pub status: String,
     pub edited: bool,
     pub deleted: bool,
+    /// Mentions, link previews, polls and the like as JSON (`chat_details.rs`); empty for most.
+    #[default("")]
+    pub details: String,
+    /// Set while starred: `<account>/<time>/<id>`, newest first.
+    #[index(btree)]
+    #[default("")]
+    pub starred: String,
+    /// The message's `thread_key` while it is pinned in its chat.
+    #[index(btree)]
+    #[default("")]
+    pub pinned: String,
 }
 
 #[table(accessor = chat_media)]

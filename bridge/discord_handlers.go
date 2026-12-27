@@ -175,6 +175,19 @@ type dcChatParams struct {
 	User     string    `json:"user"`
 	Path     string    `json:"path"`
 	Files    []outFile `json:"files"`
+	Kind     string    `json:"kind"`
+	Details  details   `json:"details"`
+	Refs     []ref     `json:"refs"`
+	Query    string    `json:"query"`
+	Mark     string    `json:"mark"`
+	On       bool      `json:"on"`
+	Answers  []string  `json:"answers"`
+	// Sticker is one of a server's stickers; Forward is the message this one passes on.
+	Sticker string `json:"sticker"`
+	Forward struct {
+		Chat string `json:"chat"`
+		ID   string `json:"id"`
+	} `json:"forward"`
 }
 
 // validFileID accepts what fileID makes, for downloads.
@@ -204,14 +217,28 @@ func (b *bridge) dcSend(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(p.Text) == "" && len(p.Files) == 0 || len([]rune(p.Text)) > 4000 || len(p.Files) > filesPerMessage {
+	forward := validSnowflake(p.Forward.ID) && validSnowflake(p.Forward.Chat)
+	bare := len(p.Files) > 0 || validSnowflake(p.Sticker) || forward
+	if strings.TrimSpace(p.Text) == "" && !bare || len([]rune(p.Text)) > 4000 || len(p.Files) > filesPerMessage {
 		return nil, fail("invalidInput", "Discord messages can be up to 4,000 characters and 10 files.")
 	}
-	body := map[string]any{"content": p.Text, "nonce": p.ID, "enforce_nonce": true, "tts": false, "flags": 0}
+	body := map[string]any{"content": marked(p.Text, p.Details.Refs), "nonce": p.ID, "enforce_nonce": true, "tts": false, "flags": 0}
 	if p.QuotedID != "" && validSnowflake(p.QuotedID) {
 		body["message_reference"] = map[string]any{"message_id": p.QuotedID, "channel_id": p.Chat, "fail_if_not_exists": false}
 	}
-	if len(p.Files) > 0 {
+	switch {
+	case forward:
+		body["content"] = ""
+		body["message_reference"] = map[string]any{"type": 1, "message_id": p.Forward.ID, "channel_id": p.Forward.Chat}
+	case validSnowflake(p.Sticker):
+		body["sticker_ids"] = []string{p.Sticker}
+	case p.Kind == "poll":
+		if p.Details.Poll == nil || len(p.Details.Poll.Options) < 1 || len(p.Details.Poll.Options) > 10 {
+			return nil, fail("invalidInput", "A poll on Discord can have up to 10 answers.")
+		}
+		body["content"], body["poll"] = "", p.Details.Poll.discord(p.Text)
+	}
+	if len(p.Files) > 0 && !forward {
 		if body["attachments"], err = a.api.upload(ctx, p.Chat, p.Files); err != nil {
 			return nil, err
 		}
@@ -261,10 +288,11 @@ func (b *bridge) dcEdit(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(p.Text) == "" || len([]rune(p.Text)) > 4000 {
+	caption := p.Kind != "" && p.Kind != "text"
+	if strings.TrimSpace(p.Text) == "" && !caption || len([]rune(p.Text)) > 4000 {
 		return nil, fail("invalidInput", "Discord messages can be up to 4,000 characters.")
 	}
-	return map[string]any{}, a.api.do(ctx, http.MethodPatch, "/channels/"+p.Chat+"/messages/"+p.ID, map[string]any{"content": p.Text}, nil)
+	return map[string]any{}, a.api.do(ctx, http.MethodPatch, "/channels/"+p.Chat+"/messages/"+p.ID, map[string]any{"content": marked(p.Text, p.Refs)}, nil)
 }
 
 func (b *bridge) dcRevoke(ctx context.Context, raw json.RawMessage) (any, error) {

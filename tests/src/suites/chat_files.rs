@@ -118,6 +118,8 @@ pub async fn link(session: &Session, control: &Path, platform: &str) -> Result<S
                 all.iter().any(|a| {
                     a["id"] == json!(id)
                         && a["state"] == json!("connected")
+                        // It is connected a moment before its first chats arrive.
+                        && a["syncedAt"].as_f64().is_some_and(|at| at > 0.0)
                         && a["importing"] != json!(true)
                 })
             })

@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::error::{AppError, Result};
 use crate::http::{Runtime, body_object, json_response, ok};
 
+use super::compose::Draft;
 use super::{CHAT_LIMIT_ACCOUNTS, CHAT_LIMIT_NAME, CHAT_LIMIT_TEXT, ChatRuntime, is_account_id};
 
 const BODY_LIMIT: usize = 512 * 1024;
@@ -64,6 +65,40 @@ fn str_query(value: Option<&String>, max: usize) -> Result<String> {
         return Err(AppError::invalid());
     }
     Ok(s.to_owned())
+}
+
+fn strings(value: Option<&Value>, max: usize, length: usize) -> Result<Vec<String>> {
+    value
+        .and_then(Value::as_array)
+        .filter(|list| list.len() <= max)
+        .ok_or_else(AppError::invalid)?
+        .iter()
+        .map(|item| str_req(Some(item), length))
+        .collect()
+}
+
+fn valid_poll(question: &str, poll: &Value) -> Result<Value> {
+    let answers: Vec<String> = strings(poll.get("options"), 12, 100)?
+        .iter()
+        .map(|a| a.trim().to_owned())
+        .collect();
+    let distinct: std::collections::HashSet<&String> = answers.iter().collect();
+    if question.trim().is_empty()
+        || answers.len() < 2
+        || answers.iter().any(String::is_empty)
+        || distinct.len() != answers.len()
+    {
+        return Err(AppError::with(
+            "invalidInput",
+            400,
+            "A poll needs a question and at least two different answers.",
+        ));
+    }
+    Ok(json!({
+        "options": answers.iter().map(|a| json!({ "text": a })).collect::<Vec<_>>(),
+        "max": if poll["many"] == true { 0 } else { 1 },
+        "hours": poll["hours"].as_u64().unwrap_or(24).clamp(1, 768),
+    }))
 }
 
 /// Which of a message's files; the first when nothing is said.
@@ -236,6 +271,91 @@ async fn dispatch(
             .await?;
         return Ok(Some(json_response(&value, StatusCode::CREATED)));
     }
+    if path == "/picture" && (*method == Method::GET || *method == Method::HEAD) {
+        if query.values().any(|v| v.len() > 4096) {
+            return Err(AppError::invalid());
+        }
+        return Ok(Some(
+            chat.picture(method, headers, session_id, query).await?,
+        ));
+    }
+    if path == "/preview" && *method == Method::GET {
+        let url = str_query(query.get("url"), 2000)?;
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(AppError::invalid());
+        }
+        return Ok(Some(ok(chat.preview(session_id, &url).await?)?));
+    }
+    if matches!(path, "/mentionable" | "/expressions" | "/gifs") && *method == Method::GET {
+        let thread_id = str_query(query.get("threadId"), 300)?;
+        let q = str_query(query.get("q"), 100)?;
+        let value = match path {
+            "/mentionable" => chat.mentionable(session_id, &thread_id, &q).await?,
+            "/expressions" => chat.expressions(session_id, &thread_id).await?,
+            _ => chat.gifs(session_id, &thread_id, &q).await?,
+        };
+        return Ok(Some(ok(value)?));
+    }
+    if path == "/marked" && *method == Method::GET {
+        let mut params = Map::new();
+        for key in ["threadId", "accountId"] {
+            if let Some(id) = query.get(key).filter(|v| !v.is_empty()) {
+                params.insert(key.to_owned(), json!(id));
+                break;
+            }
+        }
+        return Ok(Some(ok(chat
+            .call(session_id, "marked", Value::Object(params))
+            .await?)?));
+    }
+    if path == "/mark" && *method == Method::POST {
+        let v = input(
+            body,
+            headers,
+            &["threadId", "messageId", "mark", "on", "seconds"],
+        )
+        .await?;
+        let mark = str_req(v.get("mark"), 10)?;
+        let on = v
+            .get("on")
+            .and_then(Value::as_bool)
+            .ok_or_else(AppError::invalid)?;
+        // How long WhatsApp keeps a pin: a day, a week or 30 days.
+        let seconds = match v.get("seconds") {
+            None => 604_800,
+            Some(n) => n
+                .as_u64()
+                .filter(|n| [86_400, 604_800, 2_592_000].contains(n))
+                .ok_or_else(AppError::invalid)?,
+        };
+        if !["star", "pin"].contains(&mark.as_str()) {
+            return Err(AppError::invalid());
+        }
+        let thread_id = str_req(v.get("threadId"), 300)?;
+        let message_id = str_req(v.get("messageId"), 128)?;
+        return Ok(Some(ok(chat
+            .mark(session_id, &thread_id, &message_id, &mark, on, seconds)
+            .await?)?));
+    }
+    if path == "/vote" && *method == Method::POST {
+        let v = input(body, headers, &["threadId", "messageId", "ids"]).await?;
+        let thread_id = str_req(v.get("threadId"), 300)?;
+        let message_id = str_req(v.get("messageId"), 128)?;
+        let ids = strings(v.get("ids"), 20, 64)?;
+        return Ok(Some(ok(chat
+            .vote(session_id, &thread_id, &message_id, &ids)
+            .await?)?));
+    }
+    if path == "/forward" && *method == Method::POST {
+        let v = input(body, headers, &["threadId", "messageId", "chats"]).await?;
+        let thread_id = str_req(v.get("threadId"), 300)?;
+        let message_id = str_req(v.get("messageId"), 128)?;
+        let chats = strings(v.get("chats"), 5, 300)?;
+        let value = chat
+            .forward(session_id, &thread_id, &message_id, &chats)
+            .await?;
+        return Ok(Some(json_response(&value, StatusCode::CREATED)));
+    }
     if path == "/react" && *method == Method::POST {
         let v = input(body, headers, &["threadId", "messageId", "emoji", "remove"]).await?;
         let thread_id = str_req(v.get("threadId"), 300)?;
@@ -250,20 +370,14 @@ async fn dispatch(
                 "react",
                 Some(emoji),
                 None,
+                Value::Null,
                 remove,
             )
             .await?)?));
     }
     if path == "/edit" && *method == Method::POST {
-        let v = input(body, headers, &["threadId", "messageId", "text"]).await?;
+        let v = input(body, headers, &["threadId", "messageId", "text", "refs"]).await?;
         let text = str_req(v.get("text"), CHAT_LIMIT_TEXT)?;
-        if text.trim().is_empty() {
-            return Err(AppError::with(
-                "invalidInput",
-                400,
-                "Write the new text first.",
-            ));
-        }
         let thread_id = str_req(v.get("threadId"), 300)?;
         let message_id = str_req(v.get("messageId"), 128)?;
         return Ok(Some(ok(chat
@@ -274,6 +388,7 @@ async fn dispatch(
                 "edit",
                 None,
                 Some(text),
+                v.get("refs").cloned().unwrap_or(json!([])),
                 false,
             )
             .await?)?));
@@ -290,6 +405,7 @@ async fn dispatch(
                 "revoke",
                 None,
                 None,
+                Value::Null,
                 false,
             )
             .await?)?));
@@ -385,34 +501,80 @@ async fn dispatch(
         return Ok(Some(json_response(&value, StatusCode::CREATED)));
     }
     if path == "/send" && *method == Method::POST {
-        let v = input(body, headers, &["threadId", "text", "quotedId", "uploads"]).await?;
+        let v = input(
+            body,
+            headers,
+            &[
+                "threadId", "text", "quotedId", "uploads", "refs", "card", "poll", "place",
+                "people", "sticker",
+            ],
+        )
+        .await?;
         let text = str_default(v.get("text"), CHAT_LIMIT_TEXT)?;
         let uploads = match v.get("uploads") {
             None => Vec::new(),
-            Some(Value::Array(ids)) => ids
-                .iter()
-                .map(|id| str_req(Some(id), 64))
-                .collect::<Result<Vec<_>>>()?,
-            Some(_) => return Err(AppError::invalid()),
+            ids => strings(ids, 10, 64)?,
         };
-        if text.trim().is_empty() && uploads.is_empty() {
+        let thread_id = str_req(v.get("threadId"), 300)?;
+        let mut draft = Draft {
+            text,
+            quoted_id: str_opt(v.get("quotedId"), 128)?,
+            files: chat.files().uploads().find(session_id, &uploads)?,
+            ..Default::default()
+        };
+        if let Some(sticker) = v.get("sticker") {
+            if let Some(from) = sticker["messageId"].as_str() {
+                let from = (str_req(sticker.get("threadId"), 300)?, from.to_owned());
+                let value = chat
+                    .send_sticker(session_id, &thread_id, (&from.0, &from.1), draft.quoted_id)
+                    .await?;
+                return Ok(Some(json_response(&value, StatusCode::CREATED)));
+            }
+            // One of a Discord server's stickers, by its ID.
+            draft.kind = "sticker".into();
+            draft.text = str_default(sticker.get("name"), 200)?;
+            draft
+                .details
+                .insert("sticker".into(), json!(str_req(sticker.get("id"), 25)?));
+        }
+        if let Some(poll) = v.get("poll") {
+            draft.kind = "poll".into();
+            draft
+                .details
+                .insert("poll".into(), valid_poll(&draft.text, poll)?);
+        }
+        for (key, kind) in [("place", "location"), ("people", "contact")] {
+            if let Some(value) = v.get(key) {
+                draft.kind = kind.into();
+                draft.details.insert(key.into(), value.clone());
+            }
+        }
+        if let Some(people) = v.get("people").and_then(Value::as_array) {
+            draft.text = match people.as_slice() {
+                [one] => str_default(one.get("name"), 200)?,
+                many => format!("{} contacts", many.len()),
+            };
+        }
+        if let Some(refs) = v.get("refs").filter(|r| r.is_array()) {
+            draft.details.insert("refs".into(), refs.clone());
+        }
+        if draft.text.trim().is_empty() && uploads.is_empty() && draft.kind.is_empty() {
             return Err(AppError::with(
                 "invalidInput",
                 400,
                 "Write a message first.",
             ));
         }
-        let thread_id = str_req(v.get("threadId"), 300)?;
-        let quoted_id = str_opt(v.get("quotedId"), 128)?;
-        let value = chat
-            .send(
-                session_id,
-                &thread_id,
-                &text,
-                quoted_id.as_deref(),
-                &uploads,
-            )
-            .await?;
+        // Discord makes its own previews.
+        if let Some(address) = str_opt(v.get("card"), 2000)?
+            && uploads.is_empty()
+            && draft.kind.is_empty()
+            && let Some(card) = chat.card_for(session_id, &thread_id, &address).await?
+        {
+            draft.details.insert("cards".into(), json!([card]));
+        }
+        let value = chat.send(session_id, &thread_id, draft).await?;
+        chat.files().uploads().forget(session_id, &uploads);
         return Ok(Some(json_response(&value, StatusCode::CREATED)));
     }
     if path == "/retry" && *method == Method::POST {

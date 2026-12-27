@@ -15,10 +15,11 @@ use wasm_bindgen::JsCast;
 
 use super::conversation::{Conversation, MediaLightbox};
 use super::inspector::ChatInfoSheet;
+use super::marked::MarkedPane;
 use super::model::{
-    BASE, ChatAccount, ChatFile, ChatOverview, ChatPrefs, ChatServer, ChatSetting, ChatThread,
-    ChatThreadPage, ChatView, Confirm, ConfirmAction, LightboxItem, QuickFilter, RunFuture,
-    message_of, search_params,
+    BASE, ChatAccount, ChatDraft, ChatFile, ChatOverview, ChatPrefs, ChatServer, ChatSetting,
+    ChatThread, ChatThreadPage, ChatView, Confirm, ConfirmAction, LightboxItem, QuickFilter,
+    RunFuture, message_of, search_params,
 };
 use super::panes::{
     AddContactPane, LinkPane, NewChatPane, NewMessagePane, RenamePane, SaveMediaPane,
@@ -48,6 +49,11 @@ enum Pane {
         file: ChatFile,
     },
     AddContact(ChatThread),
+    /// The pinned messages of a chat, or an account's starred ones.
+    Marked {
+        pinned: bool,
+        id: String,
+    },
 }
 
 struct Start {
@@ -192,6 +198,11 @@ impl Chat {
 
     fn fail(self, cause: &api::RequestError) {
         self.notice.try_set(message_of(cause));
+    }
+
+    fn account_id_now(self) -> String {
+        self.account
+            .with_untracked(|a| a.as_ref().map(|a| a.id.clone()).unwrap_or_default())
     }
 
     fn load_overview(self) {
@@ -346,6 +357,13 @@ impl Chat {
             MenuAction::new("Rename", "pencil")
                 .run(move || self.pane.set(Some(Pane::Rename(a.clone()))))
         }];
+        let id = a.id.clone();
+        actions.push(MenuAction::new("Starred messages", "star").run(move || {
+            self.pane.set(Some(Pane::Marked {
+                pinned: false,
+                id: id.clone(),
+            }))
+        }));
         if a.state == "loggedOut" || a.state == "failed" {
             let (id, platform) = (a.id.clone(), a.platform.clone());
             actions.push(MenuAction::new("Link again", "link").run(move || {
@@ -502,7 +520,8 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
     let servers: RwSignal<Option<Vec<ChatServer>>> = RwSignal::new(None);
     let all_servers: RwSignal<BTreeMap<String, Vec<ChatServer>>> = RwSignal::new(BTreeMap::new());
     let pending_voice_thread: RwSignal<Option<String>> = RwSignal::new(None);
-    let drafts: RwSignal<BTreeMap<String, String>> = RwSignal::new(BTreeMap::new());
+    let drafts: RwSignal<BTreeMap<String, ChatDraft>> = RwSignal::new(BTreeMap::new());
+    let jump: RwSignal<Option<(String, String)>> = RwSignal::new(None);
     let lightbox: RwSignal<Option<LightboxItem>> = RwSignal::new(None);
     let code_for = RwSignal::new(String::new());
 
@@ -1226,6 +1245,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                         };
                         let setting_id = selected.clone();
                         let save_id = selected.clone();
+                        let marked_id = selected.clone();
                         Some(view! {
                             <aside
                                 class="pim-details chat-details"
@@ -1240,6 +1260,15 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                                     info=info
                                     prefs=prefs
                                     drafts=drafts
+                                    jump=jump
+                                    on_open_chat=Callback::new(move |thread: ChatThread| {
+                                        chat.open_thread(thread.id, None);
+                                        chat.load_threads(true);
+                                    })
+                                    on_marked=Callback::new(move |pinned: bool| {
+                                        let id = if pinned { marked_id.clone() } else { chat.account_id_now() };
+                                        chat.pane.set(Some(Pane::Marked { pinned, id }));
+                                    })
                                     on_close=Callback::new(move |_| chat.close_thread())
                                     on_notice=Callback::new(move |text: String| chat.notice.set(text))
                                     on_save=Callback::new(move |file: ChatFile| {
@@ -1361,6 +1390,18 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                                 chat.pane.set(None);
                                 chat.epoch.update(|n| *n += 1);
                                 chat.notice.set(format!("{name} added to Contacts"));
+                            })
+                        />
+                    }.into_any(),
+                    Pane::Marked { pinned, id } => view! {
+                        <MarkedPane
+                            pinned=pinned
+                            id=id
+                            on_close=close
+                            on_open=Callback::new(move |(thread, message): (String, String)| {
+                                chat.pane.set(None);
+                                jump.set(Some((thread.clone(), message)));
+                                chat.open_thread(thread, None);
                             })
                         />
                     }.into_any(),

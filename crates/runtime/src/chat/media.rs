@@ -40,6 +40,12 @@ struct MediaRow {
     blob_id: String,
     state: String,
     at: f64,
+    #[serde(default)]
+    seconds: u32,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
     #[allow(dead_code)]
     chat_name: String,
     #[serde(default)]
@@ -410,6 +416,26 @@ impl ChatMedia {
             return Err(AppError::with("failed", status, msg));
         }
         Ok(row)
+    }
+
+    /// An attachment for another message, downloaded first when Dar doesn't have it yet.
+    pub async fn again(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        message_id: &str,
+        index: usize,
+    ) -> Result<Upload> {
+        let row = self.ready(session_id, thread_id, message_id, index).await?;
+        let mut file = Upload::again(
+            row.blob_id,
+            row.size as u64,
+            row.kind,
+            row.mime,
+            row.file_name,
+        );
+        (file.seconds, file.width, file.height) = (row.seconds, row.width, row.height);
+        Ok(file)
     }
 
     /// New incoming photos, stickers and voice notes.

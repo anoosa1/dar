@@ -265,9 +265,16 @@ async fn async_main(args: Vec<String>) {
         photos.clone(),
         immich_allow_local,
     );
-    let chat = chat::ChatRuntime::open(db.clone(), &root, chat_bridge, chat_enabled, blobs.clone())
-        .await
-        .unwrap_or_else(|e| fail(format!("The chat runtime could not start: {e}")));
+    let chat = chat::ChatRuntime::open(
+        db.clone(),
+        &root,
+        chat_bridge,
+        chat_enabled,
+        blobs.clone(),
+        news_allow_private,
+    )
+    .await
+    .unwrap_or_else(|e| fail(format!("The chat runtime could not start: {e}")));
     let agent = agent::AgentRuntime::open(db.clone(), &root, codex_file, claude_file, development)
         .await
         .unwrap_or_else(|e| fail(format!("The agent runtime could not start: {e}")));

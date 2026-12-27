@@ -1,28 +1,71 @@
 //! Message composer with per-thread draft preservation, emoji picker, reply/edit bar, and shortcuts.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use leptos::html;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use serde_json::json;
 use wasm_bindgen::JsCast;
 
 use super::super::{
-    CHAT_EMOJI_PALETTE, CHAT_LIMITS_DISCORD_TEXT, CHAT_LIMITS_TEXT, ChatMessage, ChatPrefs, clock,
-    kind_label,
+    BASE, CHAT_LIMITS_DISCORD_TEXT, CHAT_LIMITS_TEXT, ChatCard, ChatDraft, ChatMessage, ChatPrefs,
+    ChatRef, clock, picture_url, search_params,
 };
+use super::dialogs::{ContactDialog, LocationDialog, PollDialog, Send};
 use super::files_from_list;
+use super::format::first_link;
+use super::mentions::{MentionList, Mentions};
 use super::outbox::{FromFilesDialog, Outbox, OutboxStrip};
+use super::picker::{Picked, Picker};
 use super::recorder::{Recorder, Recording};
+use crate::api;
 use crate::icons::Icon;
 use crate::markdown::{byte_index, utf16_len};
 use crate::ui::{ActionMenu, MenuAction, document, listen};
+
+/// What goes with the text: what it names, and the preview of its link.
+#[derive(Clone, Copy)]
+pub(super) struct Carried {
+    pub refs: RwSignal<Vec<ChatRef>>,
+    pub card: RwSignal<Option<ChatCard>>,
+}
+
+impl Carried {
+    pub fn new() -> Self {
+        Self {
+            refs: RwSignal::new(Vec::new()),
+            card: RwSignal::new(None),
+        }
+    }
+
+    /// Those that the text still names.
+    pub fn refs_in(self, text: &str) -> Vec<ChatRef> {
+        self.refs.with_untracked(|l| {
+            l.iter()
+                .filter(|r| text.contains(&r.token()))
+                .cloned()
+                .collect()
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Extra {
+    Poll,
+    Location,
+    Contact,
+}
 
 /// Conversation composer with per-thread drafts, files, voice notes, emoji popover, reply/edit bar,
 /// and keyboard shortcuts.
 #[component]
 pub(super) fn Composer(
     thread_id: String,
+    account_id: String,
     text: RwSignal<String>,
+    carried: Carried,
     reply: RwSignal<Option<ChatMessage>>,
     editing: RwSignal<Option<ChatMessage>>,
     sending: RwSignal<bool>,
@@ -30,19 +73,25 @@ pub(super) fn Composer(
     #[prop(into)] shown: Signal<String>,
     #[prop(into)] discord: Signal<bool>,
     #[prop(into)] channel: Signal<bool>,
+    /// More than one other person reads along, so naming someone makes sense.
+    #[prop(into)]
+    group: Signal<bool>,
     #[prop(into)] can_send: Signal<bool>,
     #[prop(into)] prefs: Signal<ChatPrefs>,
-    drafts: RwSignal<BTreeMap<String, String>>,
+    drafts: RwSignal<BTreeMap<String, ChatDraft>>,
     input: NodeRef<html::Textarea>,
     outbox: Outbox,
     recorder: Recorder,
     on_send: Callback<()>,
     on_send_voice: Callback<()>,
+    /// Sends something other than the text.
+    on_send_extra: Send,
     on_notice: Callback<String>,
 ) -> impl IntoView {
     let media_input = NodeRef::<html::Input>::new();
     let file_input = NodeRef::<html::Input>::new();
     let from_files = RwSignal::new(false);
+    let extra: RwSignal<Option<Extra>> = RwSignal::new(None);
     let recording = Memo::new(move |_| recorder.state.get() != Recording::Off);
     let is_editing = Memo::new(move |_| editing.with(Option::is_some));
     // With nothing to send, the send button is a microphone.
@@ -63,6 +112,20 @@ pub(super) fn Composer(
         if !discord.get_untracked() {
             items[1].hint = Some("Sent as it is, photos too");
         }
+        items.push(
+            MenuAction::new("Poll", "checklist")
+                .separator()
+                .run(move || extra.set(Some(Extra::Poll))),
+        );
+        if !discord.get_untracked() {
+            items.push(
+                MenuAction::new("Location", "location")
+                    .run(move || extra.set(Some(Extra::Location))),
+            );
+            items.push(
+                MenuAction::new("Contact", "user").run(move || extra.set(Some(Extra::Contact))),
+            );
+        }
         items
     };
     let chosen = move |field: NodeRef<html::Input>, wish: &'static str| {
@@ -82,13 +145,74 @@ pub(super) fn Composer(
     let emoji_open = RwSignal::new(false);
     let compose_ref = NodeRef::<html::Form>::new();
     let thread_sv = StoredValue::new(thread_id);
-
-    if editing.with_untracked(Option::is_none) {
-        let initial = thread_sv.with_value(|id| {
-            drafts.with_untracked(|d| d.get(id).cloned().unwrap_or_default())
+    let account_id = StoredValue::new(account_id);
+    let mentions = Mentions::new(thread_sv);
+    let restore_draft = move || {
+        let draft = thread_sv
+            .with_value(|id| drafts.with_untracked(|d| d.get(id).cloned().unwrap_or_default()));
+        carried.refs.set(draft.refs);
+        text.set(draft.text);
+    };
+    let keep_draft = move || {
+        if editing.with_untracked(Option::is_some) {
+            return;
+        }
+        let draft = ChatDraft {
+            text: text.get_untracked(),
+            refs: text.with_untracked(|t| carried.refs_in(t)),
+        };
+        drafts.update(|d| {
+            if draft.text.is_empty() {
+                d.remove(&thread_sv.get_value());
+            } else {
+                d.insert(thread_sv.get_value(), draft);
+            }
         });
-        text.set(initial);
+    };
+    if editing.with_untracked(Option::is_none) {
+        restore_draft();
     }
+
+    // WhatsApp leaves it to the sender to describe a link; Discord does that itself.
+    let link = Memo::new(move |_| {
+        if discord.get() || is_editing.get() || !outbox.is_empty() {
+            return String::new();
+        }
+        text.with(|t| first_link(t).unwrap_or_default().to_owned())
+    });
+    let refused = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        let url = link.get();
+        carried.card.set(None);
+        if url.is_empty() || refused.with(|r| *r == url) {
+            return;
+        }
+        set_timeout(
+            move || {
+                if link.try_get_untracked().as_ref() != Some(&url) {
+                    return;
+                }
+                spawn_local(async move {
+                    #[derive(serde::Deserialize)]
+                    struct Preview {
+                        card: Option<ChatCard>,
+                    }
+                    let found = api::get::<Preview>(&format!(
+                        "{BASE}/preview?{}",
+                        search_params(&[("url", &url)])
+                    ))
+                    .await;
+                    if link.try_get_untracked().as_ref() == Some(&url)
+                        && refused.with_untracked(|r| *r != url)
+                        && let Ok(Preview { card: Some(card) }) = found
+                    {
+                        carried.card.set(Some(ChatCard { url, ..card }));
+                    }
+                });
+            },
+            Duration::from_millis(500),
+        );
+    });
 
     Effect::new(move |_| {
         if !emoji_open.get() {
@@ -106,46 +230,91 @@ pub(super) fn Composer(
         });
     });
 
-    let restore_draft = move || {
-        let draft = thread_sv.with_value(|id| {
-            drafts.with_untracked(|d| d.get(id).cloned().unwrap_or_default())
-        });
-        text.set(draft);
+    let selection = move || {
+        let caret =
+            |at: Option<u32>| text.with_untracked(|t| at.map_or(t.len(), |at| byte_index(t, at)));
+        let el = input.get_untracked();
+        let start = caret(el.as_ref().and_then(|e| e.selection_start().ok().flatten()));
+        let end = caret(el.as_ref().and_then(|e| e.selection_end().ok().flatten()));
+        (start.min(end), start.max(end))
     };
-
-    let insert_emoji = move |emoji: &'static str| {
+    // Puts something in the text in place of a part of it, with the caret after it.
+    let put = move |(start, end): (usize, usize), new: &str| {
         let current = text.get_untracked();
-        let (next, caret) = if let Some(el) = input.get_untracked() {
-            let start = byte_index(&current, el.selection_start().ok().flatten().unwrap_or(0));
-            let end = byte_index(&current, el.selection_end().ok().flatten().unwrap_or(0));
-            let (s, e) = if start <= end {
-                (start, end)
-            } else {
-                (end, start)
-            };
-            let next = format!("{}{emoji}{}", &current[..s], &current[e..]);
-            let caret = utf16_len(&current[..s]) + utf16_len(emoji);
-            (next, Some(caret))
-        } else {
-            (format!("{current}{emoji}"), None)
+        let (Some(before), Some(after)) = (current.get(..start), current.get(end..)) else {
+            return;
         };
-        text.set(next.clone());
-        if editing.get_untracked().is_none() {
-            let id = thread_sv.get_value();
-            drafts.update(|d| {
-                d.insert(id, next);
-            });
-        }
-        emoji_open.set(false);
+        let caret = utf16_len(before) + utf16_len(new);
+        text.set(format!("{before}{new}{after}"));
+        keep_draft();
         if let Some(el) = input.get_untracked() {
             let _ = el.focus();
-            if let Some(c) = caret {
-                let _ = el.set_selection_range(c, c);
-            }
+            let _ = el.set_selection_range(caret, caret);
         }
     };
+    let name_it = move |r: &ChatRef| {
+        carried.refs.update(|l| {
+            // Two people of one name can't both be meant by it; the later one is.
+            l.retain(|o| o.token() != r.token());
+            l.push(r.clone());
+        });
+    };
+    let take_mention = move |index: usize| {
+        if let Some((span, chosen)) = mentions.take(index) {
+            name_it(&chosen);
+            put(span, &format!("{} ", chosen.token()));
+        }
+    };
+    let picked = move |what: Picked| {
+        emoji_open.set(false);
+        let extra = match what {
+            Picked::Emoji(emoji) => return put(selection(), emoji),
+            Picked::Custom(emoji) => {
+                name_it(&emoji);
+                return put(selection(), &format!("{} ", emoji.token()));
+            }
+            Picked::Sticker(sticker) => json!({ "text": "", "sticker": sticker }),
+            Picked::Gif(url) => json!({ "text": url }),
+        };
+        let told = Callback::new(move |result: Result<(), String>| {
+            if let Err(why) = result {
+                on_notice.try_run(why);
+            }
+        });
+        on_send_extra.try_run((extra, told));
+        if let Some(el) = input.get_untracked() {
+            let _ = el.focus();
+        }
+    };
+    let has_mentions = Memo::new(move |_| !mentions.items.with(Vec::is_empty));
 
     let keys = move |event: web_sys::KeyboardEvent| {
+        if has_mentions.get_untracked() && !event.is_composing() {
+            let handled = match event.key().as_str() {
+                "ArrowDown" => {
+                    mentions.step(1);
+                    true
+                }
+                "ArrowUp" => {
+                    mentions.step(-1);
+                    true
+                }
+                "Enter" | "Tab" if !event.shift_key() => {
+                    take_mention(mentions.at.get_untracked());
+                    true
+                }
+                "Escape" => {
+                    mentions.close();
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                event.prevent_default();
+                event.stop_propagation();
+                return;
+            }
+        }
         if event.key() == "Enter" && !event.is_composing() {
             let should_send = if prefs.get_untracked().send_on_mod() {
                 event.ctrl_key() || event.meta_key()
@@ -191,11 +360,7 @@ pub(super) fn Composer(
                 } else {
                     name.get_untracked()
                 };
-                let body = if r.text.is_empty() {
-                    kind_label(&r.kind).to_owned()
-                } else {
-                    r.text.clone()
-                };
+                let body = r.summary();
                 view! {
                     <div class="chat-reply-bar">
                         <div><b>{format!("Replying to {who}")}</b><span>{body}</span></div>
@@ -223,6 +388,19 @@ pub(super) fn Composer(
                     </div>
                 }
             })}
+            {move || carried.card.get().map(|card| {
+                let url = card.url.clone();
+                let shown = if card.title.is_empty() { card.url.clone() } else { card.title.clone() };
+                view! {
+                    <div class="chat-reply-bar chat-link-bar">
+                        {card.picture.then(|| view! { <img src=picture_url(&[("preview", &card.url)]) alt=""/> })}
+                        <div><b>{shown}</b><span>{if card.text.is_empty() { card.site.clone() } else { card.text.clone() }}</span></div>
+                        <button type="button" class="icon-button" aria-label="Send without the preview" title="Send without the preview" on:click=move |_| refused.set(url.clone())>
+                            <Icon name="close"/>
+                        </button>
+                    </div>
+                }
+            })}
             <Show when=move || !outbox.is_empty()>
                 <OutboxStrip outbox=outbox/>
             </Show>
@@ -233,12 +411,11 @@ pub(super) fn Composer(
             })}
             <Show when=move || emoji_open.get() && prefs.get().show_emoji && can_send.get()>
                 <div class="chat-emoji-pop" role="group" aria-label="Emoji picker">
-                    {CHAT_EMOJI_PALETTE.into_iter().map(|emoji| {
-                        view! {
-                            <button type="button" on:click=move |_| insert_emoji(emoji)>{emoji}</button>
-                        }
-                    }).collect_view()}
+                    <Picker thread_id=thread_sv.get_value() discord=discord.get_untracked() on_pick=Callback::new(picked)/>
                 </div>
+            </Show>
+            <Show when=move || has_mentions.get()>
+                <MentionList mentions=mentions on_take=Callback::new(take_mention)/>
             </Show>
             <Show when=move || recording.get()>
                 <div class="chat-compose-box is-recording" role="group" aria-label="Recording a voice message">
@@ -303,17 +480,15 @@ pub(super) fn Composer(
                     on:input=move |event| {
                         let value = event_target_value(&event);
                         text.set(value.clone());
-                        if editing.get_untracked().is_none() {
-                            let id = thread_sv.get_value();
-                            drafts.update(|d| {
-                                if value.is_empty() {
-                                    d.remove(&id);
-                                } else {
-                                    d.insert(id, value);
-                                }
-                            });
+                        keep_draft();
+                        if group.get_untracked() {
+                            mentions.typed(&value, selection().1, discord.get_untracked());
                         }
                     }
+                    on:blur=move |_| mentions.close()
+                    aria-autocomplete="list"
+                    aria-controls="chat-mentions"
+                    aria-activedescendant=move || has_mentions.get().then(|| format!("chat-mention-{}", mentions.at.get()))
                     on:keydown=keys
                     on:paste=move |event: web_sys::ClipboardEvent| {
                         let pasted = files_from_list(event.clipboard_data().and_then(|d| d.files()));
@@ -362,5 +537,13 @@ pub(super) fn Composer(
                 </button>
             </div>
         </form>
+        {move || extra.get().map(|what| {
+            let close = Callback::new(move |_| extra.set(None));
+            match what {
+                Extra::Poll => view! { <PollDialog discord=discord.get_untracked() on_send=on_send_extra on_close=close/> }.into_any(),
+                Extra::Location => view! { <LocationDialog on_send=on_send_extra on_close=close/> }.into_any(),
+                Extra::Contact => view! { <ContactDialog account_id=account_id.get_value() on_send=on_send_extra on_close=close/> }.into_any(),
+            }
+        })}
     }
 }

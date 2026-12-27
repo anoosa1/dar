@@ -9,6 +9,7 @@ use spacetimedb::{ProcedureContext, ReducerContext, Table};
 
 use crate::app_settings::app_enabled;
 use crate::blobs::{is_blob_id, release_blob, store_blob};
+use crate::chat_details::{self as details, Vote};
 use crate::tables::*;
 use crate::{Res, fail, now, row};
 
@@ -48,7 +49,11 @@ const KINDS: [&str; 11] = [
     "poll",
     "unsupported",
 ];
-pub const READ_OPERATIONS: [&str; 19] = [
+/// Kinds a message without a file can have when Dar sends it.
+const WRITTEN_KINDS: [&str; 5] = ["text", "location", "contact", "poll", "sticker"];
+/// How many starred or pinned messages are listed.
+const MARKED: usize = 100;
+pub const READ_OPERATIONS: [&str; 21] = [
     "access",
     "overview",
     "threads",
@@ -68,6 +73,8 @@ pub const READ_OPERATIONS: [&str; 19] = [
     "servers",
     "find",
     "newest",
+    "marked",
+    "recentStickers",
 ];
 
 fn text(value: Option<&Value>, max: usize, allow_empty: bool) -> Res<String> {
@@ -388,8 +395,10 @@ fn expose_thread(r: &ChatThread, names: Option<&ContactNames>) -> Value {
 }
 
 /// What the chat list says about a message: its text, or a file's name where that tells something.
-fn preview_of(kind: &str, text: &str, file_name: &str) -> String {
-    if text.is_empty() && !["image", "video", "voice", "sticker"].contains(&kind) {
+fn preview_of(kind: &str, text: &str, file_name: &str, details: &str) -> String {
+    if text.is_empty() && kind == "text" {
+        details::title(details)
+    } else if text.is_empty() && !["image", "video", "voice", "sticker"].contains(&kind) {
         file_name.to_owned()
     } else {
         text.to_owned()
@@ -464,7 +473,61 @@ fn expose_message(ctx: &ReducerContext, r: &ChatMessage, reactions: Vec<Value>) 
     let status = if lost(ctx, r) { "failed" } else { &r.status };
     json!({ "id": r.id, "messageId": r.message_id, "sender": r.sender, "senderName": r.sender_name, "fromMe": r.from_me, "at": r.at, "kind": r.kind,
         "text": if r.deleted { String::new() } else { r.text.clone() }, "fileName": r.file_name, "quotedId": r.quoted_id, "quotedSender": r.quoted_sender,
-        "quotedText": r.quoted_text, "status": status, "edited": r.edited, "deleted": r.deleted, "media": files.first().cloned(), "files": files, "reactions": if r.deleted { Vec::new() } else { reactions } })
+        "quotedText": r.quoted_text, "status": status, "edited": r.edited, "deleted": r.deleted, "media": files.first().cloned(), "files": files, "reactions": if r.deleted { Vec::new() } else { reactions },
+        "details": details::expose(r), "starred": !r.starred.is_empty(), "pinned": is_pinned(ctx, r) })
+}
+
+/// Sets or clears a message's star or pin.
+fn mark(ctx: &ReducerContext, r: ChatMessage, starred: Option<bool>, pinned: Option<bool>) {
+    let key = |on: bool, key: String| if on { key } else { String::new() };
+    let next = ChatMessage {
+        starred: starred.map_or(r.starred.clone(), |on| {
+            key(on, list_key(&r.account_id, r.at, &r.id))
+        }),
+        pinned: pinned.map_or(r.pinned.clone(), |on| key(on, r.thread_key.clone())),
+        ..r.clone()
+    };
+    ctx.db.chat_messages().id().update(next);
+}
+
+fn is_pinned(ctx: &ReducerContext, r: &ChatMessage) -> bool {
+    !r.pinned.is_empty() && !details::pin_ended(&r.details, now(ctx))
+}
+
+/// A change to a message that is there already: a star, a pin, a vote, embeds or a poll's result.
+fn apply_change(ctx: &ReducerContext, row_id: String, m: &MessageInput) {
+    let Some(r) = ctx.db.chat_messages().id().find(row_id) else {
+        return;
+    };
+    if r.deleted {
+        return;
+    }
+    let mut packed = details::changed(&r.details, &m.details);
+    if let Some((ids, delta)) = &m.vote {
+        let vote = Vote {
+            voter: &m.sender,
+            name: &m.sender_name,
+            me: m.from_me,
+            ids: ids.clone(),
+            delta: *delta,
+            at: m.at,
+        };
+        if let Some(next) = details::voted(&packed, &vote) {
+            packed = next;
+        }
+    }
+    if m.pinned.is_some() {
+        packed = details::pinned_until(&packed, m.pinned_until);
+    }
+    mark(
+        ctx,
+        ChatMessage {
+            details: packed,
+            ..r
+        },
+        m.starred,
+        m.pinned,
+    );
 }
 
 /// Reactions grouped by emoji, with who reacted and whether the account did.
@@ -540,18 +603,26 @@ fn revise_message(
     ctx: &ReducerContext,
     thread: &ChatThread,
     target: &ChatMessage,
-    text: Option<String>,
+    text: Option<(String, &Doc)>,
     deleted: bool,
 ) -> ChatMessage {
     let next = if deleted {
         ChatMessage {
             deleted: true,
             text: String::new(),
+            details: String::new(),
+            starred: String::new(),
+            pinned: String::new(),
             ..target.clone()
         }
     } else {
+        let (text, details) = match text {
+            Some((text, new)) => (text, details::edited(&target.details, new)),
+            None => (target.text.clone(), target.details.clone()),
+        };
         ChatMessage {
-            text: text.unwrap_or(target.text.clone()),
+            text,
+            details,
             edited: true,
             ..target.clone()
         }
@@ -918,6 +989,37 @@ struct MessageInput {
     nonce: String,
     mention: bool,
     reactions: Option<Vec<(String, u32, bool)>>,
+    details: Doc,
+    /// The answers voted for, and whether it is one more or less instead of the whole choice.
+    vote: Option<(Vec<String>, i64)>,
+    starred: Option<bool>,
+    pinned: Option<bool>,
+    /// When the pin ends; 0 when it stays.
+    pinned_until: f64,
+}
+
+impl MessageInput {
+    /// Reads what both platforms say in `details`.
+    fn detailed(mut self, value: Option<&Value>) -> Self {
+        let Some(v) = value.filter(|v| v.is_object()) else {
+            return self;
+        };
+        self.details = details::clean(Some(v));
+        self.starred = v["starred"].as_bool();
+        self.pinned = self.pinned.or(v["pinned"].as_bool());
+        self.pinned_until = v["pinnedUntil"].as_f64().unwrap_or(0.0);
+        self.vote = v["vote"]["ids"].as_array().map(|ids| {
+            let ids = ids
+                .iter()
+                .take(20)
+                .filter_map(Value::as_str)
+                .filter(|id| id.len() <= 64)
+                .map(str::to_owned)
+                .collect();
+            (ids, v["vote"]["delta"].as_i64().unwrap_or(0))
+        });
+        self
+    }
 }
 
 fn valid_message(value: &Value) -> Res<MessageInput> {
@@ -940,10 +1042,14 @@ fn valid_message(value: &Value) -> Res<MessageInput> {
             "quotedText",
             "status",
             "media",
+            "details",
+            "mention",
         ],
     )?;
     let kind = text(m.get("kind"), 20, true)?;
-    if !KINDS.contains(&kind.as_str()) && !["edit", "revoke", "reaction"].contains(&kind.as_str()) {
+    if !KINDS.contains(&kind.as_str())
+        && !["edit", "revoke", "reaction", "change"].contains(&kind.as_str())
+    {
         return fail("invalidInput");
     }
     let status = optional(m.get("status"), 20)?;
@@ -979,9 +1085,15 @@ fn valid_message(value: &Value) -> Res<MessageInput> {
         media: valid_media(m.get("media"))?,
         more: Vec::new(),
         nonce: String::new(),
-        mention: false,
+        mention: m.get("mention") == Some(&json!(true)),
         reactions: None,
-    })
+        details: Doc::new(),
+        vote: None,
+        starred: None,
+        pinned: None,
+        pinned_until: 0.0,
+    }
+    .detailed(m.get("details")))
 }
 
 fn insert_message(
@@ -1010,6 +1122,13 @@ fn insert_message(
         status,
         edited: false,
         deleted: false,
+        details: details::pack(&m.details),
+        starred: String::new(),
+        pinned: if m.pinned == Some(true) {
+            thread_key(&thread.id, m.at, &m.id)
+        } else {
+            String::new()
+        },
     });
     id
 }
@@ -1095,6 +1214,7 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
         }
         if let Some(u) = c.unread {
             next.unread = u;
+            next.mentions = next.mentions.min(u);
         }
         if let Some(a) = c.archived {
             next.archived = a;
@@ -1138,6 +1258,10 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
             }
             continue;
         }
+        if m.kind == "change" {
+            apply_change(ctx, format!("{}/{}/{}", account.id, m.chat, m.target), m);
+            continue;
+        }
         let t = thread(
             &m.chat,
             if m.chat.ends_with("@g.us") {
@@ -1159,7 +1283,7 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
                     ctx,
                     &t,
                     &target,
-                    (m.kind == "edit").then(|| m.text.clone()),
+                    (m.kind == "edit").then(|| (m.text.clone(), &m.details)),
                     m.kind == "revoke",
                 );
             }
@@ -1203,7 +1327,7 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
         if m.at >= t.at {
             next.at = m.at;
             next.list_key = list_key(&account.id, m.at, &t.jid);
-            next.preview = preview_of(&m.kind, &m.text, &m.file_name);
+            next.preview = preview_of(&m.kind, &m.text, &m.file_name, "");
             next.preview_kind = m.kind.clone();
             next.preview_from_me = m.from_me;
             next.preview_sender = if t.kind == "group" && !m.from_me {
@@ -1232,6 +1356,11 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
             } else {
                 (t.unread + 1).min(1_000_000)
             };
+            next.mentions = if m.from_me {
+                0
+            } else {
+                (t.mentions + m.mention as u32).min(1_000_000)
+            };
         }
         set_thread(ctx, &t, next);
     }
@@ -1255,6 +1384,7 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
                         &t,
                         ChatThread {
                             unread: 0,
+                            mentions: 0,
                             ..t.clone()
                         },
                     );
@@ -1712,7 +1842,18 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
         }
         "prepareSend" => {
             // Stores the outgoing message as pending under the ID the bridge will send it with.
-            keys(p, &["threadId", "messageId", "text", "quotedId", "files"])?;
+            keys(
+                p,
+                &[
+                    "threadId",
+                    "messageId",
+                    "text",
+                    "quotedId",
+                    "files",
+                    "kind",
+                    "details",
+                ],
+            )?;
             let t = thread(p.get("threadId"))?;
             let a = account(Some(&json!(t.account_id)))?;
             if !["connected", "connecting", "disconnected"].contains(&a.state.as_str()) {
@@ -1727,10 +1868,24 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                     list.iter().map(sent_file).collect::<Res<Vec<_>>>()?
                 }
             };
-            let body = text(p.get("text"), TEXT, !files.is_empty())?;
+            let written = match p.get("kind") {
+                None => "text".to_owned(),
+                v => text(v, 20, true)?,
+            };
+            if !KINDS.contains(&written.as_str()) {
+                return fail("invalidInput");
+            }
+            let told = details::clean(p.get("details"));
+            // A message Discord passes on is complete there; its copy here follows.
+            let passed = told.contains_key("forward");
+            if !passed && !WRITTEN_KINDS.contains(&written.as_str()) {
+                return fail("invalidInput");
+            }
+            let bare = !files.is_empty() || passed || written != "text" && written != "poll";
+            let body = text(p.get("text"), TEXT, bare)?;
             let id = message_id(p.get("messageId"))?;
             let at = now(ctx);
-            let kind = files.first().map_or("text", |f| &f.kind).to_owned();
+            let kind = files.first().map_or(&written, |f| &f.kind).to_owned();
             let name = files.first().map_or("", |f| &f.file_name).to_owned();
             let quoted = match p.get("quotedId") {
                 None => None,
@@ -1793,6 +1948,9 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 status: "pending".into(),
                 edited: false,
                 deleted: false,
+                details: details::pack(&told),
+                starred: String::new(),
+                pinned: String::new(),
             };
             ctx.db.chat_messages().insert(created.clone());
             for (i, file) in files.into_iter().enumerate() {
@@ -1810,13 +1968,14 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 ChatThread {
                     at,
                     list_key: list_key(&a.id, at, &t.jid),
-                    preview: preview_of(&kind, &body, &name),
+                    preview: preview_of(&kind, &body, &name, &created.details),
                     preview_kind: kind,
                     preview_from_me: true,
                     preview_sender: String::new(),
                     preview_sender_jid: String::new(),
                     preview_status: "pending".into(),
                     unread: 0,
+                    mentions: 0,
                     ..t.clone()
                 },
             );
@@ -1827,12 +1986,13 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             changed(ctx, user_id);
             let quoted = quoted.map(|q| json!({ "id": q.message_id, "sender": if q.from_me { a.jid.clone() } else { q.sender.clone() }, "text": q.text })).unwrap_or(Value::Null);
             Ok(
-                json!({ "accountId": a.id, "platform": a.platform, "chat": t.jid, "message": expose_message(ctx, &created, Vec::new()), "files": files_to_send(&files_of(ctx, &created.id)), "quoted": quoted }),
+                json!({ "accountId": a.id, "platform": a.platform, "chat": t.jid, "message": expose_message(ctx, &created, Vec::new()), "details": details::to_send(&created.details), "files": files_to_send(&files_of(ctx, &created.id)), "quoted": quoted }),
             )
         }
         "sendResult" => {
             // Discord gives a sent message its own ID: the pending copy moves there, unless the gateway already did that.
-            keys(p, &["threadId", "messageId", "ok", "id"])?;
+            keys(p, &["threadId", "messageId", "ok", "id", "error"])?;
+            let error = optional(p.get("error"), 300)?;
             let t = thread(p.get("threadId"))?;
             let real_id = if p.contains_key("id") {
                 message_id(p.get("id"))?
@@ -1864,6 +2024,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             }
             let mut next = ChatMessage {
                 status: status.into(),
+                details: details::with_error(&r.details, if ok { "" } else { &error }),
                 ..r.clone()
             };
             if ok && !real_id.is_empty() && real_id != r.message_id {
@@ -1914,6 +2075,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             }
             let next = ChatMessage {
                 status: "pending".into(),
+                details: details::with_error(&r.details, ""),
                 ..r
             };
             ctx.db.chat_messages().id().update(next.clone());
@@ -1924,7 +2086,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 json!({ "id": next.quoted_id, "sender": "", "text": next.quoted_text })
             };
             Ok(
-                json!({ "accountId": t.account_id, "platform": account(Some(&json!(t.account_id)))?.platform, "chat": t.jid, "message": expose_message(ctx, &next, Vec::new()), "files": files_to_send(&files), "quoted": quoted }),
+                json!({ "accountId": t.account_id, "platform": account(Some(&json!(t.account_id)))?.platform, "chat": t.jid, "message": expose_message(ctx, &next, Vec::new()), "details": details::to_send(&next.details), "files": files_to_send(&files), "quoted": quoted }),
             )
         }
         "media" => {
@@ -1948,7 +2110,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 return fail("notFound");
             };
             Ok(
-                json!({ "id": media.id, "accountId": t.account_id, "chat": t.jid, "messageId": r.message_id, "kind": media.kind, "mime": media.mime, "size": media.size,
+                json!({ "id": media.id, "accountId": t.account_id, "chat": t.jid, "messageId": r.message_id, "kind": media.kind, "mime": media.mime, "size": media.size, "seconds": media.seconds, "width": media.width, "height": media.height,
                 "fileName": media.file_name, "blobId": media.blob_id, "state": media.state, "at": media.at, "chatName": t.name, "platform": account(Some(&json!(t.account_id)))?.platform }),
             )
         }
@@ -1960,8 +2122,133 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             let r = message(&t, p.get("messageId"))?;
             Ok(
                 json!({ "accountId": a.id, "platform": a.platform, "state": a.state, "chat": t.jid, "id": r.message_id, "sender": if r.from_me { a.jid.clone() } else { r.sender.clone() },
-                "fromMe": r.from_me, "kind": r.kind, "at": r.at, "deleted": r.deleted }),
+                "fromMe": r.from_me, "kind": r.kind, "at": r.at, "deleted": r.deleted, "text": r.text, "fileName": r.file_name,
+                "details": details::to_send(&r.details), "files": files_of(ctx, &r.id).iter().map(|f| f.state.clone()).collect::<Vec<_>>() }),
             )
+        }
+        "applyMark" => {
+            keys(p, &["threadId", "messageId", "mark", "on", "until"])?;
+            let t = thread(p.get("threadId"))?;
+            let r = message(&t, p.get("messageId"))?;
+            let on = Some(p.get("on") == Some(&json!(true)));
+            match p.get("mark").and_then(Value::as_str) {
+                Some("star") => mark(ctx, r, on, None),
+                Some("pin") => {
+                    let until = p.get("until").and_then(Value::as_f64).unwrap_or(0.0);
+                    let packed = details::pinned_until(&r.details, until);
+                    mark(
+                        ctx,
+                        ChatMessage {
+                            details: packed,
+                            ..r
+                        },
+                        None,
+                        on,
+                    )
+                }
+                _ => return fail("invalidInput"),
+            }
+            changed(ctx, user_id);
+            Ok(json!({ "ok": true }))
+        }
+        "applyVote" => {
+            keys(p, &["threadId", "messageId", "ids"])?;
+            let t = thread(p.get("threadId"))?;
+            let a = account(Some(&json!(t.account_id)))?;
+            let r = message(&t, p.get("messageId"))?;
+            let Some(ids) = p.get("ids").and_then(Value::as_array) else {
+                return fail("invalidInput");
+            };
+            let vote = Vote {
+                voter: if a.platform == "discord" { "" } else { &a.jid },
+                name: "",
+                me: true,
+                ids: ids
+                    .iter()
+                    .map(|id| text(Some(id), 64, false))
+                    .collect::<Res<Vec<_>>>()?,
+                delta: 0,
+                at: now(ctx),
+            };
+            if let Some(next) = details::voted(&r.details, &vote) {
+                ctx.db
+                    .chat_messages()
+                    .id()
+                    .update(ChatMessage { details: next, ..r });
+                changed(ctx, user_id);
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "marked" => {
+            // Starred messages of an account, or the pinned ones of a chat, newest first.
+            keys(p, &["accountId", "threadId"])?;
+            let rows: Vec<ChatMessage> = if p.contains_key("threadId") {
+                let t = thread(p.get("threadId"))?;
+                let range = prefix(&t.id);
+                ctx.db
+                    .chat_messages()
+                    .pinned()
+                    .filter(crate::bounds(&range))
+                    .filter(|r| is_pinned(ctx, r))
+                    .take(MARKED)
+                    .collect()
+            } else {
+                let a = account(p.get("accountId"))?;
+                let range = prefix(&a.id);
+                ctx.db
+                    .chat_messages()
+                    .starred()
+                    .filter(crate::bounds(&range))
+                    .take(MARKED)
+                    .collect()
+            };
+            let a = rows
+                .first()
+                .and_then(|r| ctx.db.chat_accounts().id().find(r.account_id.clone()));
+            let names = ContactNames::new(ctx, user_id, &a.map(|a| a.jid).unwrap_or_default());
+            let items: Vec<Value> = rows
+                .iter()
+                .filter_map(|r| {
+                    let (id, _) = r.id.rsplit_once('/')?;
+                    let t = ctx.db.chat_threads().id().find(id.to_owned())?;
+                    let mut message = expose_message(ctx, r, Vec::new());
+                    if !r.from_me
+                        && let Some(contact) = names.find(&r.sender)
+                    {
+                        message["senderName"] = contact["name"].clone();
+                    }
+                    Some(json!({ "thread": expose_thread(&t, Some(&names)), "message": message }))
+                })
+                .collect();
+            Ok(json!({ "items": items }))
+        }
+        "recentStickers" => {
+            // The stickers seen in an account's chats, each once, to send again.
+            keys(p, &["accountId"])?;
+            let a = account(p.get("accountId"))?;
+            let mut newest: HashMap<String, ChatMedia> = HashMap::new();
+            for m in ctx.db.chat_media().account_id().filter(a.id.as_str()) {
+                if m.kind != "sticker" || m.state != "stored" || m.blob_id.is_empty() {
+                    continue;
+                }
+                match newest.get(&m.blob_id) {
+                    Some(known) if known.at >= m.at => {}
+                    _ => {
+                        newest.insert(m.blob_id.clone(), m);
+                    }
+                }
+            }
+            let mut stickers: Vec<ChatMedia> = newest.into_values().collect();
+            stickers.sort_by(|a, b| b.at.total_cmp(&a.at));
+            let items: Vec<Value> = stickers
+                .iter()
+                .take(60)
+                .filter_map(|m| {
+                    let (thread, message) = m.id.rsplit_once('/')?;
+                    Some(json!({ "threadId": thread, "messageId": message }))
+                })
+                .collect();
+            Ok(json!({ "items": items }))
         }
         "applyDiscordReaction" => {
             keys(p, &["threadId", "messageId", "emoji", "remove"])?;
@@ -2007,13 +2294,18 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             Ok(json!({ "ok": true }))
         }
         "applyEdit" => {
-            keys(p, &["threadId", "messageId", "text"])?;
+            keys(p, &["threadId", "messageId", "text", "details"])?;
             let t = thread(p.get("threadId"))?;
             let r = message(&t, p.get("messageId"))?;
-            if !r.from_me || r.deleted || r.kind != "text" {
+            if !r.from_me
+                || r.deleted
+                || !["text", "image", "video", "document"].contains(&r.kind.as_str())
+            {
                 return fail("conflict");
             }
-            revise_message(ctx, &t, &r, Some(text(p.get("text"), TEXT, false)?), false);
+            let told = details::clean(p.get("details"));
+            let body = text(p.get("text"), TEXT, r.kind != "text")?;
+            revise_message(ctx, &t, &r, Some((body, &told)), false);
             changed(ctx, user_id);
             Ok(json!({ "ok": true }))
         }
@@ -2050,7 +2342,12 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                         preview: if latest.deleted {
                             String::new()
                         } else {
-                            preview_of(&latest.kind, &latest.text, &latest.file_name)
+                            preview_of(
+                                &latest.kind,
+                                &latest.text,
+                                &latest.file_name,
+                                &latest.details,
+                            )
                         },
                         preview_kind: if latest.deleted {
                             "deleted".into()
@@ -2649,8 +2946,14 @@ pub fn restore_chat(ctx: &ReducerContext, value: Option<&Value>) -> Res<()> {
         ctx.db.chat_threads().insert(t);
     }
     for v in list("messages") {
+        let defaults = [
+            ("details", json!("")),
+            ("starred", json!("")),
+            ("pinned", json!("")),
+        ];
         ctx.db.chat_messages().insert(
-            serde_json::from_value::<ChatMessage>(v).map_err(|_| "invalidInput".to_owned())?,
+            serde_json::from_value::<ChatMessage>(with_defaults(&v, &defaults))
+                .map_err(|_| "invalidInput".to_owned())?,
         );
     }
     for v in list("media") {
@@ -2936,10 +3239,12 @@ fn discord_message(value: &Value) -> Res<MessageInput> {
             "nonce",
             "mention",
             "reactions",
+            "details",
+            "pinned",
         ],
     )?;
     let kind = text(m.get("kind"), 20, true)?;
-    if !KINDS.contains(&kind.as_str()) && kind != "edit" && kind != "revoke" {
+    if !KINDS.contains(&kind.as_str()) && !["edit", "revoke", "change"].contains(&kind.as_str()) {
         return fail("invalidInput");
     }
     let Some(from_me) = m.get("fromMe").and_then(Value::as_bool) else {
@@ -2997,7 +3302,13 @@ fn discord_message(value: &Value) -> Res<MessageInput> {
         nonce: empty_or("nonce", &message_id)?,
         mention: m.get("mention") == Some(&json!(true)),
         reactions,
-    })
+        details: Doc::new(),
+        vote: None,
+        starred: None,
+        pinned: flag(m.get("pinned"))?,
+        pinned_until: 0.0,
+    }
+    .detailed(m.get("details")))
 }
 
 /// Removes a chat with its messages, attachments and reactions; returns how many messages went.
@@ -3243,7 +3554,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                 upsert(c, true);
             }
         }
-        "messages" | "history" => {
+        "messages" | "history" | "changes" => {
             // A new direct message brings its chat along; server channels must already be known.
             for c in &chats {
                 if !c.server_id.is_empty() || c.kind != "direct" && c.kind != "group" {
@@ -3270,6 +3581,10 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                 else {
                     continue;
                 };
+                if m.kind == "change" {
+                    apply_change(ctx, format!("{}/{}", t.id, m.target), m);
+                    continue;
+                }
                 if m.kind == "edit" || m.kind == "revoke" {
                     if let Some(target) = ctx
                         .db
@@ -3283,7 +3598,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                             ctx,
                             &t,
                             &target,
-                            (m.kind == "edit").then(|| m.text.clone()),
+                            (m.kind == "edit").then(|| (m.text.clone(), &m.details)),
                             m.kind == "revoke",
                         );
                     }
@@ -3314,6 +3629,14 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                     }
                     if let Some(pending) = &replaced {
                         move_files(ctx, pending, &old.id);
+                    }
+                    if !old.deleted {
+                        // What Discord made of a message sent here, and its newest poll and pin.
+                        if m.media.is_some() && files_of(ctx, &old.id).is_empty() {
+                            insert_media(ctx, account, &old.id, m);
+                            download.extend(wanted_now(ctx, &old.id));
+                        }
+                        apply_change(ctx, old.id, m);
                     }
                     continue;
                 }
@@ -3352,7 +3675,8 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                 if m.at >= current.at {
                     next.at = m.at;
                     next.list_key = list_key(&account.id, m.at, &current.jid);
-                    next.preview = preview_of(&m.kind, &m.text, &m.file_name);
+                    next.preview =
+                        preview_of(&m.kind, &m.text, &m.file_name, &details::pack(&m.details));
                     next.preview_kind = m.kind.clone();
                     next.preview_from_me = m.from_me;
                     next.preview_sender = if current.kind != "direct" && !m.from_me {

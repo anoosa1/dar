@@ -42,6 +42,22 @@ pub(crate) struct Upload {
 }
 
 impl Upload {
+    /// A file from a message that is there already.
+    pub fn again(blob_id: String, size: u64, kind: String, mime: String, name: String) -> Self {
+        Self {
+            session: String::new(),
+            at: now_ms(),
+            blob_id,
+            size,
+            kind,
+            mime,
+            name,
+            seconds: 0,
+            width: 0,
+            height: 0,
+        }
+    }
+
     pub fn file(&self) -> Value {
         json!({ "blobId": self.blob_id, "size": self.size, "kind": self.kind, "mime": self.mime, "fileName": self.name,
             "seconds": self.seconds, "width": self.width, "height": self.height })
@@ -225,7 +241,13 @@ impl Work {
     }
 
     /// A JPEG at most this large, upright and without where and when it was taken.
-    async fn jpeg(&self, source: &Path, edge: u32, quality: u32, name: &str) -> Option<PathBuf> {
+    pub async fn jpeg(
+        &self,
+        source: &Path,
+        edge: u32,
+        quality: u32,
+        name: &str,
+    ) -> Option<PathBuf> {
         let list = args(&[
             &source.to_string_lossy(),
             "--size",

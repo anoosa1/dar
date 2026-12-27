@@ -41,13 +41,12 @@ data is kept and every account disconnects.
 - **Messages:** text with safe clickable URLs and inline Markdown (`**bold**`, `*italic*`,
   `` `code` ``, `~~strike~~`), clickable reply quotes that scroll and flash the original message,
   edits, deletions, in-chat `Find` (`Ctrl/Cmd+F`), per-thread preserved drafts and configurable
-  `Enter` / `Ctrl+Enter` sending + emoji picker. Locations, contacts and polls show as labelled
-  placeholders. Sending is stored first as pending under WhatsApp's own message ID, so a retry
+  `Enter` / `Ctrl+Enter` sending + emoji picker. Sending is stored first as pending under WhatsApp's own message ID, so a retry
   can never duplicate it; failures offer Retry and Delete. Delivered and read ticks follow
   receipts. Opening a chat sends read receipts.
 - **Message actions:** hover quick-react/reply buttons and the message menu react (`👍`/`❤️` +
-  six quick reactions; chips under the bubble show who and remove yours), reply, copy, edit your
-  text within 15 minutes, delete for everyone (yours) or from Dar only (local; WhatsApp and the
+  six quick reactions, or any emoji; chips under the bubble show who and remove yours), reply,
+  forward, copy, star, pin, edit your text or caption within 15 minutes, delete for everyone (yours) or from Dar only (local; WhatsApp and the
   phone keep it). Every change goes to WhatsApp before Dar records it.
 - **Chat info & settings:** tabbed fourth sheet (`Overview`, `Media`, `Members`) with mute
   (8 hours, 1 week, always), pin and archive syncing through WhatsApp app state, recent photos and
@@ -70,6 +69,21 @@ data is kept and every account disconnects.
   message, the text under the first: photos as JPEG up to 4096 pixels without their metadata, GIFs as
   looping MP4, and what its apps cannot play as a document (`runtime/src/chat/outgoing.rs`). “File”
   sends a photo as it is. Up to 10 files at a time, 2 GB each.
+- **More than text** (both platforms; `runtime/src/chat/compose.rs`): typing `@` in a group names a
+  member; a link in a WhatsApp message shows its preview while writing and takes it along
+  (Discord makes its own); Attach also sends polls and, on WhatsApp, locations and Dar contacts;
+  the emoji button has stickers. Polls take votes and show who chose what, places open the map
+  outside Dar, a contact offers to start a chat. What a message has besides text and files is
+  JSON in its `details` column (`module/src/chat_details.rs`), cut to known parts and sizes.
+- **Forwarding:** to up to five chats of any account. Between two chats of one Discord account it is
+  Discord's own forward; everywhere else Dar sends the text and files again, a place or a contact
+  in words where the platform has no such message.
+- **Star and pin:** a star is the account's (on Discord, Dar's own), a pin the chat's, for a day, a
+  week or 30 days on WhatsApp. Starred messages are in the account's and the chat's menu, pinned
+  ones in the chat's.
+- **Pictures from elsewhere** (previews, embeds, custom emoji, GIFs) come through Dar
+  (`GET /api/v1/chat/picture`, `runtime/src/chat/pictures.rs`): the browser never asks another site,
+  private addresses are refused, and a cache of 512 MB in `chat-pictures/` holds them.
 - **Voice messages:** with nothing written, the send button records. The browser's recording becomes
   Opus in Ogg with its waveform, as both platforms expect.
 - **Dar contacts:** a chat whose number is in any address book you can read (owned or
@@ -98,7 +112,8 @@ data is kept and every account disconnects.
   loses go with their messages. Unread channels are bold; mentions show as counts; muted
   ones are dimmed. A channel takes the list sheet's place.
 - **Messages:** flat rows with replies, up to ten attachments (several photos make a grid; sent
-  files stay together in one message), stickers, mentions shown as names, reactions as counts (several per person,
+  files stay together in one message), stickers, embeds, polls, forwarded messages, custom emoji,
+  mentions of people, roles and channels by name (`@` and `#` while writing), GIF search, reactions as counts (several per person,
   each toggled), edits without a time limit and deletions. Sent messages are stored first
   under a nonce that Discord recognises when the message is sent again; the copy moves to
   Discord's ID whichever of the answer and the gateway arrives first. Opening a channel
@@ -163,6 +178,7 @@ data is kept and every account disconnects.
 - Attachments do not count toward Files quotas (a copy saved to Files does).
   View-once media is not downloaded. Passkey-protected WhatsApp accounts cannot link yet.
 - A chat known first by its LID and later by its phone number may appear twice.
+- A failed message says why. Lottie stickers of Discord show their name.
 - Discord: messages up to 4,000 characters; no threads, forums, stage channels, member
   lists, typing or presence yet. Voice only in server voice channels, audio only. Behaviour
   against Discord itself is verified by hand (tests use local fakes).

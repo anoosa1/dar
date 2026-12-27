@@ -21,9 +21,27 @@ type targetParams struct {
 	Sender  string `json:"sender"`
 	Text    string `json:"text"`
 	Emoji   string `json:"emoji"`
+	Kind    string `json:"kind"`
+	FromMe  bool   `json:"fromMe"`
+	Refs    []ref  `json:"refs"`
+	// For marks: star or pin, whether to set it, and for how long a pin stays.
+	Mark    string `json:"mark"`
+	On      bool   `json:"on"`
+	Seconds uint32 `json:"seconds"`
+	// The answers chosen in a poll; none takes the vote back.
+	Options []string `json:"options"`
 }
 
 func (b *bridge) target(raw json.RawMessage) (*account, targetParams, types.JID, types.JID, error) {
+	a, p, chat, sender, err := b.chatTarget(raw)
+	if err == nil && p.ID == "" {
+		err = fail("invalidInput", "Unknown message.")
+	}
+	return a, p, chat, sender, err
+}
+
+// chatTarget is target for what concerns a whole chat.
+func (b *bridge) chatTarget(raw json.RawMessage) (*account, targetParams, types.JID, types.JID, error) {
 	p, err := decode[targetParams](raw)
 	if err != nil {
 		return nil, p, types.EmptyJID, types.EmptyJID, err
@@ -33,7 +51,7 @@ func (b *bridge) target(raw json.RawMessage) (*account, targetParams, types.JID,
 		return nil, p, types.EmptyJID, types.EmptyJID, err
 	}
 	chat, err := types.ParseJID(p.Chat)
-	if err != nil || p.ID == "" {
+	if err != nil {
 		return nil, p, types.EmptyJID, types.EmptyJID, fail("invalidInput", "Unknown message.")
 	}
 	sender := types.EmptyJID
@@ -65,16 +83,85 @@ func (b *bridge) react(ctx context.Context, raw json.RawMessage) (any, error) {
 	return a.sendNow(ctx, chat, a.client.BuildReaction(chat, sender, p.ID, p.Emoji))
 }
 
-// edit replaces the text of one of the account's own messages.
+// edit replaces the text, or the caption, of one of the account's own messages.
 func (b *bridge) edit(ctx context.Context, raw json.RawMessage) (any, error) {
 	a, p, chat, _, err := b.target(raw)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(p.Text) == "" || len(p.Text) > 65536 {
+	caption := p.Kind != "" && p.Kind != "text"
+	if strings.TrimSpace(p.Text) == "" && !caption || len(p.Text) > 65536 {
 		return nil, fail("invalidInput", "Write the new text first.")
 	}
-	return a.sendNow(ctx, chat, a.client.BuildEdit(chat, p.ID, &waE2E.Message{Conversation: proto.String(p.Text)}))
+	text, mentioned := a.numbered(ctx, chat, p.Text, p.Refs)
+	var ci *waE2E.ContextInfo
+	if len(mentioned) > 0 {
+		ci = &waE2E.ContextInfo{MentionedJID: mentioned}
+	}
+	msg := &waE2E.Message{Conversation: proto.String(text)}
+	if caption {
+		stored, ok, err := getJSON[storedMedia](ctx, a.kv, mediaName(p.Chat, p.ID))
+		if err != nil {
+			return nil, err
+		} else if !ok {
+			return nil, fail("noMedia", "Dar doesn't have what WhatsApp needs to change this caption. Change it on your phone.")
+		}
+		if msg, err = stored.captioned(text, ci); err != nil {
+			return nil, err
+		}
+	} else if ci != nil {
+		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(text), ContextInfo: ci}}
+	}
+	return a.sendNow(ctx, chat, a.client.BuildEdit(chat, p.ID, msg))
+}
+
+// mark stars a message for the account, or pins it in its chat for everyone.
+func (b *bridge) mark(ctx context.Context, raw json.RawMessage) (any, error) {
+	a, p, chat, sender, err := b.target(raw)
+	if err != nil {
+		return nil, err
+	}
+	if p.Mark == "star" {
+		if p.FromMe {
+			sender = chat // WhatsApp leaves the sender out where the chat already says it.
+		}
+		if err = a.client.SendAppState(ctx, appstate.BuildStar(chat, sender, p.ID, p.FromMe, p.On)); err != nil {
+			return nil, fail("settingFailed", "WhatsApp did not accept the change.")
+		}
+		return map[string]any{}, nil
+	}
+	kind := waE2E.PinInChatMessage_UNPIN_FOR_ALL
+	if p.On {
+		kind = waE2E.PinInChatMessage_PIN_FOR_ALL
+	}
+	msg := &waE2E.Message{PinInChatMessage: &waE2E.PinInChatMessage{
+		Key: a.client.BuildMessageKey(chat, sender, p.ID), Type: &kind, SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
+	}}
+	if p.On {
+		msg.MessageContextInfo = &waE2E.MessageContextInfo{MessageAddOnDurationInSecs: proto.Uint32(p.Seconds)}
+	}
+	return a.sendNow(ctx, chat, msg)
+}
+
+// vote sends the account's whole choice in a poll.
+func (b *bridge) vote(ctx context.Context, raw json.RawMessage) (any, error) {
+	a, p, chat, sender, err := b.target(raw)
+	if err != nil {
+		return nil, err
+	}
+	// The poll's key is stored under the form of the sender WhatsApp used for it.
+	_, known, err := a.container.store.GetMessageSecret(ctx, chat, sender, p.ID)
+	if err != nil {
+		return nil, err
+	} else if known.IsEmpty() {
+		return nil, fail("noPoll", "Dar doesn't have this poll's key, so it can't vote in it. Vote on your phone.")
+	}
+	info := &types.MessageInfo{ID: p.ID, MessageSource: types.MessageSource{Chat: chat, Sender: known, IsFromMe: p.FromMe, IsGroup: chat.Server == types.GroupServer}}
+	msg, err := a.client.BuildPollVote(ctx, info, p.Options)
+	if err != nil {
+		return nil, fail("sendFailed", "WhatsApp did not accept the vote.")
+	}
+	return a.sendNow(ctx, chat, msg)
 }
 
 // revoke deletes a message for everyone.
@@ -150,6 +237,29 @@ type person struct {
 	JID   string `json:"jid"`
 	Name  string `json:"name"`
 	Admin bool   `json:"admin,omitempty"`
+}
+
+// mentionable lists whom a message in a chat can mention. The runtime filters by name.
+func (b *bridge) mentionable(ctx context.Context, raw json.RawMessage) (any, error) {
+	a, _, chat, _, err := b.chatTarget(raw)
+	if err != nil {
+		return nil, err
+	}
+	refs := []ref{}
+	if chat.Server != types.GroupServer {
+		return map[string]any{"items": refs}, nil
+	}
+	info, err := a.client.GetGroupInfo(ctx, chat)
+	if err != nil {
+		return nil, fail("infoFailed", "WhatsApp did not send the group's members.")
+	}
+	for _, member := range info.Participants {
+		jid := a.normalize(ctx, member.JID, member.PhoneNumber)
+		if !a.isMe(jid) {
+			refs = append(refs, ref{Kind: "user", ID: jid.String(), Name: a.personName(ctx, jid, member.DisplayName)})
+		}
+	}
+	return map[string]any{"items": refs}, nil
 }
 
 // groupInfo reads a group's subject, description and members.

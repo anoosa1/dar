@@ -13,6 +13,7 @@ pub mod blobs;
 pub mod books;
 pub mod browse;
 pub mod chat;
+pub mod chat_details;
 mod conversion;
 mod desktop;
 pub mod files;

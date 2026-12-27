@@ -36,6 +36,7 @@ type dcUser struct {
 	Username   string  `json:"username"`
 	GlobalName *string `json:"global_name"`
 	Bot        bool    `json:"bot"`
+	Premium    int     `json:"premium_type"` // Nitro
 }
 
 func (u dcUser) name() string {
@@ -81,6 +82,7 @@ type dcRole struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Permissions perm   `json:"permissions"`
+	Mentionable bool   `json:"mentionable"`
 }
 
 type dcMember struct {
@@ -108,6 +110,8 @@ type dcGuild struct {
 	Channels    []dcChannel    `json:"channels"`
 	Members     []dcMember     `json:"members"`
 	VoiceStates []dcVoiceState `json:"voice_states"`
+	Emojis      []dcEmoji      `json:"emojis"`
+	Stickers    []dcSticker    `json:"stickers"`
 	Properties  *struct {
 		Name    string `json:"name"`
 		OwnerID string `json:"owner_id"`
@@ -126,8 +130,10 @@ type dcAttachment struct {
 }
 
 type dcEmoji struct {
-	ID   *string `json:"id"`
-	Name string  `json:"name"`
+	ID        *string `json:"id"`
+	Name      string  `json:"name"`
+	Animated  bool    `json:"animated"`
+	Available *bool   `json:"available"`
 }
 
 // key is how Dar names an emoji: the character itself, or "name:id" for a custom one.
@@ -163,22 +169,32 @@ type dcMessage struct {
 	MentionEveryone   bool           `json:"mention_everyone"`
 	ReferencedMessage *dcMessage     `json:"referenced_message"`
 	MessageReference  *struct {
+		Type      int    `json:"type"` // 0 reply, 1 forward
 		MessageID string `json:"message_id"`
 	} `json:"message_reference"`
+	// Snapshots are what a forward contains.
+	Snapshots []struct {
+		Message struct {
+			Content     string         `json:"content"`
+			Flags       int            `json:"flags"`
+			Attachments []dcAttachment `json:"attachments"`
+			Embeds      []dcEmbed      `json:"embeds"`
+			Stickers    []dcSticker    `json:"sticker_items"`
+			Mentions    []dcUser       `json:"mentions"`
+		} `json:"message"`
+	} `json:"message_snapshots"`
+	Poll      *dcPoll      `json:"poll"`
+	Pinned    bool         `json:"pinned"`
+	WebhookID string       `json:"webhook_id"`
 	Nonce     flexID       `json:"nonce"`
 	Reactions []dcReaction `json:"reactions"`
-}
-
-type dcEmbed struct {
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	URL         string `json:"url"`
 }
 
 type dcSticker struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	FormatType int    `json:"format_type"`
+	Available  *bool  `json:"available"`
 }
 
 // What the bridge hands the runtime for Discord.
@@ -221,8 +237,8 @@ type dcMessageOut struct {
 	// More are the files after the first.
 	More      []dcFileOut     `json:"more,omitempty"`
 	Nonce     string          `json:"nonce,omitempty"`
-	Mention   bool            `json:"mention,omitempty"`
 	Reactions []dcReactionOut `json:"reactions,omitempty"`
+	Pinned    bool            `json:"pinned,omitempty"`
 }
 
 func rawField(raw json.RawMessage, name string) (json.RawMessage, bool) {

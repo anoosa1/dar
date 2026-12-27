@@ -301,6 +301,9 @@ type sendParams struct {
 	QuotedText   string `json:"quotedText"`
 	// WhatsApp has one file per message, with the text as its caption.
 	Files []outFile `json:"files"`
+	// Kind is poll, location or contact for those; Details has what they consist of.
+	Kind    string  `json:"kind"`
+	Details details `json:"details"`
 }
 
 func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -313,22 +316,35 @@ func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	chat, err := types.ParseJID(p.Chat)
-	if err != nil || strings.TrimSpace(p.Text) == "" && len(p.Files) == 0 || len(p.Text) > 65536 || len(p.Files) > 1 {
+	bare := p.Kind == "location" || p.Kind == "contact" || len(p.Files) > 0
+	if err != nil || strings.TrimSpace(p.Text) == "" && !bare || len(p.Text) > 65536 || len(p.Files) > 1 {
 		return nil, fail("invalidInput", "The message could not be sent.")
 	}
-	msg := &waE2E.Message{Conversation: proto.String(p.Text)}
+	text, mentioned := a.numbered(ctx, chat, p.Text, p.Details.Refs)
 	var ci *waE2E.ContextInfo
 	if p.QuotedID != "" {
 		ci = &waE2E.ContextInfo{StanzaID: proto.String(p.QuotedID), QuotedMessage: &waE2E.Message{Conversation: proto.String(p.QuotedText)}}
 		if p.QuotedSender != "" {
 			ci.Participant = proto.String(p.QuotedSender)
 		}
-		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(p.Text), ContextInfo: ci}}
 	}
-	if len(p.Files) == 1 {
-		if msg, err = a.waMessage(ctx, p.Files[0], p.Text, ci); err != nil {
-			return nil, err
+	if len(mentioned) > 0 || p.Details.Forwarded > 0 {
+		if ci == nil {
+			ci = &waE2E.ContextInfo{}
 		}
+		ci.MentionedJID = mentioned
+		if p.Details.Forwarded > 0 {
+			ci.IsForwarded, ci.ForwardingScore = proto.Bool(true), proto.Uint32(p.Details.Forwarded)
+		}
+	}
+	var msg *waE2E.Message
+	if len(p.Files) == 1 {
+		msg, err = a.waMessage(ctx, p.Files[0], text, ci)
+	} else {
+		msg, err = a.waContent(p, text, ci)
+	}
+	if err != nil {
+		return nil, err
 	}
 	extra := whatsmeow.SendRequestExtra{}
 	if p.ID != "" {
@@ -338,6 +354,7 @@ func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, fail("sendFailed", "WhatsApp did not accept the message.")
 	}
+	a.rememberSent(ctx, chat, resp.ID, msg)
 	return map[string]any{"id": resp.ID, "at": resp.Timestamp.UnixMilli()}, nil
 }
 
@@ -423,6 +440,13 @@ func (a *account) handle(raw any) bool {
 			chat.Name = a.personName(ctx, chatJID, evt.Info.PushName)
 		}
 		return a.ingest(ctx, map[string]any{"kind": "messages", "chats": []chatInfo{chat}, "messages": []chatMessage{msg}})
+	case *events.Star:
+		if skipChat(evt.ChatJID) {
+			return true
+		}
+		on := evt.Action.GetStarred()
+		star := chatMessage{ID: evt.MessageID, Chat: a.normalize(ctx, evt.ChatJID, types.EmptyJID).String(), At: evt.Timestamp.UnixMilli(), FromMe: true}
+		return a.ingest(ctx, map[string]any{"kind": "changes", "messages": []chatMessage{star.change(evt.MessageID, details{Starred: &on})}})
 	case *events.MediaRetry:
 		return a.mediaRetried(ctx, evt)
 	case *events.HistorySync:
@@ -577,6 +601,10 @@ func (a *account) history(ctx context.Context, data *waHistorySync.HistorySync) 
 			if msg, ok := a.convert(ctx, evt, status); ok {
 				messages = append(messages, msg)
 				media = append(media, evt)
+				for _, change := range a.historyDetails(ctx, web, msg) {
+					messages = append(messages, change)
+					media = append(media, nil)
+				}
 			}
 			if len(messages) >= historyBatch && !flush(false) {
 				return false

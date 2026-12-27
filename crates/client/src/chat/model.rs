@@ -35,19 +35,29 @@ pub const CHAT_QUICK_REACTIONS: [&str; 6] = [
     "\u{1f64f}",
 ];
 
-pub const CHAT_EMOJI_PALETTE: [&str; 12] = [
-    "\u{1f44d}",
-    "\u{2764}\u{fe0f}",
-    "\u{1f602}",
-    "\u{1f525}",
-    "\u{1f389}",
-    "\u{1f64f}",
-    "\u{1f440}",
-    "\u{1f914}",
-    "\u{1f60a}",
-    "\u{1f62e}",
-    "\u{1f622}",
-    "\u{2705}",
+/// The emoji offered for typing and reacting, by group.
+pub const CHAT_EMOJI: [(&str, &str); 6] = [
+    ("Often used", "👍 ❤️ 😂 🔥 🎉 🙏 👀 🤔 😊 😮 😢 ✅"),
+    (
+        "Faces",
+        "😀 😃 😄 😁 😅 🤣 🙂 🙃 😉 😇 🥰 😍 🤩 😘 😋 😛 😜 🤪 😎 🤓 🧐 🥳 😏 😒 😞 😔 😟 😕 🙁 😣 😖 😫 😩 🥺 😭 😤 😠 😡 🤯 😳 🥵 🥶 😱 😨 😰 😥 😓 🤗 🫡 🤭 🤫 😶 😐 😬 🙄 😯 😴 🤤 😪 🤐 🤢 🤮 🤧 😷 🤒 🤕 🤠 😈 💀 👻 👽 🤖 💩",
+    ),
+    (
+        "People",
+        "👋 🤚 ✋ 👌 🤌 🤏 ✌️ 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ 👎 ✊ 👊 👏 🙌 🫶 👐 🤲 🤝 💪 ✍️ 🤳 🙋 🤷 🤦 🙇 🏃 💃 🕺 👶 👨‍👩‍👧 🕌 🤍 💛 🧡 💚 💙 💜 🖤 💔 💯",
+    ),
+    (
+        "Nature and food",
+        "🐶 🐱 🐻 🐼 🦊 🦁 🐸 🐵 🐔 🐧 🦅 🦋 🐝 🐢 🐟 🐪 🐐 🌹 🌸 🌻 🌴 🌵 🍀 🍂 🌍 🌙 ⭐ ☀️ ⛅ 🌧️ ⛈️ ❄️ 🌈 🌊 🍎 🍌 🍉 🍇 🍓 🥑 🍅 🍞 🧀 🍳 🍔 🍟 🍕 🌮 🍜 🍚 🍣 🍗 🍰 🎂 🍫 🍩 🍪 ☕ 🍵 🥤",
+    ),
+    (
+        "Activities and travel",
+        "⚽ 🏀 🏈 🎾 🏐 🏓 🏸 🥊 🏆 🥇 🎯 🎮 🎲 🧩 🎨 🎤 🎧 🎸 🎬 📷 🚗 🚕 🚌 🚑 🚲 🏍️ ✈️ 🚀 🚢 🚆 🏠 🏢 🏥 🏫 🕋 🏖️ ⛰️ 🏕️ 🗺️ 🎁 🎈 🎊",
+    ),
+    (
+        "Things and signs",
+        "📱 💻 ⌨️ 🖨️ 🔋 💡 🔧 🔨 ⚙️ 🔑 🔒 🔓 📦 📚 📖 📝 📌 📎 📅 📈 📉 💰 💳 🧾 ✉️ 📞 ⏰ ⏳ 🔔 🔕 🔍 🧹 💊 ❌ ❗ ❓ ⚠️ 🚫 ♻️ ➕ ➖ ➡️ ⬅️ ⬆️ ⬇️ 🔁 🆗 🆕 🔴 🟠 🟡 🟢 🔵 ⚪ ⚫ 🏁 🚩",
+    ),
 ];
 
 /// Mute choices as WhatsApp offers them; -1 is always.
@@ -411,6 +421,99 @@ pub struct ChatReaction {
     pub names: Vec<String>,
 }
 
+/// Something a message's text names: a person, a role, everyone, a channel or a custom emoji.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatRef {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub animated: bool,
+}
+
+impl ChatRef {
+    /// How the text spells it.
+    pub fn token(&self) -> String {
+        match self.kind.as_str() {
+            "channel" => format!("#{}", self.name),
+            "emoji" => format!(":{}:", self.name),
+            _ => format!("@{}", self.name),
+        }
+    }
+}
+
+/// A link's preview, a picture by address or a GIF.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ChatCard {
+    pub kind: String,
+    pub url: String,
+    pub title: String,
+    pub text: String,
+    pub site: String,
+    pub width: u32,
+    pub height: u32,
+    pub picture: bool,
+    pub video: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ChatPollOption {
+    pub id: String,
+    pub text: String,
+    pub count: u32,
+    pub me: bool,
+    pub names: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ChatPoll {
+    pub options: Vec<ChatPollOption>,
+    /// How many answers one person may choose; 0 is any number.
+    pub max: u32,
+    pub ends: f64,
+    pub closed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ChatPlace {
+    pub lat: f64,
+    pub lon: f64,
+    pub address: String,
+    pub live: bool,
+    pub picture: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatPerson {
+    pub name: String,
+    pub phones: Vec<String>,
+}
+
+/// What a message has besides text and files.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ChatDetails {
+    pub refs: Vec<ChatRef>,
+    pub forwarded: u32,
+    pub cards: Vec<ChatCard>,
+    pub poll: Option<ChatPoll>,
+    pub place: Option<ChatPlace>,
+    pub people: Vec<ChatPerson>,
+    pub error: String,
+}
+
+/// What someone was writing in a chat.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatDraft {
+    pub text: String,
+    pub refs: Vec<ChatRef>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatMessage {
@@ -431,9 +534,24 @@ pub struct ChatMessage {
     pub deleted: bool,
     pub files: Vec<ChatMedia>,
     pub reactions: Vec<ChatReaction>,
+    pub details: ChatDetails,
+    pub starred: bool,
+    pub pinned: bool,
 }
 
 impl ChatMessage {
+    /// One line that stands for the message in a reply bar or a list.
+    pub fn summary(&self) -> String {
+        if !self.text.is_empty() {
+            return self.text.clone();
+        }
+        match self.details.cards.first() {
+            Some(card) if !card.title.is_empty() => card.title.clone(),
+            Some(card) if self.kind == "text" => card.url.clone(),
+            _ => kind_label(&self.kind).to_owned(),
+        }
+    }
+
     pub fn file(&self, index: usize, platform: &str) -> ChatFile {
         let media = self.files.get(index).cloned().unwrap_or_default();
         ChatFile {
@@ -698,6 +816,23 @@ pub fn media_url(thread_id: &str, message_id: &str, index: usize) -> String {
             ("index", &index)
         ])
     )
+}
+
+/// Where a picture that is not an attachment is: `emoji`, `sticker`, `gif` or `preview` with
+/// its ID or address, or a message's card or place.
+pub fn picture_url(pairs: &[(&str, &str)]) -> String {
+    format!("{BASE}/picture?{}", search_params(pairs))
+}
+
+/// A custom Discord emoji, kept as `name:id` in reactions.
+pub fn custom_emoji(emoji: &str) -> Option<ChatRef> {
+    let (name, id) = emoji.split_once(':')?;
+    (emoji_label(emoji) != emoji).then(|| ChatRef {
+        kind: "emoji".into(),
+        id: id.into(),
+        name: name.into(),
+        animated: false,
+    })
 }
 
 pub fn clock(seconds: u32) -> String {

@@ -19,16 +19,19 @@ type chatMessage struct {
 	FromMe     bool   `json:"fromMe"`
 	At         int64  `json:"at"`
 	// Kind is text, image, video, audio, voice, document, sticker, location,
-	// contact, poll, unsupported, or edit/revoke changing Target.
-	Kind         string `json:"kind"`
-	Text         string `json:"text,omitempty"`
-	FileName     string `json:"fileName,omitempty"`
-	Target       string `json:"target,omitempty"`
-	QuotedID     string `json:"quotedId,omitempty"`
-	QuotedSender string `json:"quotedSender,omitempty"`
-	QuotedText   string `json:"quotedText,omitempty"`
-	Status       string `json:"status,omitempty"`
+	// contact, poll, unsupported, or edit/revoke/change changing Target.
+	Kind         string     `json:"kind"`
+	Text         string     `json:"text,omitempty"`
+	FileName     string     `json:"fileName,omitempty"`
+	Target       string     `json:"target,omitempty"`
+	QuotedID     string     `json:"quotedId,omitempty"`
+	QuotedSender string     `json:"quotedSender,omitempty"`
+	QuotedText   string     `json:"quotedText,omitempty"`
+	Status       string     `json:"status,omitempty"`
 	Media        *mediaInfo `json:"media,omitempty"`
+	Details      *details   `json:"details,omitempty"`
+	// Mention says that the message calls the account.
+	Mention bool `json:"mention,omitempty"`
 }
 
 // chatInfo is what the runtime stores about a chat.
@@ -97,6 +100,8 @@ func contextOf(msg *waE2E.Message) *waE2E.ContextInfo {
 	for _, ci := range []*waE2E.ContextInfo{
 		msg.GetExtendedTextMessage().GetContextInfo(), msg.GetImageMessage().GetContextInfo(), msg.GetVideoMessage().GetContextInfo(),
 		msg.GetAudioMessage().GetContextInfo(), msg.GetDocumentMessage().GetContextInfo(), msg.GetStickerMessage().GetContextInfo(),
+		pollOf(msg).GetContextInfo(), msg.GetLocationMessage().GetContextInfo(), msg.GetLiveLocationMessage().GetContextInfo(),
+		msg.GetContactMessage().GetContextInfo(), msg.GetContactsArrayMessage().GetContextInfo(),
 	} {
 		if ci != nil {
 			return ci
@@ -124,21 +129,16 @@ func kindOf(msg *waE2E.Message) (kind, text, fileName string, ok bool) {
 		return "document", text, msg.GetDocumentMessage().GetFileName(), true
 	case msg.GetStickerMessage() != nil:
 		return "sticker", "", "", true
-	case msg.GetLocationMessage() != nil || msg.GetLiveLocationMessage() != nil:
+	case msg.GetLiveLocationMessage() != nil:
+		return "location", msg.GetLiveLocationMessage().GetCaption(), "", true
+	case msg.GetLocationMessage() != nil:
 		return "location", msg.GetLocationMessage().GetName(), "", true
 	case msg.GetContactMessage() != nil:
 		return "contact", msg.GetContactMessage().GetDisplayName(), "", true
 	case msg.GetContactsArrayMessage() != nil:
 		return "contact", msg.GetContactsArrayMessage().GetDisplayName(), "", true
-	case msg.GetPollCreationMessage() != nil || msg.GetPollCreationMessageV2() != nil || msg.GetPollCreationMessageV3() != nil:
-		poll := msg.GetPollCreationMessage()
-		if poll == nil {
-			poll = msg.GetPollCreationMessageV2()
-		}
-		if poll == nil {
-			poll = msg.GetPollCreationMessageV3()
-		}
-		return "poll", poll.GetName(), "", true
+	case pollOf(msg) != nil:
+		return "poll", pollOf(msg).GetName(), "", true
 	case msg.GetEventMessage() != nil || msg.GetGroupInviteMessage() != nil || msg.GetOrderMessage() != nil ||
 		msg.GetTemplateMessage() != nil || msg.GetButtonsMessage() != nil || msg.GetListMessage() != nil || msg.GetInteractiveMessage() != nil:
 		return "unsupported", "", "", true
@@ -170,13 +170,34 @@ func (a *account) convert(ctx context.Context, evt *events.Message, status strin
 		}
 		return out, out.Target != ""
 	}
+	if pin := msg.GetPinInChatMessage(); pin != nil {
+		on := pin.GetType() == waE2E.PinInChatMessage_PIN_FOR_ALL
+		d := details{Pinned: &on}
+		if length := msg.GetMessageContextInfo().GetMessageAddOnDurationInSecs(); on && length > 0 {
+			d.PinnedUntil = out.At + int64(length)*1000
+		}
+		return out.change(pin.GetKey().GetID(), d), pin.GetKey().GetID() != ""
+	}
+	if update := msg.GetPollUpdateMessage(); update != nil {
+		choice, err := a.client.DecryptPollVote(ctx, evt)
+		if err != nil {
+			a.bridge.log.Warnf("A vote for %s could not be read: %v", a.id[:8], err)
+			return out, false
+		}
+		if !info.IsFromMe {
+			out.SenderName = a.personName(ctx, sender, info.PushName)
+		}
+		return out.change(update.GetPollCreationMessageKey().GetID(), details{Vote: voteOf(choice)}), true
+	}
 	if protocol := msg.GetProtocolMessage(); protocol != nil {
 		switch protocol.GetType() {
 		case waE2E.ProtocolMessage_REVOKE:
 			out.Kind, out.Target = "revoke", protocol.GetKey().GetID()
 			return out, out.Target != ""
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
-			out.Kind, out.Target, out.Text = "edit", protocol.GetKey().GetID(), textOf(protocol.GetEditedMessage())
+			edited := protocol.GetEditedMessage()
+			text, d := a.detailsOf(ctx, edited, textOf(edited))
+			out.Kind, out.Target, out.Text, out.Details = "edit", protocol.GetKey().GetID(), text, d.orNil()
 			return out, out.Target != ""
 		}
 		return out, false
@@ -185,7 +206,10 @@ func (a *account) convert(ctx context.Context, evt *events.Message, status strin
 	if !ok {
 		return out, false
 	}
-	out.Kind, out.Text, out.FileName = kind, text, fileName
+	out.Kind, out.FileName = kind, fileName
+	var d details
+	out.Text, d = a.detailsOf(ctx, msg, text)
+	out.Details, out.Mention = d.orNil(), !info.IsFromMe && a.mentionsMe(d.Refs)
 	if ci := contextOf(msg); ci != nil && ci.GetStanzaID() != "" {
 		out.QuotedID = ci.GetStanzaID()
 		if participant, err := types.ParseJID(ci.GetParticipant()); err == nil {
@@ -194,6 +218,7 @@ func (a *account) convert(ctx context.Context, evt *events.Message, status strin
 		}
 		if quoted := ci.GetQuotedMessage(); quoted != nil {
 			_, out.QuotedText, _, _ = kindOf(quoted)
+			out.QuotedText, _ = a.detailsOf(ctx, quoted, out.QuotedText)
 		}
 	}
 	return out, true

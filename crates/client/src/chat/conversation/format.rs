@@ -1,6 +1,8 @@
-//! Safe inline message text formatting: linkification, Discord mentions, and inline Markdown.
+//! Safe inline message text formatting: linkification, mentions, custom emoji, and inline Markdown.
 
 use leptos::prelude::*;
+
+use super::super::{ChatRef, picture_url};
 
 /// A parsed inline fragment within a single line of a chat message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8,6 +10,7 @@ pub(crate) enum Token {
     Text(String),
     Link { url: String, display: String },
     Mention(String),
+    Emoji(ChatRef),
     Code(String),
     Bold(Vec<Token>),
     Italic(Vec<Token>),
@@ -15,6 +18,39 @@ pub(crate) enum Token {
 }
 
 const MAX_DEPTH: u8 = 4;
+
+/// How a text is read: with Markdown or not, and what it names, longest first.
+pub(crate) struct Style {
+    markdown: bool,
+    /// Messages stored before Dar kept what they name: anything after an @ is a mention.
+    guess: bool,
+    refs: Vec<(String, ChatRef)>,
+}
+
+impl Style {
+    pub(crate) fn new(markdown: bool, discord: bool, refs: &[ChatRef]) -> Self {
+        let mut refs: Vec<_> = refs.iter().map(|r| (r.token(), r.clone())).collect();
+        refs.sort_by_key(|(token, _)| std::cmp::Reverse(token.len()));
+        Self {
+            markdown,
+            guess: discord && refs.is_empty(),
+            refs,
+        }
+    }
+
+    fn named(&self, rest: &str) -> Option<&(String, ChatRef)> {
+        rest.starts_with(['@', '#', ':'])
+            .then(|| self.refs.iter().find(|(token, _)| rest.starts_with(token)))
+            .flatten()
+    }
+}
+
+/// The first web address in a text.
+pub(crate) fn first_link(text: &str) -> Option<&str> {
+    text.match_indices("http")
+        .find_map(|(i, _)| parse_url(text, i))
+        .map(|(_, url)| url)
+}
 
 fn prev_char(s: &str, idx: usize) -> Option<char> {
     s[..idx].chars().next_back()
@@ -184,18 +220,13 @@ fn find_closing_italic(s: &str, start: usize, delim: char) -> Option<usize> {
     None
 }
 
-fn parse_inline_depth(
-    s: &str,
-    format_markdown: bool,
-    is_discord: bool,
-    depth: u8,
-) -> Vec<Token> {
+fn parse_inline_depth(s: &str, style: &Style, depth: u8) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut i = 0;
     while i < s.len() {
         let rest = &s[i..];
 
-        if format_markdown && rest.starts_with('`') {
+        if style.markdown && rest.starts_with('`') {
             if let Some(close) = find_inline_code_end(s, i + 1) {
                 tokens.push(Token::Code(s[i + 1..close].to_owned()));
                 i = close + 1;
@@ -215,17 +246,28 @@ fn parse_inline_depth(
             continue;
         }
 
-        if is_discord && let Some((end, tok)) = parse_mention(s, i) {
+        if let Some((token, named)) = style.named(rest) {
+            tokens.push(if named.kind == "emoji" {
+                Token::Emoji(named.clone())
+            } else {
+                Token::Mention(token.clone())
+            });
+            i += token.len();
+            continue;
+        }
+
+        if style.guess
+            && let Some((end, tok)) = parse_mention(s, i)
+        {
             tokens.push(Token::Mention(tok.to_owned()));
             i = end;
             continue;
         }
 
-        if format_markdown && depth < MAX_DEPTH {
+        if style.markdown && depth < MAX_DEPTH {
             if rest.starts_with("**") {
                 if let Some(close) = find_closing_pair(s, i + 2, "**") {
-                    let inner =
-                        parse_inline_depth(&s[i + 2..close], format_markdown, is_discord, depth + 1);
+                    let inner = parse_inline_depth(&s[i + 2..close], style, depth + 1);
                     tokens.push(Token::Bold(inner));
                     i = close + 2;
                 } else {
@@ -237,8 +279,7 @@ fn parse_inline_depth(
 
             if rest.starts_with("~~") {
                 if let Some(close) = find_closing_pair(s, i + 2, "~~") {
-                    let inner =
-                        parse_inline_depth(&s[i + 2..close], format_markdown, is_discord, depth + 1);
+                    let inner = parse_inline_depth(&s[i + 2..close], style, depth + 1);
                     tokens.push(Token::Strike(inner));
                     i = close + 2;
                 } else {
@@ -250,8 +291,7 @@ fn parse_inline_depth(
 
             if let Some(delim) = rest.chars().next().filter(|&c| c == '*' || c == '_') {
                 if let Some(close) = find_closing_italic(s, i, delim) {
-                    let inner =
-                        parse_inline_depth(&s[i + 1..close], format_markdown, is_discord, depth + 1);
+                    let inner = parse_inline_depth(&s[i + 1..close], style, depth + 1);
                     tokens.push(Token::Italic(inner));
                     i = close + 1;
                     continue;
@@ -267,15 +307,11 @@ fn parse_inline_depth(
     tokens
 }
 
-pub(crate) fn parse_lines(
-    text: &str,
-    format_markdown: bool,
-    is_discord: bool,
-) -> Vec<Vec<Token>> {
+pub(crate) fn parse_lines(text: &str, style: &Style) -> Vec<Vec<Token>> {
     text.split('\n')
         .map(|line| {
             let line = line.strip_suffix('\r').unwrap_or(line);
-            parse_inline_depth(line, format_markdown, is_discord, 0)
+            parse_inline_depth(line, style, 0)
         })
         .collect()
 }
@@ -291,6 +327,7 @@ fn render_token(token: Token) -> AnyView {
             <span class="chat-mention">{tok}</span>
         }
         .into_any(),
+        Token::Emoji(emoji) => view! { <CustomEmoji emoji=emoji/> }.into_any(),
         Token::Code(code) => view! {
             <code class="chat-inline-code">{code}</code>
         }
@@ -314,9 +351,35 @@ fn render_tokens(tokens: Vec<Token>) -> AnyView {
     tokens.into_iter().map(render_token).collect_view().into_any()
 }
 
-/// Renders message text into Leptos views with linkification, Discord mentions, and inline Markdown.
-pub fn render_message_text(text: &str, format_markdown: bool, is_discord: bool) -> AnyView {
-    let lines = parse_lines(text, format_markdown, is_discord);
+/// A Discord server's own emoji, or its name when the picture can't be had.
+#[component]
+pub(crate) fn CustomEmoji(emoji: ChatRef) -> impl IntoView {
+    let animated = if emoji.animated { "1" } else { "" };
+    let name = emoji.token();
+    let url = picture_url(&[("emoji", &emoji.id), ("animated", animated)]);
+    let missing = RwSignal::new(false);
+    move || {
+        if missing.get() {
+            view! { <span class="chat-emoji-name">{name.clone()}</span> }.into_any()
+        } else {
+            view! {
+                <img
+                    class="chat-custom-emoji"
+                    src=url.clone()
+                    alt=name.clone()
+                    title=name.clone()
+                    loading="lazy"
+                    on:error=move |_| missing.set(true)
+                />
+            }
+            .into_any()
+        }
+    }
+}
+
+/// Renders message text into Leptos views with links, mentions, custom emoji and inline Markdown.
+pub(crate) fn render_message_text(text: &str, style: &Style) -> AnyView {
+    let lines = parse_lines(text, style);
     let total = lines.len();
     lines
         .into_iter()
@@ -338,7 +401,7 @@ mod tests {
     use super::*;
 
     fn parse_one(text: &str, format_markdown: bool, is_discord: bool) -> Vec<Token> {
-        let mut lines = parse_lines(text, format_markdown, is_discord);
+        let mut lines = parse_lines(text, &Style::new(format_markdown, is_discord, &[]));
         assert_eq!(lines.len(), 1);
         lines.pop().unwrap()
     }
@@ -431,13 +494,52 @@ mod tests {
     }
 
     #[test]
+    fn shows_what_a_message_names() {
+        let named = |kind: &str, name: &str| ChatRef {
+            kind: kind.into(),
+            id: "1".into(),
+            name: name.into(),
+            animated: false,
+        };
+        let refs = [
+            named("user", "Ann"),
+            named("user", "Ann Lee"),
+            named("channel", "general"),
+            named("emoji", "wave"),
+        ];
+        assert_eq!(
+            parse_lines(
+                "Hi @Ann Lee, see #general :wave: @other",
+                &Style::new(true, true, &refs)
+            ),
+            vec![vec![
+                Token::Text("Hi ".into()),
+                Token::Mention("@Ann Lee".into()),
+                Token::Text(", see ".into()),
+                Token::Mention("#general".into()),
+                Token::Text(" ".into()),
+                Token::Emoji(refs[3].clone()),
+                Token::Text(" @other".into()),
+            ]]
+        );
+        assert_eq!(
+            first_link("ahttp x http://a.example/b, https://c.example"),
+            Some("http://a.example/b")
+        );
+        assert_eq!(first_link("nothing"), None);
+    }
+
+    #[test]
     fn keeps_unclosed_delimiters_literal_and_splits_lines() {
         assert_eq!(
             parse_one("**unclosed *also `open ~~nope", true, false),
             vec![Token::Text("**unclosed *also `open ~~nope".into())]
         );
         assert_eq!(
-            parse_lines("Are we still on for dinner?\nYes!", true, false),
+            parse_lines(
+                "Are we still on for dinner?\nYes!",
+                &Style::new(true, false, &[])
+            ),
             vec![
                 vec![Token::Text("Are we still on for dinner?".into())],
                 vec![Token::Text("Yes!".into())],

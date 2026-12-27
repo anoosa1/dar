@@ -1,15 +1,18 @@
 //! Open conversation sheet: message stream, in-chat find, unread divider, quote jump, and composer.
 
+mod cards;
 mod composer;
+mod dialogs;
 mod find;
 mod format;
 mod lightbox;
+mod mentions;
 mod messages;
 mod outbox;
+mod picker;
 mod recorder;
 mod voice_note;
 
-pub use format::render_message_text;
 pub use lightbox::MediaLightbox;
 
 use std::collections::{BTreeMap, HashSet};
@@ -23,20 +26,23 @@ use leptos::task::spawn_local;
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 
-use composer::Composer;
+use composer::{Carried, Composer};
+use dialogs::ForwardDialog;
 use find::FindBar;
-use messages::Bubble;
+use messages::{Act, Bubble};
 use outbox::{Outbox, done, upload, upload_ids};
+use picker::{Picked, Picker};
 use recorder::Recorder;
 
 use super::{
-    BASE, ChatAccount, ChatAvatar, ChatFile, ChatMessage, ChatMessagePage, ChatPrefs, ChatSetting,
-    Confirm, ConfirmAction, LightboxItem, RunFuture, chat_time_key, day_label, message_of,
-    mute_menu_items, muted, narrow, phone_of, platform_name, search_params, window_clipboard_write,
+    BASE, ChatAccount, ChatAvatar, ChatDetails, ChatDraft, ChatFile, ChatMessage, ChatMessagePage,
+    ChatPrefs, ChatSetting, ChatThread, Confirm, ConfirmAction, LightboxItem, RunFuture,
+    chat_time_key, day_label, message_of, mute_menu_items, muted, narrow, phone_of, platform_name,
+    search_params, window_clipboard_write,
 };
 use crate::api::{self, BrowserSession};
 use crate::icons::Icon;
-use crate::ui::{ActionMenu, MenuAction, document, listen, window};
+use crate::ui::{ActionMenu, Dialog, MenuAction, document, listen, window};
 
 #[derive(Clone, Default, PartialEq)]
 struct Older {
@@ -101,7 +107,12 @@ pub fn Conversation(
     epoch: RwSignal<u32>,
     info: RwSignal<bool>,
     #[prop(into)] prefs: Signal<ChatPrefs>,
-    drafts: RwSignal<BTreeMap<String, String>>,
+    drafts: RwSignal<BTreeMap<String, ChatDraft>>,
+    /// A chat and a message in it to go to, from a list of messages.
+    jump: RwSignal<Option<(String, String)>>,
+    on_open_chat: Callback<ChatThread>,
+    /// Shows the starred messages of the account, or the pinned ones of this chat.
+    on_marked: Callback<bool>,
     on_close: Callback<()>,
     on_notice: Callback<String>,
     on_save: Callback<ChatFile>,
@@ -116,6 +127,9 @@ pub fn Conversation(
     let older = RwSignal::new(Older::default());
     let loading_older = RwSignal::new(false);
     let text = RwSignal::new(String::new());
+    let carried = Carried::new();
+    let forwarding: RwSignal<Option<ChatMessage>> = RwSignal::new(None);
+    let reacting: RwSignal<Option<ChatMessage>> = RwSignal::new(None);
     let reply: RwSignal<Option<ChatMessage>> = RwSignal::new(None);
     let editing: RwSignal<Option<ChatMessage>> = RwSignal::new(None);
     let sending = RwSignal::new(false);
@@ -474,6 +488,18 @@ pub fn Conversation(
             seek.set(qid);
         }
     });
+    Effect::new(move |_| {
+        let target = jump.with(|j| {
+            j.as_ref()
+                .filter(|(chat, _)| thread_id.with_value(|id| id == chat))
+                .map(|(_, message)| message.clone())
+        });
+        if let Some(message) = target {
+            jump.set(None);
+            tries.set_value(0);
+            jump_quote.try_run(message);
+        }
+    });
 
     let thread = Memo::new(move |_| page.with(|p| p.as_ref().map(|p| p.thread.clone())));
     let name = Memo::new(move |_| {
@@ -578,10 +604,11 @@ pub fn Conversation(
                 return;
             }
             sending.set(true);
+            let refs = carried.refs_in(&body);
             spawn_local(async move {
                 match post(
                     "edit",
-                    json!({ "messageId": target.message_id, "text": body }),
+                    json!({ "messageId": target.message_id, "text": body, "refs": refs }),
                 )
                 .await
                 {
@@ -591,7 +618,8 @@ pub fn Conversation(
                         let draft = drafts
                             .try_with_untracked(|d| d.get(&id).cloned().unwrap_or_default())
                             .unwrap_or_default();
-                        text.try_set(draft);
+                        carried.refs.try_set(draft.refs);
+                        text.try_set(draft.text);
                         load().await;
                     }
                     Err(cause) => {
@@ -610,6 +638,8 @@ pub fn Conversation(
         // The composer clears at once and drops the thread's draft synchronously; both restore on failure.
         let files = outbox.take();
         let quoted = reply.get_untracked();
+        let refs = carried.refs_in(&body);
+        let card = carried.card.get_untracked().map(|c| c.url);
         let id = thread_id.get_value();
         sending.set(true);
         stick.set_value(true);
@@ -621,6 +651,12 @@ pub fn Conversation(
         });
         spawn_local(async move {
             let mut payload = json!({ "text": body, "uploads": upload_ids(&files) });
+            if !refs.is_empty() {
+                payload["refs"] = json!(refs);
+            }
+            if let Some(url) = card {
+                payload["card"] = Value::String(url);
+            }
             if let Some(q) = &quoted {
                 payload["quotedId"] = Value::String(q.message_id.clone());
             }
@@ -634,10 +670,12 @@ pub fn Conversation(
                     text.try_update(|t| {
                         if t.is_empty() {
                             *t = body.clone();
+                            carried.refs.try_set(refs.clone());
                         }
                     });
                     drafts.try_update(|d| {
-                        d.entry(id).or_insert_with(|| body.clone());
+                        d.entry(id)
+                            .or_insert_with(|| ChatDraft { text: body, refs });
                     });
                     reply.try_update(|r| {
                         if r.is_none() {
@@ -683,6 +721,44 @@ pub fn Conversation(
             focus_input();
         });
     };
+    let send_extra = Callback::new(
+        move |(mut payload, told): (Value, Callback<Result<(), String>>)| {
+            let quoted = reply.get_untracked();
+            if let Some(q) = &quoted {
+                payload["quotedId"] = Value::String(q.message_id.clone());
+            }
+            spawn_local(async move {
+                match post("send", payload).await {
+                    Ok(()) => {
+                        stick.try_set_value(true);
+                        reply.try_set(None);
+                        told.try_run(Ok(()));
+                        load().await;
+                    }
+                    Err(cause) => {
+                        told.try_run(Err(message_of(&cause)));
+                    }
+                }
+            });
+        },
+    );
+    // A contact's number opens as a chat of this account.
+    let message_number = move |phone: String| {
+        let account_id = account.with_untracked(|a| a.id.clone());
+        let csrf = csrf.get_value();
+        spawn_local(async move {
+            let body = json!({ "accountId": account_id, "phone": phone });
+            match api::send::<ChatThread>(&format!("{BASE}/chats"), "POST", Some(body), &csrf).await
+            {
+                Ok(thread) => {
+                    on_open_chat.try_run(thread);
+                }
+                Err(cause) => {
+                    on_notice.try_run(message_of(&cause));
+                }
+            }
+        });
+    };
     let act = move |path: &'static str, m: ChatMessage, mut body: Value| {
         body["messageId"] = Value::String(m.message_id);
         async move {
@@ -713,6 +789,70 @@ pub fn Conversation(
                 }
             }
         });
+    };
+    let react = move |m: ChatMessage, emoji: String, remove: bool| {
+        let mut body = json!({ "emoji": emoji });
+        if remove {
+            body["remove"] = Value::Bool(true);
+        }
+        act_now("react", m, body);
+    };
+    let on_act = move |m: ChatMessage, what: Act| match what {
+        Act::Reply => {
+            editing.set(None);
+            reply.set(Some(m));
+            focus_input();
+        }
+        Act::Copy => {
+            window_clipboard_write(&m.text);
+            on_notice.try_run("Copied".into());
+        }
+        Act::React(emoji, remove) => react(m, emoji, remove),
+        Act::ReactMore => reacting.set(Some(m)),
+        Act::Forward => forwarding.set(Some(m)),
+        Act::Star(on) => act_now("mark", m, json!({ "mark": "star", "on": on })),
+        Act::Pin(Some(seconds)) => act_now(
+            "mark",
+            m,
+            json!({ "mark": "pin", "on": true, "seconds": seconds }),
+        ),
+        Act::Pin(None) => act_now("mark", m, json!({ "mark": "pin", "on": false })),
+        Act::Vote(ids) => act_now("vote", m, json!({ "ids": ids })),
+        Act::Message(phone) => message_number(phone),
+        Act::Edit => {
+            reply.set(None);
+            carried.refs.set(m.details.refs.clone());
+            text.set(m.text.clone());
+            editing.set(Some(m));
+            focus_input();
+        }
+        Act::Revoke => {
+            let run: Arc<dyn Fn() -> RunFuture + Send + Sync> =
+                Arc::new(move || Box::pin(act("revoke", m.clone(), json!({}))));
+            confirm.set(Some(Confirm {
+                title: "Delete for everyone?".into(),
+                text: "This message is removed for everyone in the chat. People may already have seen it.".into(),
+                action: "Delete for everyone".into(),
+                run,
+            }));
+        }
+        Act::DeleteForMe => {
+            let run: Arc<dyn Fn() -> RunFuture + Send + Sync> =
+                Arc::new(move || Box::pin(act("deleteForMe", m.clone(), json!({}))));
+            let text = if discord.get_untracked() {
+                "This removes the message from Dar only. Discord keeps it."
+            } else {
+                "This removes the message from Dar only. WhatsApp and your phone keep it."
+            };
+            confirm.set(Some(Confirm {
+                title: "Delete from Dar?".into(),
+                text: text.into(),
+                action: "Delete".into(),
+                run,
+            }));
+        }
+        Act::Retry => act_now("retry", m, json!({})),
+        Act::Discard => act_now("discard", m, json!({})),
     };
     let quiet = Memo::new(move |_| thread.with(|t| t.as_ref().is_some_and(muted)));
     let chat_actions = move || {
@@ -754,6 +894,16 @@ pub fn Conversation(
                 ),
             );
         }
+        actions.push(
+            MenuAction::new("Pinned messages", "pin")
+                .separator()
+                .run(move || {
+                    on_marked.try_run(true);
+                }),
+        );
+        actions.push(MenuAction::new("Starred messages", "star").run(move || {
+            on_marked.try_run(false);
+        }));
         actions
     };
 
@@ -1065,6 +1215,11 @@ pub fn Conversation(
                             r.mine.hash(&mut h);
                             r.names.hash(&mut h);
                         }
+                        m.starred.hash(&mut h);
+                        m.pinned.hash(&mut h);
+                        if m.details != ChatDetails::default() {
+                            format!("{:?}", m.details).hash(&mut h);
+                        }
                         row.day.hash(&mut h);
                         row.new_here.hash(&mut h);
                         row.tail.hash(&mut h);
@@ -1091,56 +1246,7 @@ pub fn Conversation(
                                 found_id=found
                                 flash_id=flashed
                                 on_save=on_save
-                                on_reply=Callback::new(move |_| {
-                                    editing.set(None);
-                                    reply.set(Some(m_save.get_value()));
-                                    focus_input();
-                                })
-                                on_copy=Callback::new(move |_| {
-                                    window_clipboard_write(&m_save.with_value(|m| m.text.clone()));
-                                    on_notice.try_run("Copied".into());
-                                })
-                                on_react=Callback::new(move |(emoji, remove): (String, bool)| {
-                                    let mut body = json!({ "emoji": emoji });
-                                    if remove {
-                                        body["remove"] = Value::Bool(true);
-                                    }
-                                    act_now("react", m_save.get_value(), body);
-                                })
-                                on_edit=Callback::new(move |_| {
-                                    reply.set(None);
-                                    let m = m_save.get_value();
-                                    text.set(m.text.clone());
-                                    editing.set(Some(m));
-                                    focus_input();
-                                })
-                                on_revoke=Callback::new(move |_| {
-                                    let run: Arc<dyn Fn() -> RunFuture + Send + Sync> =
-                                        Arc::new(move || Box::pin(act("revoke", m_save.get_value(), json!({}))));
-                                    confirm.set(Some(Confirm {
-                                        title: "Delete for everyone?".into(),
-                                        text: "This message is removed for everyone in the chat. People may already have seen it.".into(),
-                                        action: "Delete for everyone".into(),
-                                        run,
-                                    }));
-                                })
-                                on_delete_for_me=Callback::new(move |_| {
-                                    let run: Arc<dyn Fn() -> RunFuture + Send + Sync> =
-                                        Arc::new(move || Box::pin(act("deleteForMe", m_save.get_value(), json!({}))));
-                                    let text = if discord.get_untracked() {
-                                        "This removes the message from Dar only. Discord keeps it."
-                                    } else {
-                                        "This removes the message from Dar only. WhatsApp and your phone keep it."
-                                    };
-                                    confirm.set(Some(Confirm {
-                                        title: "Delete from Dar?".into(),
-                                        text: text.into(),
-                                        action: "Delete".into(),
-                                        run,
-                                    }));
-                                })
-                                on_retry=Callback::new(move |_| act_now("retry", m_save.get_value(), json!({})))
-                                on_discard=Callback::new(move |_| act_now("discard", m_save.get_value(), json!({})))
+                                on_act=Callback::new(move |what| on_act(m_save.get_value(), what))
                                 on_jump_quote=jump_quote
                                 on_open_lightbox=on_lightbox
                             />
@@ -1171,7 +1277,9 @@ pub fn Conversation(
             </div>
             <Composer
                 thread_id=thread_id.get_value()
+                account_id=account.with_untracked(|a| a.id.clone())
                 text=text
+                carried=carried
                 reply=reply
                 editing=editing
                 sending=sending
@@ -1179,6 +1287,7 @@ pub fn Conversation(
                 shown=shown
                 discord=discord
                 channel=channel
+                group=Signal::derive(move || group.get() || channel.get())
                 can_send=can_send
                 prefs=prefs
                 drafts=drafts
@@ -1187,8 +1296,52 @@ pub fn Conversation(
                 recorder=recorder
                 on_send=Callback::new(move |_| send())
                 on_send_voice=Callback::new(move |_| send_voice())
+                on_send_extra=send_extra
                 on_notice=on_notice
             />
+            {move || forwarding.get().map(|m| {
+                let message_id = m.message_id.clone();
+                view! {
+                    <ForwardDialog
+                        message=m
+                        on_send=Callback::new(move |(mut body, told): (Value, Callback<Result<(), String>>)| {
+                            body["messageId"] = Value::String(message_id.clone());
+                            spawn_local(async move {
+                                let sent = post("forward", body).await.map_err(|e| message_of(&e));
+                                if sent.is_ok() {
+                                    on_notice.try_run("Forwarded".into());
+                                }
+                                told.try_run(sent);
+                                load().await;
+                            });
+                        })
+                        on_close=Callback::new(move |_| forwarding.set(None))
+                    />
+                }
+            })}
+            {move || reacting.get().map(|m| {
+                let m = StoredValue::new(m);
+                view! {
+                    <Dialog title="React" on_close=Callback::new(move |_| reacting.set(None))>
+                        <div class="chat-dialog">
+                            <Picker
+                                thread_id=thread_id.get_value()
+                                discord=discord.get_untracked()
+                                only_emoji=true
+                                on_pick=Callback::new(move |what: Picked| {
+                                    let emoji = match what {
+                                        Picked::Emoji(emoji) => emoji.to_owned(),
+                                        Picked::Custom(r) => format!("{}:{}", r.name, r.id),
+                                        _ => return,
+                                    };
+                                    reacting.set(None);
+                                    react(m.get_value(), emoji, false);
+                                })
+                            />
+                        </div>
+                    </Dialog>
+                }
+            })}
             {move || confirm.get().map(|c| view! {
                 <ConfirmAction confirm=c on_close=Callback::new(move |_| confirm.set(None))/>
             })}

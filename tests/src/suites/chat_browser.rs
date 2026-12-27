@@ -521,7 +521,10 @@ pub async fn chat_browser_journey(t: &Ctx) -> Result<()> {
         .get_by_role("button", regex(r"^👍 2\. React with 👍"))
         .wait_for()
         .await?;
-    painless.get_by_text(contains(":party:")).wait_for().await?;
+    painless
+        .locator(".chat-reactions :is(img[alt=':party:'], .chat-emoji-name)")
+        .wait_for()
+        .await?;
     let dc_box = channel.get_by_label(contains("Message #general"));
     dc_box.fill("hello from Dar").await?;
     dc_box.press("Enter").await?;

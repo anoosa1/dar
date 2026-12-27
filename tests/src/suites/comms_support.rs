@@ -676,10 +676,50 @@ impl BridgeState {
                 let now = now_ms();
                 Ok(json!({ "id": format!("X{now}"), "at": now }))
             }
-            "chatSetting" => {
-                self.log_with_params("chatSetting", &params);
+            "chatSetting" | "mark" | "vote" => {
+                self.log_with_params(method, &params);
                 Ok(json!({}))
             }
+            "mentionable" => {
+                self.log_with_params(method, &params);
+                let query = params["query"].as_str().unwrap_or_default().to_lowercase();
+                let known = if self.discord.lock().unwrap().contains(&account) {
+                    json!([
+                        { "kind": "user", "id": "200", "name": "lina.k" },
+                        { "kind": "user", "id": "300", "name": "tarek" },
+                        { "kind": "everyone", "id": "here", "name": "here" },
+                        { "kind": "role", "id": "801", "name": "Admins" },
+                        { "kind": "channel", "id": "911", "name": "general" },
+                        { "kind": "channel", "id": "912", "name": "nixos" }
+                    ])
+                } else {
+                    json!([
+                        { "kind": "user", "id": "15550004444@s.whatsapp.net", "name": "Mama" },
+                        { "kind": "user", "id": "15550005555@s.whatsapp.net", "name": "Baba" }
+                    ])
+                };
+                let items: Vec<&Value> = known
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| {
+                        r["name"]
+                            .as_str()
+                            .is_some_and(|n| n.to_lowercase().contains(&query))
+                    })
+                    .collect();
+                Ok(json!({ "items": items }))
+            }
+            "expressions" => Ok(json!({
+                "emoji": [{ "id": "55", "name": "party", "server": "Homelab Club" }],
+                "stickers": [
+                    { "id": "66", "name": "Nix hug", "server": "Homelab Club", "format": 1 },
+                    { "id": "67", "name": "Moving cat", "server": "Homelab Club", "format": 3 }
+                ]
+            })),
+            "gifs" => Ok(json!({
+                "items": [{ "kind": "gif", "url": "https://tenor.com/view/yes-1", "title": "Yes", "video": "https://media.tenor.com/yes.mp4", "width": 200, "height": 150 }]
+            })),
             "groupInfo" => Ok(json!({
                 "name": "Family",
                 "topic": "Eid plans",
@@ -1434,6 +1474,8 @@ impl FeedServer {
             .route("/article", get(feed_article))
             .route("/pixel.png", get(feed_pixel))
             .route("/vector.svg", get(feed_svg))
+            .route("/shared", get(feed_shared))
+            .route("/shared.png", get(feed_picture))
             .fallback(get(feed_not_found))
             .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1570,6 +1612,30 @@ async fn feed_pixel(AxumState(state): AxumState<Arc<Mutex<FeedState>>>) -> Respo
         0x52,
     ];
     (StatusCode::OK, [("content-type", "image/png")], bytes).into_response()
+}
+
+/// A page that describes itself for link previews, and its picture.
+async fn feed_shared(AxumState(state): AxumState<Arc<Mutex<FeedState>>>) -> Response {
+    state.lock().unwrap().requests += 1;
+    let body = r#"<html><head><title>Plain title</title>
+<meta property="og:title" content="Soup of the day"><meta property="og:site_name" content="Recipes">
+<meta property="og:description" content="Lentils, cumin &amp; lemon."><meta property="og:image" content="/shared.png"></head></html>"#;
+    (
+        StatusCode::OK,
+        [("content-type", "text/html; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+async fn feed_picture(AxumState(state): AxumState<Arc<Mutex<FeedState>>>) -> Response {
+    state.lock().unwrap().requests += 1;
+    (
+        StatusCode::OK,
+        [("content-type", "image/png")],
+        make_png(120, 90),
+    )
+        .into_response()
 }
 
 async fn feed_svg(AxumState(state): AxumState<Arc<Mutex<FeedState>>>) -> Response {

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::WebSocket;
 use axum::http::{HeaderMap, Method};
@@ -26,7 +26,7 @@ use crate::error::{AppError, Result};
 use super::bridge::{Bridge, BridgeHandler};
 use super::live::{LiveHandler, LiveSocket, spawn_live_socket};
 use super::media::ChatMedia;
-use super::outgoing::{FILES_PER_MESSAGE, split};
+use super::pictures::Pictures;
 use super::{
     CHAT_LIMIT_DISCORD_TEXT, CHAT_READ_OPERATIONS, is_account_id, json_i64, now_ms, value_to_string,
 };
@@ -69,7 +69,7 @@ fn voice_end_message(reason: &str) -> &'static str {
 }
 
 /// A Discord nonce: a snowflake for now, which Discord uses to recognise a resent message.
-fn discord_nonce() -> String {
+pub(super) fn discord_nonce() -> String {
     let ts = (now_ms() - 1_420_070_400_000).max(0) as u64;
     let rand = random_bytes::<3>();
     let seq = (((rand[0] as u64) << 16) | ((rand[1] as u64) << 8) | (rand[2] as u64)) & 0x3f_ffff;
@@ -77,7 +77,7 @@ fn discord_nonce() -> String {
 }
 
 /// WhatsApp message ID: `"3EB0"` followed by 18 uppercase hex characters.
-fn whatsapp_message_id() -> String {
+pub(super) fn whatsapp_message_id() -> String {
     let bytes = random_bytes::<9>();
     let mut out = String::with_capacity(22);
     out.push_str("3EB0");
@@ -87,7 +87,7 @@ fn whatsapp_message_id() -> String {
     out
 }
 
-fn account_of(thread_id: &str) -> String {
+pub(super) fn account_of(thread_id: &str) -> String {
     thread_id.chars().take(36).collect()
 }
 
@@ -148,6 +148,9 @@ struct ChatInner {
     key_box: KeyBox,
     bridge: Bridge,
     media: ChatMedia,
+    pictures: Pictures,
+    /// Members of WhatsApp groups, for a minute while someone writes a mention.
+    people: Mutex<HashMap<String, (Instant, Vec<Value>)>>,
     closing: AtomicBool,
     active: AtomicBool,
     links: Mutex<HashMap<String, Value>>,
@@ -170,6 +173,7 @@ impl ChatRuntime {
         executable: Option<String>,
         enabled: bool,
         blobs: Blobs,
+        allow_private: bool,
     ) -> std::io::Result<Self> {
         let key_box = KeyBox::open(&secrets_dir(root), "chat-keys")?;
         let downloads_env = root.join("chat-downloads").to_string_lossy().into_owned();
@@ -183,6 +187,8 @@ impl ChatRuntime {
             key_box,
             bridge: bridge.clone(),
             media,
+            pictures: Pictures::open(root, allow_private)?,
+            people: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             active: AtomicBool::new(enabled),
             links: Mutex::new(HashMap::new()),
@@ -210,6 +216,8 @@ impl ChatRuntime {
                         break;
                     }
                     let _ = rt.worker("purge", json!({})).await;
+                    let inner = rt.inner.clone();
+                    let _ = tokio::task::spawn_blocking(move || inner.pictures.trim()).await;
                 }
             });
             *inner.purge_task.lock().expect("purge task") = Some(handle.abort_handle());
@@ -479,7 +487,7 @@ impl ChatRuntime {
 
     /// Sends a stored message and records how it went. This runs on its own: a browser that goes
     /// away, or signs out, does not leave the message pending.
-    async fn deliver(&self, thread_id: &str, target: Value) -> Result<Value> {
+    pub(super) async fn deliver(&self, thread_id: &str, target: Value) -> Result<Value> {
         let (chat, thread_id) = (self.clone(), thread_id.to_owned());
         tokio::spawn(async move { chat.deliver_now(&thread_id, target).await })
             .await
@@ -513,7 +521,18 @@ impl ChatRuntime {
             );
         }
 
+        send_params.insert("kind".to_owned(), target["message"]["kind"].clone());
+        if let Some(details) = target["details"].as_object() {
+            for key in ["forward", "sticker"] {
+                if let Some(value) = details.get(key) {
+                    send_params.insert(key.to_owned(), value.clone());
+                }
+            }
+            send_params.insert("details".to_owned(), json!(details));
+        }
+
         let mut ok = false;
+        let mut error = String::new();
         let mut real_id = String::new();
         let files = target["files"].as_array().cloned().unwrap_or_default();
         let sent = async {
@@ -535,13 +554,16 @@ impl ChatRuntime {
             sent
         }
         .await;
-        if let Ok(sent) = sent {
-            ok = true;
-            if platform == "discord"
-                && let Some(sid) = sent["id"].as_str()
-            {
-                real_id = sid.to_owned();
+        match sent {
+            Ok(sent) => {
+                ok = true;
+                if platform == "discord"
+                    && let Some(sid) = sent["id"].as_str()
+                {
+                    real_id = sid.to_owned();
+                }
             }
+            Err(e) => error = e.message.chars().take(300).collect(),
         }
 
         let mut result_params = Map::new();
@@ -552,11 +574,14 @@ impl ChatRuntime {
         if !real_id.is_empty() {
             result_params.insert("id".to_owned(), json!(real_id));
         }
+        if !error.is_empty() {
+            result_params.insert("error".to_owned(), json!(error));
+        }
         self.worker("sendResult", Value::Object(result_params))
             .await
     }
 
-    async fn platform_of(&self, session_id: &str, account_id: &str) -> Result<String> {
+    pub(super) async fn platform_of(&self, session_id: &str, account_id: &str) -> Result<String> {
         if let Some(known) = self
             .inner
             .platforms
@@ -579,63 +604,8 @@ impl ChatRuntime {
         Ok(platform)
     }
 
-    pub(crate) async fn send(
-        &self,
-        session_id: &str,
-        thread_id: &str,
-        text: &str,
-        quoted_id: Option<&str>,
-        uploads: &[String],
-    ) -> Result<Value> {
-        if uploads.len() > FILES_PER_MESSAGE {
-            return Err(AppError::with(
-                "invalidInput",
-                400,
-                "Send up to 10 files at a time.",
-            ));
-        }
-        let platform = self.platform_of(session_id, &account_of(thread_id)).await?;
-        if platform == "discord" && text.chars().count() > CHAT_LIMIT_DISCORD_TEXT {
-            return Err(AppError::with(
-                "invalidInput",
-                400,
-                "Discord messages can be up to 4,000 characters.",
-            ));
-        }
-        let files = self.inner.media.uploads().find(session_id, uploads)?;
-        // Every part is stored before the first goes out, so none is lost on the way.
-        let mut targets = Vec::new();
-        for (i, (text, files)) in split(&platform, text, files).into_iter().enumerate() {
-            let message_id = if platform == "discord" {
-                discord_nonce()
-            } else {
-                whatsapp_message_id()
-            };
-            let mut params = Map::new();
-            params.insert("threadId".to_owned(), json!(thread_id));
-            params.insert("messageId".to_owned(), json!(message_id));
-            params.insert("text".to_owned(), json!(text));
-            if let Some(q) = quoted_id.filter(|_| i == 0) {
-                params.insert("quotedId".to_owned(), json!(q));
-            }
-            if !files.is_empty() {
-                let files: Vec<Value> = files.iter().map(|f| f.file()).collect();
-                params.insert("files".to_owned(), json!(files));
-            }
-            targets.push(
-                self.call(session_id, "prepareSend", Value::Object(params))
-                    .await?,
-            );
-        }
-        if uploads.is_empty() {
-            return self.deliver(thread_id, targets.swap_remove(0)).await;
-        }
-        self.inner.media.uploads().forget(session_id, uploads);
-        Ok(self.deliver_later(thread_id, targets))
-    }
-
     /// Files can take minutes: the answer is the pending message, and the change feed says more.
-    fn deliver_later(&self, thread_id: &str, targets: Vec<Value>) -> Value {
+    pub(super) fn deliver_later(&self, thread_id: &str, targets: Vec<Value>) -> Value {
         let first = targets[0]["message"].clone();
         let (chat, thread_id) = (self.clone(), thread_id.to_owned());
         tokio::spawn(async move {
@@ -759,6 +729,7 @@ impl ChatRuntime {
         action: &str,
         emoji: Option<String>,
         text: Option<String>,
+        refs: Value,
         remove: bool,
     ) -> Result<Value> {
         let target = self
@@ -803,6 +774,15 @@ impl ChatRuntime {
         }
         if let Some(ref t) = text {
             bridge_params.insert("text".to_owned(), json!(t));
+            bridge_params.insert("kind".to_owned(), target["kind"].clone());
+            bridge_params.insert("refs".to_owned(), refs.clone());
+            if t.trim().is_empty() && target["kind"] == "text" {
+                return Err(AppError::with(
+                    "invalidInput",
+                    400,
+                    "Write the new text first.",
+                ));
+            }
         }
         if remove {
             bridge_params.insert("remove".to_owned(), json!(true));
@@ -853,6 +833,7 @@ impl ChatRuntime {
                         "threadId": thread_id,
                         "messageId": message_id,
                         "text": text.unwrap_or_default(),
+                        "details": { "refs": refs },
                     }),
                 )
                 .await;
@@ -1321,6 +1302,18 @@ impl ChatRuntime {
             .media
             .save(session_id, thread_id, message_id, index, folder_id)
             .await
+    }
+
+    pub(super) fn bridge(&self) -> &Bridge {
+        &self.inner.bridge
+    }
+
+    pub(super) fn pictures(&self) -> &Pictures {
+        &self.inner.pictures
+    }
+
+    pub(super) fn people(&self) -> &Mutex<HashMap<String, (Instant, Vec<Value>)>> {
+        &self.inner.people
     }
 
     pub(crate) fn files(&self) -> &ChatMedia {

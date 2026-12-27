@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,7 @@ const (
 	keyDiscordUser  = "discord/user"
 	permAdmin       = 1 << 3
 	permView        = 1 << 10
+	permMentionAll  = 1 << 17
 )
 
 type guildState struct {
@@ -35,6 +37,9 @@ type guildState struct {
 	mutedUntil        int64
 	voice             map[string]dcVoiceState // by user
 	nicks             map[string]string
+	seen              map[string]string // who wrote lately, by user
+	emojis            []dcEmoji
+	stickers          []dcSticker
 }
 
 type readState struct {
@@ -59,13 +64,14 @@ type dcAccount struct {
 	friends     map[string]bool
 	reads       map[string]readState
 	channelMute map[string]int64
+	asked       map[string]chan []dcMember // member searches under way, by nonce
 	call        *dcCall
 	gw          atomic.Pointer[gateway]
 }
 
 func (b *bridge) newDiscordAccount(id string) *dcAccount {
 	return &dcAccount{id: id, bridge: b, kv: newKV(id, b.backend), users: map[string]dcUser{}, guilds: map[string]*guildState{},
-		privates: map[string]*dcChannel{}, friends: map[string]bool{}, reads: map[string]readState{}, channelMute: map[string]int64{}}
+		privates: map[string]*dcChannel{}, friends: map[string]bool{}, reads: map[string]readState{}, channelMute: map[string]int64{}, asked: map[string]chan []dcMember{}}
 }
 
 func (a *dcAccount) emit(event string, data any) { a.bridge.peer.emit(a.id, event, data) }
@@ -182,7 +188,7 @@ func (a *dcAccount) applySettings(list []guildSettings) {
 
 func newGuildState(g dcGuild, order int) *guildState {
 	s := &guildState{id: g.ID, name: g.Name, ownerID: g.OwnerID, order: order, roles: map[string]dcRole{}, channels: map[string]*dcChannel{},
-		voice: map[string]dcVoiceState{}, nicks: map[string]string{}}
+		voice: map[string]dcVoiceState{}, nicks: map[string]string{}, seen: map[string]string{}, emojis: g.Emojis, stickers: g.Stickers}
 	if g.Properties != nil {
 		if g.Properties.Name != "" {
 			s.name = g.Properties.Name
@@ -503,11 +509,20 @@ func (a *dcAccount) roleName(guild, id string) string {
 	return ""
 }
 
-// render turns Discord's markup for mentions, channels, roles and custom emoji into plain text.
-func (a *dcAccount) render(m *dcMessage) string {
+// render turns Discord's markup for mentions, channels, roles and custom emoji into plain text,
+// and says what it stood for.
+func (a *dcAccount) render(m *dcMessage) (string, []ref) {
+	var refs []ref
 	text := m.Content
+	if m.MentionEveryone {
+		for _, name := range []string{"everyone", "here"} {
+			if strings.Contains(text, "@"+name) {
+				refs = append(refs, ref{Kind: "everyone", ID: name, Name: name})
+			}
+		}
+	}
 	if !strings.Contains(text, "<") {
-		return text
+		return text, refs
 	}
 	mentioned := map[string]string{}
 	for _, u := range m.Mentions {
@@ -526,36 +541,34 @@ func (a *dcAccount) render(m *dcMessage) string {
 			break
 		}
 		out.WriteString(text[:start])
-		token, replaced := text[start+1:start+end], ""
+		token, r := text[start+1:start+end], ref{}
 		switch {
 		case strings.HasPrefix(token, "@&"):
-			if name := a.roleName(m.GuildID, token[2:]); name != "" {
-				replaced = "@" + name
-			}
+			r = ref{Kind: "role", ID: token[2:], Name: a.roleName(m.GuildID, token[2:])}
 		case strings.HasPrefix(token, "@"):
 			id := strings.TrimPrefix(token[1:], "!")
+			r = ref{Kind: "user", ID: id}
 			if name, ok := mentioned[id]; ok {
-				replaced = "@" + name
+				r.Name = name
 			} else if u, ok := a.users[id]; ok {
-				replaced = "@" + u.name()
+				r.Name = u.name()
 			}
 		case strings.HasPrefix(token, "#"):
-			if name := a.channelName(token[1:]); name != "" {
-				replaced = "#" + name
-			}
+			r = ref{Kind: "channel", ID: token[1:], Name: a.channelName(token[1:])}
 		case strings.HasPrefix(token, ":") || strings.HasPrefix(token, "a:"):
-			parts := strings.Split(token, ":")
-			if len(parts) == 3 {
-				replaced = ":" + parts[1] + ":"
+			if parts := strings.Split(token, ":"); len(parts) == 3 {
+				r = ref{Kind: "emoji", ID: parts[2], Name: parts[1], Animated: parts[0] == "a"}
 			}
 		}
-		if replaced == "" {
-			replaced = "<" + token + ">"
+		if r.Name != "" && validSnowflake(r.ID) {
+			out.WriteString(r.token())
+			refs = addRef(refs, r)
+		} else {
+			out.WriteString("<" + token + ">")
 		}
-		out.WriteString(replaced)
 		text = text[start+end+1:]
 	}
-	return out.String()
+	return out.String(), refs
 }
 
 func (a *dcAccount) senderName(m *dcMessage) string {
@@ -597,13 +610,20 @@ func fileOut(at dcAttachment, flags int) dcFileOut {
 // convertMessage maps a Discord message to what Dar stores, with the URLs of its files to remember.
 func (a *dcAccount) convertMessage(m *dcMessage) (dcMessageOut, []string, bool) {
 	var out dcMessageOut
+	var d details
+	whole, forwarded := m.forwarded()
+	if m = &whole; forwarded {
+		d.Forwarded = 1
+	}
 	at := snowflakeTime(m.ID)
 	if t, err := time.Parse(time.RFC3339Nano, m.Timestamp); err == nil {
 		at = t.UnixMilli()
 	}
 	out.ID, out.Chat, out.Sender, out.SenderName, out.At = m.ID, m.ChannelID, m.Author.ID, a.senderName(m), at
 	out.FromMe = m.Author.ID == a.me.ID
-	out.Kind, out.Text = "text", a.render(m)
+	out.Kind = "text"
+	out.Text, d.Refs = a.render(m)
+	a.guilds[m.GuildID].saw(m, out.SenderName)
 	switch m.Type {
 	case 0, 19, 20, 23:
 	case 7:
@@ -641,18 +661,23 @@ func (a *dcAccount) convertMessage(m *dcMessage) (dcMessageOut, []string, bool) 
 			out.Text = s.Name
 		}
 	}
-	if out.Text == "" && out.Media == nil && len(m.Embeds) > 0 {
-		e := m.Embeds[0]
-		out.Text = strings.TrimSpace(strings.TrimSpace(e.Title+"\n"+e.Description) + "\n" + e.URL)
+	if m.Poll != nil {
+		out.Kind, d.Poll = "poll", m.Poll.out()
+		out.Text = strings.TrimSpace(out.Text + "\n" + m.Poll.Question.Text)
 	}
-	if out.Text == "" && out.Media == nil {
+	if len(m.Embeds) > 0 {
+		d.Cards = cardsOf(m.Embeds)
+	}
+	if out.Text == "" && out.Media == nil && len(d.Cards) == 0 {
 		return out, nil, false
 	}
+	out.Details, out.Pinned = d.orNil(), m.Pinned
 	if len(out.Text) > 65536 {
 		out.Text = out.Text[:65536]
 	}
 	if r := m.ReferencedMessage; r != nil {
-		out.QuotedID, out.QuotedSender, out.QuotedText = r.ID, a.senderName(r), a.render(r)
+		out.QuotedID, out.QuotedSender = r.ID, a.senderName(r)
+		out.QuotedText, _ = a.render(r)
 		if r.Author.ID == a.me.ID {
 			out.QuotedSender = "You"
 		}
@@ -789,19 +814,72 @@ func (a *dcAccount) dispatch(ctx context.Context, event string, raw json.RawMess
 		}
 	case "MESSAGE_UPDATE":
 		var m dcMessage
-		if json.Unmarshal(raw, &m) != nil || m.EditedTimestamp == nil {
+		if json.Unmarshal(raw, &m) != nil {
 			return
 		}
-		if _, ok := rawField(raw, "content"); !ok {
+		// Discord also updates a message when its embeds are ready, a poll ends or it is pinned.
+		base := chatMessage{ID: m.ID, Chat: m.ChannelID, Sender: m.Author.ID, FromMe: m.Author.ID == a.me.ID, At: time.Now().UnixMilli()}
+		var out []chatMessage
+		if _, ok := rawField(raw, "content"); ok && m.EditedTimestamp != nil {
+			edit := base
+			a.mu.Lock()
+			text, refs := a.render(&m)
+			a.mu.Unlock()
+			edit.ID, edit.Kind, edit.Target, edit.Text = m.ID+"-edit", "edit", m.ID, text
+			edit.Details = details{Refs: refs}.orNil()
+			if edit.Text != "" || len(m.Attachments) > 0 {
+				out = append(out, edit)
+			}
+		}
+		var d details
+		if _, ok := rawField(raw, "embeds"); ok {
+			d.Cards = cardsOf(m.Embeds)
+		}
+		if _, ok := rawField(raw, "pinned"); ok {
+			d.Pinned = &m.Pinned
+		}
+		if d.Poll = m.Poll.out(); d.Poll != nil || d.Cards != nil || d.Pinned != nil {
+			out = append(out, base.change(m.ID, d))
+		}
+		if len(out) > 0 {
+			a.ingest(ctx, map[string]any{"kind": "changes", "messages": out})
+		}
+	case "MESSAGE_POLL_VOTE_ADD", "MESSAGE_POLL_VOTE_REMOVE":
+		var d struct {
+			UserID    string `json:"user_id"`
+			ChannelID string `json:"channel_id"`
+			MessageID string `json:"message_id"`
+			AnswerID  int    `json:"answer_id"`
+		}
+		if json.Unmarshal(raw, &d) != nil {
+			return
+		}
+		choice := &vote{IDs: []string{strconv.Itoa(d.AnswerID)}, Delta: 1}
+		if event == "MESSAGE_POLL_VOTE_REMOVE" {
+			choice.Delta = -1
+		}
+		base := chatMessage{ID: d.MessageID, Chat: d.ChannelID, Sender: d.UserID, FromMe: d.UserID == a.me.ID, At: time.Now().UnixMilli()}
+		a.ingest(ctx, map[string]any{"kind": "changes", "messages": []chatMessage{base.change(d.MessageID, details{Vote: choice})}})
+	case "GUILD_MEMBERS_CHUNK":
+		a.membersArrived(raw)
+	case "GUILD_EMOJIS_UPDATE", "GUILD_STICKERS_UPDATE":
+		var d struct {
+			GuildID  string      `json:"guild_id"`
+			Emojis   []dcEmoji   `json:"emojis"`
+			Stickers []dcSticker `json:"stickers"`
+		}
+		if json.Unmarshal(raw, &d) != nil {
 			return
 		}
 		a.mu.Lock()
-		text := a.render(&m)
-		a.mu.Unlock()
-		edit := chatMessage{ID: m.ID + "-edit", Chat: m.ChannelID, Sender: m.Author.ID, FromMe: m.Author.ID == a.me.ID, At: time.Now().UnixMilli(), Kind: "edit", Text: text, Target: m.ID}
-		if edit.Text != "" {
-			a.ingest(ctx, map[string]any{"kind": "messages", "messages": []chatMessage{edit}})
+		if g := a.guilds[d.GuildID]; g != nil {
+			if event == "GUILD_EMOJIS_UPDATE" {
+				g.emojis = d.Emojis
+			} else {
+				g.stickers = d.Stickers
+			}
 		}
+		a.mu.Unlock()
 	case "MESSAGE_DELETE", "MESSAGE_DELETE_BULK":
 		var d struct {
 			ID        string   `json:"id"`
@@ -887,6 +965,7 @@ func (a *dcAccount) dispatch(ctx context.Context, event string, raw json.RawMess
 		s := newGuildState(g, len(a.guilds))
 		if old != nil {
 			s.order, s.myRoles, s.mutedUntil = old.order, old.myRoles, old.mutedUntil
+			s.seen = old.seen
 			if event == "GUILD_UPDATE" {
 				s.channels = old.channels
 			}

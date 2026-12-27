@@ -3,10 +3,12 @@
 //! manages live Discord voice WebSockets, and serves the `/api/v1/chat/*` HTTP API.
 
 mod bridge;
+mod compose;
 mod http;
 mod live;
 mod media;
 mod outgoing;
+mod pictures;
 mod runtime;
 
 pub use http::handle_http;
@@ -35,6 +37,8 @@ pub(crate) const CHAT_READ_OPERATIONS: &[&str] = &[
     "servers",
     "find",
     "newest",
+    "marked",
+    "recentStickers",
 ];
 
 pub(crate) const CHAT_LIMIT_ACCOUNTS: usize = 10;
