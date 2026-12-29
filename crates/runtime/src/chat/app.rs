@@ -1,5 +1,5 @@
 //! Chat for Dar's app on a PC: the same addresses as the page, signed in with an app password
-//! that has the Chat permission. Accounts are linked, and voice is used, only in Dar itself.
+//! that has the Chat permission. Accounts are linked only in Dar itself.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -109,10 +109,7 @@ pub(crate) async fn handle_app(
     body: Body,
 ) -> Result<Response> {
     let place = path.strip_prefix("/api/v1/chat").unwrap_or(path);
-    if ["/accounts", "/voice", "/push"]
-        .iter()
-        .any(|p| place.starts_with(p))
-    {
+    if ["/accounts", "/push"].iter().any(|p| place.starts_with(p)) {
         return Err(AppError::not_found());
     }
     let write = !matches!(*method, Method::GET | Method::HEAD);

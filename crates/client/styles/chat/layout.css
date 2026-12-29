@@ -99,6 +99,13 @@ body.has-editing-pane .chat-shell :is(.chat-details, .chat-placeholder, .chat-in
   display: none;
 }
 
+/* A channel has no list beside it that could stay. */
+@media (min-width: 1000px) {
+  body.has-editing-pane .chat-shell.is-channel .chat-details {
+    display: flex;
+  }
+}
+
 /* Floating toast pill above the composer so toasts never cover the header or input. */
 .chat-toast-region {
   position: fixed;

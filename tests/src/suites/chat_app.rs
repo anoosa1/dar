@@ -56,8 +56,17 @@ impl App {
         Ok((reply.status, value))
     }
 
-    async fn live(&self) -> Result<Live> {
-        let address = format!("{}/api/v1/chat/live", self.base).replacen("http", "ws", 1);
+    pub async fn live(&self) -> Result<Live> {
+        self.live_at("").await
+    }
+
+    /// The live connection of an account's voice.
+    pub async fn voice(&self, account_id: &str) -> Result<Live> {
+        self.live_at(&format!("?accountId={account_id}")).await
+    }
+
+    async fn live_at(&self, query: &str) -> Result<Live> {
+        let address = format!("{}/api/v1/chat/live{query}", self.base).replacen("http", "ws", 1);
         let mut request = address.into_client_request()?;
         let headers = request.headers_mut();
         headers.insert("authorization", self.header.parse()?);
@@ -122,11 +131,10 @@ pub async fn an_app_reads_writes_and_hears(t: &Ctx) -> Result<()> {
     assert_eq!(reader.ask("POST", "/read", Some(read)).await?.0, 403);
     assert_eq!(files.ask("GET", "/overview", None).await?.0, 403);
     assert_eq!(last(&control, "send"), before);
-    // Not even one that may write links accounts, joins calls or subscribes a browser.
+    // Not even one that may write links accounts or subscribes a browser.
     for route in [
         "/accounts/link",
         &format!("/accounts/{whatsapp}/unlink"),
-        "/voice/join",
         "/push",
     ] {
         let (status, _) = writer.ask("POST", route, Some(json!({}))).await?;

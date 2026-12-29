@@ -108,6 +108,24 @@ enum Message {
         account_id: String,
         id: String,
     },
+    Ring(Ring),
+}
+
+/// A call that begins or stops to ring.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ring {
+    pub on: bool,
+    pub id: String,
+    pub account_id: String,
+    pub thread_id: String,
+    /// Who calls.
+    pub sender: String,
+    pub name: String,
+    /// The group that is called.
+    pub place: String,
+    pub video: bool,
+    pub can_answer: bool,
 }
 
 /// Whose picture an avatar shows. An empty one has initials only.
@@ -167,6 +185,7 @@ pub struct Presence {
     /// How often a picture changed, by account and person.
     pictures: RwSignal<HashMap<(String, String), u32>>,
     missing: StoredValue<HashMap<String, f64>>,
+    pub rings: RwSignal<Vec<Ring>>,
     /// Whether this page is in front of the user.
     pub active: RwSignal<bool>,
     live: RwSignal<bool>,
@@ -182,6 +201,7 @@ impl Presence {
             typing: RwSignal::new(HashMap::new()),
             pictures: RwSignal::new(HashMap::new()),
             missing: StoredValue::new(HashMap::new()),
+            rings: RwSignal::new(Vec::new()),
             active: RwSignal::new(in_front()),
             live: RwSignal::new(false),
             socket: StoredValue::new_local(None),
@@ -261,6 +281,7 @@ impl Presence {
             // Nobody says any more when they go.
             self.people.update(HashMap::clear);
             self.typing.update(HashMap::clear);
+            self.rings.update(Vec::clear);
             failures += 1;
             crate::sleep(500 << failures.min(5)).await;
         }
@@ -310,6 +331,12 @@ impl Presence {
                     set_timeout(expire, Duration::from_millis(lasts as u64 + 50));
                 }
             }
+            Message::Ring(ring) => self.rings.update(|all| {
+                all.retain(|r| (&r.account_id, &r.id) != (&ring.account_id, &ring.id));
+                if ring.on {
+                    all.push(ring);
+                }
+            }),
             Message::Picture { account_id, id } => self.pictures.update(|all| {
                 *all.entry((account_id, id)).or_default() += 1;
             }),

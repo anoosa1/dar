@@ -467,6 +467,18 @@ async fn chat_app_live(runtime: Shared, mut parts: axum::http::request::Parts) -
         Ok(access) => access,
         Err(e) => return e.into_response(),
     };
+    // As for a page: with an account it carries that account's voice, which is more than reading.
+    let query = parts.uri.query().map(url_params).unwrap_or_default();
+    let account_id = query.get("accountId").cloned();
+    if let Some(account_id) = &account_id {
+        if !access.may_write {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let session = &access.session_id;
+        if let Err(e) = runtime.chat.authorize_live(session, account_id).await {
+            return e.into_response();
+        }
+    }
     let ws = match <axum::extract::ws::WebSocketUpgrade as axum::extract::FromRequestParts<
         Shared,
     >>::from_request_parts(&mut parts, &runtime)
@@ -477,7 +489,10 @@ async fn chat_app_live(runtime: Shared, mut parts: axum::http::request::Parts) -
     };
     ws.max_message_size(64 * 1024)
         .on_upgrade(move |socket| async move {
-            let live = runtime.chat.attach_app(&access, socket);
+            let live = match account_id {
+                Some(id) => runtime.chat.attach_live(id, socket),
+                None => runtime.chat.attach_app(&access, socket),
+            };
             let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
             minute.tick().await;
             while live.is_open() {

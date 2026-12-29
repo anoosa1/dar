@@ -38,7 +38,7 @@ data is kept and every account disconnects.
   filter chips `All` / `Unread` / `Pinned` / `Groups`, hover pin/mute/archive triage), Unread,
   Groups and Archived; previews with sender, media label, ticks, pin, mute (`bellOff`) and unread
   counts; shortcuts `J`/`K` and `Alt+1–9`. New chat by phone number.
-- **Messages:** text with safe clickable URLs and inline Markdown (`**bold**`, `*italic*`,
+- **Messages:** text with safe clickable URLs and inline Markdown (`**bold**`, `*italic*` (bold on WhatsApp, as there),
   `` `code` ``, `~~strike~~`), clickable reply quotes that scroll and flash the original message,
   edits, deletions, in-chat `Find` (`Ctrl/Cmd+F`), per-thread preserved drafts and configurable
   `Enter` / `Ctrl+Enter` sending + emoji picker. Sending is stored first as pending under WhatsApp's own message ID, so a retry
@@ -153,12 +153,13 @@ sending. `runtime/src/chat/app.rs` serves it:
 
 - The addresses are the ones of the page, `/api/v1/chat/*`, with HTTP Basic sign-in instead of the
   cookie. Requests with an `Origin` or a cookie are refused, so no page can use one. Linking and
-  removing accounts, voice and Web Push stay in Dar: `/accounts`, `/voice` and `/push` are not found.
+  removing accounts and Web Push stay in Dar: `/accounts` and `/push` are not found.
 - `/api/v1/chat/live` is the page's WebSocket, and also says `changed` with the new revision, so that
   the app asks `/changes?after=`, and `news` with a title and text for each message that is worth a
   notification. The password is checked again every minute; removing it ends the connection.
 - With a password that only reads, the person is never shown as online or typing.
-
+- With one that sends, an app takes part in [calls](#calls): `/voice/*`, `/calls/decline` and
+  `/live?accountId=` are the page's. It is then the "tab" that carries the audio.
 - `/search?q=` finds messages with all of these words, in every chat or with `threadId=` in one.
 - `/messages` takes `limit=` (up to 200), and `ids=` for only these messages: what `dar-desktop` needs
   for the [copy for reading offline](chat-copy.md).
@@ -196,8 +197,7 @@ Apps never talk to WhatsApp or Discord. Without Dar they can't send, and nothing
   channel, mute, deafen and leave while you keep reading and writing; the call view shows a
   tile per person. An end-to-end encrypted call shows a lock; it opens the 30-digit call
   code to compare with others. Unmuting also undeafens, as in Discord. A blocked microphone
-  still lets you listen. Calls in direct messages, video, screen share and stage channels
-  are not supported.
+  still lets you listen. Stage channels are not supported.
 - **One tab carries the audio:** the tab that joined sends the microphone and plays the
   call; others show "Use this tab". A call nobody hears for 15 seconds (the tab closed or
   left Chat) is left, as when Discord's app closes.
@@ -206,11 +206,36 @@ Apps never talk to WhatsApp or Discord. Without Dar they can't send, and nothing
   (`aead_aes256_gcm_rtpsize`, else XChaCha20) and DAVE (`bridge/discord_voice.go`). Audio is
   held while DAVE agrees keys; a dropped voice connection reconnects up to five times. The
   browser encodes and decodes Opus with WebCodecs; the microphone runs in an AudioWorklet
-  (`client/chat/mic-worklet.ts`) and sends only while you speak (a level threshold plus
-  300 ms). Between them, `/api/v1/chat/live?accountId=` is a WebSocket (`runtime/chat/live.ts`,
-  RFC 6455 without extensions) carrying voice states and the call as JSON and audio as
-  binary; it needs the session cookie and Dar's Origin, and the session is checked again
-  every minute. Microphone frames reach the bridge as one-way messages (no answer).
+  (`mic-worklet.js`) and sends only while you speak (a level threshold plus
+  300 ms). Between them, `/api/v1/chat/live?accountId=` is a WebSocket (`runtime/src/chat/live.rs`)
+  carrying voice states and the call as JSON and audio as
+  binary; it needs the session cookie and Dar's Origin, or an app password that sends, and is
+  checked again every minute. Microphone frames reach the bridge as one-way messages (no answer).
+
+## Calls
+
+- **Discord:** the phone button of a direct message or a group of them calls (`/voice/join` with
+  `start`); if a call goes on already, its bar at the top of the conversation joins it. Audio, mute,
+  the call code and "Use this tab" are those of voice channels (`bridge/calls.go`).
+- **WhatsApp:** a call shows who it is and can be declined. It is answered on the phone, because
+  whatsmeow carries no call audio. One that was missed is a message in the chat.
+- **Ringing:** every open page and app hears `ring` with `on`, `id`, `accountId`, `threadId`, `sender`,
+  `name`, `place`, `video` and `canAnswer`, also when it connects while something rings. It ends when the
+  call is answered or declined anywhere (`POST /calls/decline` with `accountId` and `id`), when the
+  caller gives up, or after 75 seconds (`runtime/src/chat/calls.rs`). Web Push tells about it when no
+  page is in front; the push service drops it after the same 75 seconds.
+
+- **Cameras and shared screens on Discord:** a button on whoever has one shows it, at most four at a
+  time (`POST /voice/watch` with `accountId`, `userId`, `screen` and `on`); the call says what is
+  shown in `watching`. The voice server sends only what is watched, as H.264, the one format Dar asks
+  for. The bridge (`bridge/discord_video.go`) puts the packets in order, asks again for lost ones,
+  joins them into pictures and decrypts those. When something is missing, it asks for a complete
+  picture and sends nothing before it. A shared screen has a voice server and an encryption group of
+  its own. The browser decodes with WebCodecs (`voice/watch.rs`). Dar can't send video.
+- **Binary frames of `/live?accountId=`:** a kind, the user's ID in eight bytes, then the content.
+  Kind 1 is someone's voice and 2 the sound of their screen, both Opus; 3 is a camera and 4 a screen,
+  with one more byte that is 1 for a complete picture. To Dar, 2 and a packet is the microphone.
+  Asking again for something that is watched brings a complete picture.
 
 ## How it is built
 
@@ -244,8 +269,8 @@ Apps never talk to WhatsApp or Discord. Without Dar they can't send, and nothing
   View-once media is not downloaded. Passkey-protected WhatsApp accounts cannot link yet.
 - A chat known first by its LID and later by its phone number may appear twice.
 - A failed message says why. Lottie stickers of Discord show their name.
-- Discord: messages up to 4,000 characters; no stage channels. Voice only in server voice
-  channels, audio only. Behaviour against Discord itself is verified by hand (tests use local fakes).
+- Discord: messages up to 4,000 characters; no stage channels. Cameras and screens can
+  be watched, not shared. Behaviour against Discord itself is verified by hand (tests use local fakes).
 
 ## Phases
 
@@ -264,6 +289,8 @@ Apps never talk to WhatsApp or Discord. Without Dar they can't send, and nothing
 9. Done: app passwords for Chat, for apps on a PC.
 10. Done: a [copy on a PC](chat-copy.md) for reading offline.
 11. Done: groups, status, disappearing messages, blocking; threads, forums, members and friends.
+12. Done: calls in Discord's direct messages, also in apps on a PC; who calls on WhatsApp; watching
+    cameras and shared screens on Discord.
 
 Verify with `nix develop -c cargo xtask verify --only chat` (Go tests with local fake
 Discord servers, a fake bridge for the integration and browser tests; never a real

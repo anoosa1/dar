@@ -12,6 +12,7 @@ use super::live::{LiveHandler, LiveSocket, spawn_live_socket};
 use super::runtime::{ChatInner, ChatRuntime};
 use super::{json_i64, value_to_string};
 use crate::error::Result;
+use crate::push::KEEP;
 use axum::extract::ws::WebSocket;
 
 /// Closing a page and opening the next one does not count as going away.
@@ -60,7 +61,7 @@ pub(super) struct Presence {
 }
 
 impl Presence {
-    fn tell(&self, user_id: &str, value: &Value) {
+    pub(super) fn tell(&self, user_id: &str, value: &Value) {
         let state = self.state.lock().expect("presence");
         for page in state.pages.values().filter(|p| p.user_id == user_id) {
             page.socket.send_text(value);
@@ -73,6 +74,13 @@ impl Presence {
         for app in apps.filter(|p| p.user_id == user_id) {
             app.socket.send_text(value);
         }
+    }
+
+    /// Whether a page or an app is in front of the user.
+    pub(super) fn is_looking(&self, user_id: &str) -> bool {
+        let state = self.state.lock().expect("presence");
+        let mut pages = state.pages.values();
+        pages.any(|p| p.user_id == user_id && p.active)
     }
 
     fn looking_at(&self, user_id: &str, thread_id: &str) -> bool {
@@ -199,6 +207,9 @@ impl ChatRuntime {
             }
         }
         live.send_text(&json!({ "type": "presence", "people": people }));
+        for ring in inner.rings.of(user_id) {
+            live.send_text(&ring);
+        }
         let _ = start.send(());
         live
     }
@@ -308,7 +319,7 @@ impl ChatInner {
         }
     }
 
-    async fn owner_of(&self, account_id: &str) -> Option<String> {
+    pub(super) async fn owner_of(&self, account_id: &str) -> Option<String> {
         let known = || {
             let state = self.presence.state.lock().expect("presence");
             state.owners.get(account_id).cloned()
@@ -353,6 +364,7 @@ impl ChatInner {
 
     /// Nobody can be told to be online while the account has no connection.
     pub(super) fn presence_lost(self: &Arc<Self>, account_id: &str) {
+        self.rings_lost(account_id);
         let (owner, people) = {
             let mut state = self.presence.state.lock().expect("presence");
             state.online.remove(account_id);
@@ -462,18 +474,32 @@ impl ChatInner {
                 &owner,
                 &json!({ "type": "news", "threadId": thread_id, "messageId": news["messageId"], "title": news["title"], "body": news["body"] }),
             );
-            let account = thread_id.split('/').next().unwrap_or_default();
-            let place = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("account", account)
-                .append_pair("chat", &thread_id)
-                .finish();
-            let message = json!({ "title": news["title"], "body": news["body"], "thread": thread_id, "url": format!("/chat?{place}") });
-            let inner = self.clone();
-            let allowed = move |session: String| {
-                let inner = inner.clone();
-                async move { inner.call(&session, "access", json!({})).await }
-            };
-            self.push.send("chat", &owner, &thread_id, message, allowed);
+            let said = |key: &str| news[key].as_str().unwrap_or_default();
+            self.push_to(&owner, &thread_id, said("title"), said("body"), KEEP);
         }
+    }
+
+    /// Sends the user's browsers a notification about a chat, which is worth something for a while.
+    pub(super) fn push_to(
+        self: &Arc<Self>,
+        owner: &str,
+        thread_id: &str,
+        title: &str,
+        body: &str,
+        keep: Duration,
+    ) {
+        let account = thread_id.split('/').next().unwrap_or_default();
+        let place = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("account", account)
+            .append_pair("chat", thread_id)
+            .finish();
+        let message = json!({ "title": title, "body": body, "thread": thread_id, "url": format!("/chat?{place}") });
+        let inner = self.clone();
+        let allowed = move |session: String| {
+            let inner = inner.clone();
+            async move { inner.call(&session, "access", json!({})).await }
+        };
+        self.push
+            .send("chat", owner, thread_id, message, keep, allowed);
     }
 }

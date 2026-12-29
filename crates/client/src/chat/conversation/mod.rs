@@ -35,6 +35,7 @@ use picker::{Picked, Picker};
 use recorder::Recorder;
 
 use super::places::{Place, Places};
+use super::voice::{CallBar, CallButton};
 use super::{
     BASE, ChatAccount, ChatAvatar, ChatDetails, ChatDraft, ChatFile, ChatMessage, ChatMessagePage,
     ChatPrefs, ChatSetting, ChatThread, Confirm, ConfirmAction, Face, LightboxItem, Presence,
@@ -543,6 +544,13 @@ pub fn Conversation(
     let discord = Memo::new(move |_| account.with(|a| a.platform == "discord"));
     let channel =
         Memo::new(move |_| thread.with(|t| t.as_ref().is_some_and(|t| !t.server_id.is_empty())));
+    // Discord's direct messages can be called.
+    let calls = Memo::new(move |_| {
+        discord.get()
+            && !channel.get()
+            && thread.with(Option::is_some)
+            && account.with(|a| a.state == "connected")
+    });
     let service = Memo::new(move |_| platform_name(&account.with(|a| a.platform.clone())));
     let shown = Memo::new(move |_| {
         if channel.get() {
@@ -1135,6 +1143,7 @@ pub fn Conversation(
                         }}
                     </small>
                 </div>
+                {move || calls.get().then(|| view! { <CallButton thread=thread on_notice=on_notice/> })}
                 <button
                     type="button"
                     class="icon-button"
@@ -1164,6 +1173,7 @@ pub fn Conversation(
                     <Icon name="close"/>
                 </button>
             </header>
+            {move || calls.get().then(|| view! { <CallBar thread=thread on_notice=on_notice/> })}
             {move || find_open.get().then(|| view! {
                 <FindBar
                     query=find_query

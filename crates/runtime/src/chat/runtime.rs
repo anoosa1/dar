@@ -26,6 +26,7 @@ use crate::push::Push;
 
 use super::app::Moved;
 use super::bridge::{Bridge, BridgeHandler};
+use super::calls::Rings;
 use super::live::{LiveHandler, LiveSocket, spawn_live_socket};
 use super::media::ChatMedia;
 use super::pictures::Pictures;
@@ -154,6 +155,7 @@ pub(super) struct ChatInner {
     pub(super) pictures: Pictures,
     pub(super) push: Push,
     pub(super) presence: Presence,
+    pub(super) rings: Rings,
     pub(super) moved: Moved,
     /// Members of WhatsApp groups, for a minute while someone writes a mention.
     people: Mutex<HashMap<String, (Instant, Vec<Value>)>>,
@@ -207,6 +209,7 @@ impl ChatRuntime {
             queues: Mutex::new(HashMap::new()),
             retries: Mutex::new(HashMap::new()),
             voices: Mutex::new(HashMap::new()),
+            rings: Rings::default(),
             purge_task: Mutex::new(None),
         });
 
@@ -1204,25 +1207,32 @@ impl ChatRuntime {
         live
     }
 
-    /// Joins a Discord voice channel; the call's progress arrives on the live socket.
+    /// Joins a Discord voice channel or the call of a direct message, which `start` begins if
+    /// there is none. The call's progress arrives on the live socket.
     pub(crate) async fn voice_join(
         &self,
         session_id: &str,
         thread_id: &str,
         muted: bool,
         deafened: bool,
+        start: bool,
     ) -> Result<Value> {
         let target = self
             .call(session_id, "chatTarget", json!({ "threadId": thread_id }))
             .await?;
+        let is_direct = target["serverId"].as_str().unwrap_or_default().is_empty();
+        let kinds: &[&str] = if is_direct {
+            &["direct", "group"]
+        } else {
+            &["voice"]
+        };
         if target["platform"].as_str() != Some("discord")
-            || target["serverId"].as_str().unwrap_or_default().is_empty()
-            || target["kind"].as_str() != Some("voice")
+            || !target["kind"].as_str().is_some_and(|k| kinds.contains(&k))
         {
             return Err(AppError::with(
                 "invalidInput",
                 400,
-                "Only Discord voice channels can be joined.",
+                "Only people and voice channels on Discord can be called.",
             ));
         }
         self.inner
@@ -1234,6 +1244,7 @@ impl ChatRuntime {
                     "chat": target["chat"],
                     "muted": muted,
                     "deafened": deafened,
+                    "start": start,
                 }),
                 Duration::from_secs(30),
             )
@@ -1271,6 +1282,28 @@ impl ChatRuntime {
                     "muted": muted,
                     "deafened": deafened,
                 }),
+                Duration::from_secs(15),
+            )
+            .await?;
+        Ok(json!({ "ok": true }))
+    }
+
+    /// Shows someone's camera or screen in the call, or stops. The pictures go to the page or app
+    /// that the call is in. Asking again for what is shown begins with a complete picture.
+    pub(crate) async fn voice_watch(
+        &self,
+        session_id: &str,
+        account_id: &str,
+        user_id: &str,
+        screen: bool,
+        on: bool,
+    ) -> Result<Value> {
+        self.discord_account(session_id, account_id).await?;
+        self.inner
+            .bridge
+            .call(
+                "voiceWatch",
+                json!({ "account": account_id, "user": user_id, "screen": screen, "on": on }),
                 Duration::from_secs(15),
             )
             .await?;
@@ -1618,7 +1651,7 @@ impl ChatInner {
     }
 
     fn voice_event(self: &Arc<Self>, account_id: &str, event: &str, data: Map<String, Value>) {
-        if event == "voiceAudio" {
+        if event == "voiceAudio" || event == "voiceVideo" {
             let owner_socket = {
                 let voices = self.voices.lock().expect("voices");
                 voices
@@ -1641,14 +1674,39 @@ impl ChatInner {
             let Some(b64) = data.get("data").and_then(Value::as_str) else {
                 return;
             };
-            let Ok(opus) = B64_STD.decode(b64) else {
+            let Ok(media) = B64_STD.decode(b64) else {
                 return;
             };
-            let mut frame = Vec::with_capacity(9 + opus.len());
-            frame.push(1);
-            frame.extend_from_slice(&user_id.to_be_bytes());
-            frame.extend_from_slice(&opus);
-            owner.send_audio(frame);
+            // What it is, whose it is, and for video whether the picture is complete.
+            let screen = data.get("screen") == Some(&Value::Bool(true));
+            let mut of = [0; 9];
+            of[0] = match (event, screen) {
+                ("voiceAudio", false) => 1,
+                ("voiceAudio", true) => 2,
+                (_, false) => 3,
+                (_, true) => 4,
+            };
+            of[1..].copy_from_slice(&user_id.to_be_bytes());
+            let mut frame = Vec::with_capacity(10 + media.len());
+            frame.extend_from_slice(&of);
+            if event == "voiceAudio" {
+                frame.extend_from_slice(&media);
+                owner.send_audio(frame);
+                return;
+            }
+            let key = data.get("key") == Some(&Value::Bool(true));
+            frame.push(u8::from(key));
+            frame.extend_from_slice(&media);
+            if owner.send_video(of, key, frame) {
+                let inner = self.clone();
+                let params = json!({ "account": account_id, "user": user_str, "screen": screen, "on": true });
+                tokio::spawn(async move {
+                    let _ = inner
+                        .bridge
+                        .call("voiceWatch", params, Duration::from_secs(15))
+                        .await;
+                });
+            }
             return;
         }
 
@@ -1656,6 +1714,11 @@ impl ChatInner {
         let v = voices
             .entry(account_id.to_owned())
             .or_insert_with(Voice::new);
+
+        if event == "voiceNotice" {
+            v.push(&json!({ "type": "notice", "text": value_to_string(data.get("text")) }));
+            return;
+        }
 
         if event == "voiceStates" {
             let servers = data
@@ -1712,6 +1775,7 @@ impl ChatInner {
                 "canSpeak": data.get("canSpeak") != Some(&Value::Bool(false)),
                 "e2ee": data.get("e2ee") == Some(&Value::Bool(true)),
                 "protocol": json_i64(data.get("protocol")),
+                "watching": data.get("watching").filter(|w| w.is_array()).cloned().unwrap_or(json!([])),
             });
             v.call = Some(call.clone());
             v.push(&json!({ "type": "call", "call": call }));
@@ -2052,9 +2116,10 @@ impl ChatInner {
             "outdated" => {
                 let _ = self.enqueue_state(&account_id, "failed", None, "outdated");
             }
-            "voiceStates" | "voiceCall" | "voiceAudio" => {
+            "voiceStates" | "voiceCall" | "voiceAudio" | "voiceVideo" | "voiceNotice" => {
                 self.voice_event(&account_id, &event, data);
             }
+            "ring" => self.ring_event(&account_id, &data),
             "typing" | "presence" | "picture" => self.presence_event(&account_id, &event, data),
             "mediaRetried" => {
                 let chat = value_to_string(data.get("chat"));

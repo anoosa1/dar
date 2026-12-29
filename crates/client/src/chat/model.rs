@@ -366,6 +366,8 @@ pub struct ChatVoiceMember {
     pub deafened: bool,
     pub video: bool,
     pub streaming: bool,
+    /// Called, but did not answer yet.
+    pub ringing: bool,
 }
 
 pub type ChatVoiceServers = BTreeMap<String, BTreeMap<String, Vec<ChatVoiceMember>>>;
@@ -381,6 +383,15 @@ pub struct ChatVoiceCall {
     pub can_speak: bool,
     pub e2ee: bool,
     pub protocol: u32,
+    pub watching: Vec<ChatWatched>,
+}
+
+/// A camera or a shared screen that is shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChatWatched {
+    pub user: String,
+    pub screen: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -417,6 +428,9 @@ pub enum ChatLiveMessage {
         here: bool,
         #[serde(default)]
         elsewhere: bool,
+    },
+    Notice {
+        text: String,
     },
 }
 

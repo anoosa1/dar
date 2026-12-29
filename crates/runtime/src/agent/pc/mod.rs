@@ -229,6 +229,7 @@ impl Hub {
             &change.owner_id,
             &change.thread_id,
             message,
+            crate::push::KEEP,
             // Only sessions that still exist, with an app that is still on.
             move |session| {
                 let hub = hub.clone();

@@ -264,6 +264,197 @@
   padding: 0 18px;
 }
 
+/* A call in a direct message: a bar in the conversation, and the card while it rings. */
+.chat-call-bar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--sheet-border);
+  background: var(--success-soft);
+}
+
+.chat-call-bar .chat-voice-preview {
+  flex: 1;
+  justify-content: flex-start;
+  margin: 0;
+}
+
+.chat-call-bar .chat-voice-controls {
+  flex: none;
+}
+
+.chat-voice-preview-chip.is-ringing {
+  opacity: .7;
+}
+
+/* Cameras and shared screens. */
+.chat-voice-videos {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  flex: 3 1 0;
+  gap: 10px;
+  min-height: 0;
+  padding: 10px 14px;
+  overflow-y: auto;
+}
+
+.chat-call-bar + .chat-voice-videos {
+  flex: none;
+  max-height: 55%;
+  border-bottom: 1px solid var(--sheet-border);
+}
+
+.chat-voice-video {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 160px;
+  margin: 0;
+  overflow: hidden;
+  border-radius: 16px;
+  background: #101012;
+  color: #fff;
+}
+
+.chat-voice-video > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+
+.chat-voice-video > p {
+  position: absolute;
+  margin: 0;
+  padding: 0 24px;
+  font-size: 13px;
+  text-align: center;
+}
+
+.chat-voice-video > figcaption {
+  position: absolute;
+  inset: auto 8px 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-voice-video > figcaption > span {
+  overflow: hidden;
+  margin-right: auto;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 60%);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-voice-watch {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.chat-voice-video .chat-voice-watch {
+  width: 32px;
+  height: 32px;
+  background: rgb(0 0 0 / 60%);
+  color: #fff;
+}
+
+.chat-voice-watch[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.chat-voice-watch .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.chat-voice-watch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.chat-voice-tile-watch {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  display: flex;
+  gap: 5px;
+}
+
+.chat-rings {
+  position: fixed;
+  z-index: 160;
+  top: 74px;
+  right: 16px;
+  display: grid;
+  gap: 10px;
+  width: min(340px, calc(100vw - 24px));
+}
+
+.chat-ring {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--sheet-border);
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: 0 12px 36px rgb(0 0 0 / 22%);
+}
+
+.chat-ring-who {
+  display: grid;
+  min-width: 0;
+}
+
+.chat-ring-who b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-ring-who small {
+  color: var(--muted);
+}
+
+.chat-ring-actions {
+  display: flex;
+  grid-column: 1 / -1;
+  gap: 8px;
+}
+
+.chat-ring-actions > button {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.chat-ring-actions .icon {
+  width: 16px;
+  height: 16px;
+}
+
 /* Voice Call Stage (centered flex-wrap tiles). */
 .chat-voice-stage {
   display: flex;

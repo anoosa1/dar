@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, Result};
 
-/// How long a service keeps a message for a device that is off.
-const KEEP: u64 = 12 * 3600;
+/// How long a service keeps a message for a device that is off, unless it is soon worth nothing.
+pub(crate) const KEEP: Duration = Duration::from_secs(12 * 3600);
 const PER_USER: usize = 20;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -229,6 +229,7 @@ impl Push {
         owner_id: &str,
         topic: &str,
         message: Value,
+        keep: Duration,
         allowed: impl Fn(String) -> F + Send + 'static,
     ) where
         F: Future<Output = Result<Value>> + Send,
@@ -243,7 +244,10 @@ impl Push {
         tokio::spawn(async move {
             for device in devices {
                 let gone = match allowed(device.session_id.clone()).await {
-                    Ok(_) => matches!(push.deliver(&device, &topic, &message).await, Ok(false)),
+                    Ok(_) => matches!(
+                        push.deliver(&device, &topic, &message, keep).await,
+                        Ok(false)
+                    ),
                     Err(e) => matches!(e.status, 401 | 403),
                 };
                 if gone {
@@ -254,7 +258,13 @@ impl Push {
     }
 
     /// Hands a message to a device's service. False when the device is gone.
-    async fn deliver(&self, device: &Device, topic: &str, message: &Value) -> Result<bool> {
+    async fn deliver(
+        &self,
+        device: &Device,
+        topic: &str,
+        message: &Value,
+        keep: Duration,
+    ) -> Result<bool> {
         let url = reqwest::Url::parse(&device.endpoint).map_err(|_| AppError::invalid())?;
         let host = url.host_str().ok_or_else(AppError::invalid)?.to_owned();
         let port = url.port_or_known_default().unwrap_or(443);
@@ -287,7 +297,7 @@ impl Push {
         let token = token(&signer, &url.origin().ascii_serialization());
         let answer = client
             .post(url)
-            .header("ttl", KEEP)
+            .header("ttl", keep.as_secs())
             .header("urgency", "high")
             // A newer message about the same topic replaces one that was not shown yet.
             .header("topic", topic)
@@ -330,7 +340,8 @@ fn token(key: &SigningKey, audience: &str) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let claims = json!({ "aud": audience, "exp": now + KEEP, "sub": "mailto:push@dar.invalid" });
+    let claims =
+        json!({ "aud": audience, "exp": now + KEEP.as_secs(), "sub": "mailto:push@dar.invalid" });
     let text = format!(
         "{}.{}",
         B64.encode(r#"{"typ":"JWT","alg":"ES256"}"#),

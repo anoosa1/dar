@@ -1,9 +1,12 @@
 //! Discord voice: AudioWorklet mic capture, WebCodecs Opus encode/decode,
 //! live WebSocket per Discord account, voice members, dock, stage and E2EE call-code dialog.
 
+pub mod direct;
 pub mod dock;
 pub mod stage;
+mod watch;
 
+pub use direct::{CallBar, CallButton, IncomingCalls};
 pub(super) use dock::{Controls, Marks};
 pub use dock::{VoiceDock, VoiceMembers};
 pub use stage::{CallCodeDialog, VoiceStage};
@@ -23,7 +26,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 use super::model::{
-    BASE, ChatAccount, ChatLiveMessage, ChatVoiceCall, ChatVoiceServers, search_params,
+    BASE, ChatAccount, ChatLiveMessage, ChatVoiceCall, ChatVoiceServers, ChatWatched, search_params,
 };
 use crate::api::{self, BrowserSession};
 use crate::ui::window;
@@ -633,6 +636,8 @@ struct VoiceHubInner {
     audio: Option<Rc<RefCell<VoiceAudioInner>>>,
     audio_account: String,
     connected_since: ConnectedSinceMap,
+    /// Where the pictures of each account's cameras and screens go.
+    sinks: Vec<(String, ChatWatched, watch::Sink)>,
     session: BrowserSession,
     snapshot: RwSignal<VoiceSnapshot>,
 }
@@ -763,7 +768,25 @@ impl VoiceHubInner {
                 let data = event.data();
                 if data.dyn_ref::<js_sys::ArrayBuffer>().is_some() {
                     let bytes = js_sys::Uint8Array::new(&data).to_vec();
-                    if bytes.len() > 9 && bytes[0] == 1 {
+                    if bytes.len() < 11 {
+                        return;
+                    }
+                    // Sound is 1 and that of a shared screen 2, a camera 3 and a screen 4.
+                    let user = u64::from_be_bytes(bytes[1..9].try_into().unwrap()).to_string();
+                    if bytes[0] == 3 || bytes[0] == 4 {
+                        let screen = bytes[0] == 4;
+                        let sink = h
+                            .borrow()
+                            .sinks
+                            .iter()
+                            .find(|(id, w, _)| {
+                                *id == id_msg && w.user == user && w.screen == screen
+                            })
+                            .map(|(_, _, sink)| sink.clone());
+                        if let Some(sink) = sink {
+                            sink(bytes[9] == 1, &bytes[10..]);
+                        }
+                    } else if bytes[0] == 1 || bytes[0] == 2 {
                         let audio = {
                             let inner = h.borrow();
                             if inner.audio_account == id_msg {
@@ -773,8 +796,11 @@ impl VoiceHubInner {
                             }
                         };
                         if let Some(audio) = audio {
-                            let user =
-                                u64::from_be_bytes(bytes[1..9].try_into().unwrap()).to_string();
+                            let user = if bytes[0] == 2 {
+                                format!("screen of {user}")
+                            } else {
+                                user
+                            };
                             VoiceAudioInner::play(&audio, user, &bytes[9..]);
                         }
                     }
@@ -901,6 +927,16 @@ impl VoiceHubInner {
                 }
                 Self::update_account(hub, id, |v| {
                     v.call = call;
+                });
+            }
+            ChatLiveMessage::Notice { text } => {
+                let snap = hub.borrow().snapshot;
+                let _ = snap.try_update(|s| {
+                    s.ended = Some(EndedNotice {
+                        account_id: id.to_owned(),
+                        message: text,
+                        at: js_sys::Date::now(),
+                    });
                 });
             }
             ChatLiveMessage::Owner { here, elsewhere } => {
@@ -1090,11 +1126,13 @@ impl VoiceHub {
         }
     }
 
+    /// Joins a voice channel or the call of a direct message, which `start` begins if there is none.
     pub async fn join(
         self,
         account_id: String,
         thread_id: String,
         muted: bool,
+        start: bool,
     ) -> Result<(), String> {
         if !voice_supported() {
             return Err("This browser cannot take part in voice calls.".into());
@@ -1124,7 +1162,8 @@ impl VoiceHub {
             link.want_here = true;
         }
         let csrf = hub.borrow().session.csrf_token.clone();
-        let body = json!({ "threadId": thread_id, "muted": muted || mic != MicState::On });
+        let body =
+            json!({ "threadId": thread_id, "muted": muted || mic != MicState::On, "start": start });
         if let Err(e) =
             api::send::<serde_json::Value>(&format!("{BASE}/voice/join"), "POST", Some(body), &csrf)
                 .await
@@ -1211,6 +1250,44 @@ impl VoiceHub {
             .map_err(|e| e.message)
     }
 
+    /// The cameras and screens that are shown in this account's call.
+    fn watching(self, account_id: &str) -> Vec<ChatWatched> {
+        self.snapshot.with(|s| {
+            s.accounts
+                .get(account_id)
+                .and_then(|v| v.call.as_ref())
+                .map(|c| c.watching.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Shows someone's camera or screen, or stops. Asking again brings a complete picture.
+    fn watch(self, account_id: String, of: ChatWatched, on: bool) {
+        let Some(hub) = self.rc() else { return };
+        let csrf = hub.borrow().session.csrf_token.clone();
+        spawn_local(async move {
+            let body = json!({ "accountId": account_id, "userId": of.user, "screen": of.screen, "on": on });
+            let url = format!("{BASE}/voice/watch");
+            let done = api::send::<serde_json::Value>(&url, "POST", Some(body), &csrf).await;
+            if let Err(e) = done {
+                let message = ChatLiveMessage::Notice { text: e.message };
+                VoiceHubInner::receive(&hub, &account_id, message);
+            }
+        });
+    }
+
+    fn show_on(self, account_id: String, of: ChatWatched, sink: watch::Sink) {
+        if let Some(hub) = self.rc() {
+            hub.borrow_mut().sinks.push((account_id, of, sink));
+        }
+    }
+
+    fn show_off(self, sink: &watch::Sink) {
+        if let Some(hub) = self.rc() {
+            hub.borrow_mut().sinks.retain(|s| !Rc::ptr_eq(&s.2, sink));
+        }
+    }
+
     pub fn dispose(self) {
         if let Some(hub) = self.rc() {
             VoiceHubInner::dispose(&hub);
@@ -1227,6 +1304,7 @@ pub fn use_voice(session: BrowserSession, accounts: Signal<Vec<ChatAccount>>) ->
         audio: None,
         audio_account: String::new(),
         connected_since: connected_since.clone(),
+        sinks: Vec::new(),
         session,
         snapshot,
     }));

@@ -4,6 +4,7 @@
 
 mod app;
 mod bridge;
+mod calls;
 mod compose;
 mod http;
 mod live;

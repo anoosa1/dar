@@ -143,6 +143,7 @@ pub fn path(name: &str) -> &'static str {
         "media" => {
             "M9 18V6l11-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0M20 16a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0"
         }
+        "screen" => "M3 4h18v13H3ZM8 21h8M12 17v4",
         "video" => "M3 6h13v12H3ZM16 10l5-3v10l-5-3",
         "lock" => "M5 10h14v11H5ZM8 10V7a4 4 0 0 1 8 0v3",
         "stack" => "M12 3l9 5-9 5-9-5ZM3 13l9 5 9-5",

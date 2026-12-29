@@ -29,7 +29,7 @@ use super::presence::Presence;
 use super::settings::ChatSettings;
 use super::sidebar::ChatSidebar;
 use super::thread_list::ThreadList;
-use super::voice::{CallCodeDialog, VoiceDock, VoiceStage, use_voice};
+use super::voice::{CallCodeDialog, IncomingCalls, VoiceDock, VoiceStage, use_voice};
 use crate::api::{self, BrowserSession};
 use crate::live::Live;
 use crate::module_bindings::*;
@@ -1089,7 +1089,18 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                 .and_then(|s| s.channels.iter().find(|c| c.jid == channel_id).cloned())
         })
     });
+    // The chat of a call outside servers, which has the call's address.
+    let call_direct = Memo::new(move |_| {
+        the_call.with(|c| {
+            let c = c.as_ref().filter(|c| c.server_id.is_empty())?;
+            Some(format!("{}/{}", call_account.get(), c.channel_id))
+        })
+    });
     let call_channel = Memo::new(move |_| {
+        if let Some(id) = call_direct.get() {
+            let listed = all.with(|all| all.iter().find(|t| t.id == id).map(|t| t.name.clone()));
+            return listed.unwrap_or_else(|| "Call".into());
+        }
         call_thread
             .with(|t| t.as_ref().map(|t| t.name.clone()))
             .unwrap_or_else(|| "Voice".into())
@@ -1131,18 +1142,22 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
     };
     let open_call = move || {
         let target = call_account.get_untracked();
-        let thread = call_thread.get_untracked();
+        let thread = call_direct
+            .get_untracked()
+            .or_else(|| call_thread.with_untracked(|t| t.as_ref().map(|t| t.id.clone())));
         if target != account_key.get_untracked() {
-            if let Some(t) = thread {
-                pending_voice_thread.set(Some(t.id));
-            }
+            pending_voice_thread.set(thread);
             chat.choose_account(target);
-            return;
-        }
-        if let Some(t) = thread {
-            chat.open_thread(t.id, None);
+        } else if let Some(id) = thread {
+            chat.open_thread(id, None);
         }
     };
+    let open_direct = Callback::new(move |(account, thread): (String, String)| {
+        if account != account_key.get_untracked() {
+            chat.choose_account(account);
+        }
+        chat.open_thread(thread, None);
+    });
     let render_dock = Callback::new(move |class: &'static str| {
         let Some(call) = the_call.get() else {
             return ().into_any();
@@ -1462,6 +1477,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                                 <VoiceStage
                                     thread_name=thread.name.clone()
                                     thread_jid=thread.jid.clone()
+                                    account_id=a.id.clone()
                                     server=Signal::derive(move || server_of.with_value(|s| s.as_ref().map(|s| s.name.clone()).unwrap_or_default()))
                                     members=Signal::derive(move || {
                                         let server_id = server_of.with_value(|s| s.as_ref().map(|s| s.server_id.clone()).unwrap_or_default());
@@ -1479,7 +1495,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                                     on_join=Callback::new(move |(muted, done): (bool, Callback<Result<(), String>>)| {
                                         let (id, thread) = (a_id.get_value(), join_thread.get_value());
                                         spawn_local(async move {
-                                            done.try_run(voice.join(id, thread, muted).await);
+                                            done.try_run(voice.join(id, thread, muted, false).await);
                                         });
                                     })
                                     on_set=set_self(a.id.clone())
@@ -1776,6 +1792,13 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                     on_close=Callback::new(move |_| code_for.set(String::new()))
                 />
             })}
+
+            <IncomingCalls
+                rings=presence.rings
+                csrf=session_sv.with_value(|s| s.csrf_token.clone())
+                on_open=open_direct
+                on_notice=Callback::new(move |text: String| chat.notice.set(text))
+            />
 
             <div class="chat-toast-region" role="status" aria-live="polite">
                 {move || (!chat.notice.with(String::is_empty)).then(|| view! {

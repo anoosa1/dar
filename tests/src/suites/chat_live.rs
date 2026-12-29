@@ -41,6 +41,24 @@ impl Live {
         Ok(self.0.send(Message::text(value.to_string())).await?)
     }
 
+    /// Something like what a microphone hears.
+    pub async fn speak(&mut self, frame: &[u8]) -> Result<()> {
+        Ok(self.0.send(Message::binary(frame.to_vec())).await?)
+    }
+
+    pub async fn sound(&mut self) -> Result<Vec<u8>> {
+        let heard = async {
+            loop {
+                if let Message::Binary(sound) = self.0.next().await.context("the end")?? {
+                    return Ok::<_, Error>(sound.to_vec());
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, heard)
+            .await
+            .context("no sound")?
+    }
+
     /// The next thing it hears of a kind.
     pub async fn hears(&mut self, kind: &str) -> Result<Value> {
         let heard = async {

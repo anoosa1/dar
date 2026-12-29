@@ -1,9 +1,10 @@
 //! One browser's live WebSocket (`next/runtime/chat/live.ts`): JSON text both ways,
-//! Opus audio as binary, backpressure dropping late audio, keepalive pings every 30 s,
+//! Opus audio and video as binary, backpressure dropping what is late, keepalive pings every 30 s,
 //! and idle timeout after 75 s.
 
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -16,12 +17,14 @@ use super::now_ms;
 
 const MAX_MESSAGE: usize = 64 * 1024;
 const BEHIND: usize = 256 * 1024;
+const VIDEO_BEHIND: usize = 4 * 1024 * 1024;
 
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 
 enum Outbound {
     Text(String),
     Audio(Vec<u8>),
+    Video(Vec<u8>),
     Close(u16, String),
 }
 
@@ -31,6 +34,9 @@ pub(crate) struct LiveSocket {
     id: u64,
     closed: Arc<AtomicBool>,
     queued_audio_bytes: Arc<AtomicUsize>,
+    queued_video_bytes: Arc<AtomicUsize>,
+    /// The videos that lost a picture and wait for the next complete one.
+    broken: Arc<Mutex<HashSet<[u8; 9]>>>,
     tx: mpsc::UnboundedSender<Outbound>,
 }
 
@@ -66,6 +72,30 @@ impl LiveSocket {
         }
     }
 
+    /// Sends a picture of the video `of`, or drops it if the browser is behind. Pictures build on
+    /// the ones before, so the next that goes out has to be complete (`key`). Returns whether
+    /// this one began such a gap.
+    pub fn send_video(&self, of: [u8; 9], key: bool, data: Vec<u8>) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut broken = self.broken.lock().expect("broken videos");
+        if key {
+            broken.remove(&of);
+        } else if broken.contains(&of) {
+            return false;
+        }
+        let len = data.len();
+        if self.queued_video_bytes.load(Ordering::Relaxed) + len >= VIDEO_BEHIND {
+            return broken.insert(of);
+        }
+        self.queued_video_bytes.fetch_add(len, Ordering::Relaxed);
+        if self.tx.send(Outbound::Video(data)).is_err() {
+            self.queued_video_bytes.fetch_sub(len, Ordering::Relaxed);
+        }
+        false
+    }
+
     /// Initiates a clean WebSocket close with `code` and `reason`.
     pub fn close(&self, code: u16, reason: &str) {
         if !self.closed.swap(true, Ordering::AcqRel) {
@@ -91,6 +121,7 @@ pub(crate) fn spawn_live_socket(
     let id = NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed);
     let closed = Arc::new(AtomicBool::new(false));
     let queued_audio_bytes = Arc::new(AtomicUsize::new(0));
+    let queued_video_bytes = Arc::new(AtomicUsize::new(0));
     let last_seen = Arc::new(AtomicI64::new(now_ms()));
     let close_notify = Arc::new(Notify::new());
     let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
@@ -100,6 +131,8 @@ pub(crate) fn spawn_live_socket(
         id,
         closed: closed.clone(),
         queued_audio_bytes: queued_audio_bytes.clone(),
+        queued_video_bytes: queued_video_bytes.clone(),
+        broken: Arc::default(),
         tx,
     };
 
@@ -109,6 +142,7 @@ pub(crate) fn spawn_live_socket(
     {
         let closed = closed.clone();
         let queued_audio_bytes = queued_audio_bytes.clone();
+        let queued_video_bytes = queued_video_bytes.clone();
         let last_seen = last_seen.clone();
         let close_notify = close_notify.clone();
         tokio::spawn(async move {
@@ -130,6 +164,14 @@ pub(crate) fn spawn_live_socket(
                                 let len = data.len();
                                 let res = sink.send(Message::Binary(Bytes::from(data))).await;
                                 queued_audio_bytes.fetch_sub(len, Ordering::Relaxed);
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Outbound::Video(data)) => {
+                                let len = data.len();
+                                let res = sink.send(Message::Binary(Bytes::from(data))).await;
+                                queued_video_bytes.fetch_sub(len, Ordering::Relaxed);
                                 if res.is_err() {
                                     break;
                                 }

@@ -223,12 +223,21 @@ async fn dispatch(
         return Ok(Some(json_response(&value, StatusCode::CREATED)));
     }
     if path == "/voice/join" && *method == Method::POST {
-        let v = input(body, headers, &["threadId", "muted", "deafened"]).await?;
+        let v = input(body, headers, &["threadId", "muted", "deafened", "start"]).await?;
         let thread_id = str_req(v.get("threadId"), 300)?;
         let muted = v.get("muted") == Some(&Value::Bool(true));
         let deafened = v.get("deafened") == Some(&Value::Bool(true));
+        let start = v.get("start") == Some(&Value::Bool(true));
         return Ok(Some(ok(chat
-            .voice_join(session_id, &thread_id, muted, deafened)
+            .voice_join(session_id, &thread_id, muted, deafened, start)
+            .await?)?));
+    }
+    if path == "/calls/decline" && *method == Method::POST {
+        let v = input(body, headers, &["accountId", "id"]).await?;
+        let account_id = str_req(v.get("accountId"), 64)?;
+        let id = str_req(v.get("id"), 120)?;
+        return Ok(Some(ok(chat
+            .decline(session_id, &account_id, &id)
             .await?)?));
     }
     if path == "/voice/leave" && *method == Method::POST {
@@ -249,6 +258,19 @@ async fn dispatch(
         let account_id = str_req(v.get("accountId"), 64)?;
         return Ok(Some(ok(chat
             .voice_set(session_id, &account_id, muted, deafened)
+            .await?)?));
+    }
+    if path == "/voice/watch" && *method == Method::POST {
+        let v = input(body, headers, &["accountId", "userId", "screen", "on"]).await?;
+        let account_id = str_req(v.get("accountId"), 64)?;
+        let user_id = str_req(v.get("userId"), 25)?;
+        let screen = v.get("screen") == Some(&Value::Bool(true));
+        let on = v
+            .get("on")
+            .and_then(Value::as_bool)
+            .ok_or_else(AppError::invalid)?;
+        return Ok(Some(ok(chat
+            .voice_watch(session_id, &account_id, &user_id, screen, on)
             .await?)?));
     }
     if path == "/voice/code" && *method == Method::GET {

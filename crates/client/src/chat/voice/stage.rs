@@ -7,6 +7,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use super::super::model::{ChatVoiceCall, ChatVoiceMember};
+use super::watch::{WatchButtons, WatchedVideos};
 use super::{
     Controls, Marks, MicState, VoiceHub, format_duration, state_label, voice_initials,
     voice_supported,
@@ -20,6 +21,7 @@ use crate::ui::Dialog;
 pub fn VoiceStage(
     thread_name: String,
     thread_jid: String,
+    account_id: String,
     server: Signal<String>,
     members: Signal<Vec<ChatVoiceMember>>,
     call: Signal<Option<ChatVoiceCall>>,
@@ -41,6 +43,7 @@ pub fn VoiceStage(
     let supported = voice_supported();
     let thread_name = StoredValue::new(thread_name);
     let thread_jid = StoredValue::new(thread_jid);
+    let account_id = StoredValue::new(account_id);
 
     let in_this_call = Memo::new(move |_| {
         let jid = thread_jid.get_value();
@@ -107,6 +110,14 @@ pub fn VoiceStage(
                 })}
                 <button type="button" class="icon-button chat-close" aria-label="Close voice channel" on:click=move |_| { on_close.try_run(()); }><Icon name="close"/></button>
             </header>
+            {voice_hub.map(|hub| view! {
+                <WatchedVideos
+                    hub=hub
+                    account=Signal::derive(move || account_id.get_value())
+                    members=members
+                    here=Signal::derive(move || here.get() && in_this_call.with(Option::is_some))
+                />
+            })}
             {move || match in_this_call.get() {
                 Some(active_call) => {
                     let is_here = here.get();
@@ -127,6 +138,9 @@ pub fn VoiceStage(
                                 let hue = avatar_hue(&m.id);
                                 let init = voice_initials(&m.name);
                                 let name = m.name.clone();
+                                let watch = voice_hub.filter(|_| is_here && !is_me).map(|hub| view! {
+                                    <span class="chat-voice-tile-watch"><WatchButtons hub=hub account=account_id.get_value() member=m.clone()/></span>
+                                });
                                 let badge_icon = if m.deafened {
                                     Some("headphonesOff")
                                 } else if m.muted {
@@ -143,6 +157,7 @@ pub fn VoiceStage(
                                         } else {
                                             ().into_any()
                                         }}
+                                        {watch}
                                         <span class=format!("chat-voice-tile-avatar contact-initials {hue}") aria-hidden="true">{init}</span>
                                         <span class="chat-voice-tile-name">{name}{if is_me { " (you)" } else { "" }}<Marks member=m/>{talking.then(|| view! { <span class="sr-only">", speaking"</span> })}</span>
                                     </div>

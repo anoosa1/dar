@@ -110,6 +110,30 @@ struct VoiceCall {
     deafened: bool,
     state: String,
     frames: u64,
+    /// Its call goes on in a direct message, and rings there until someone answers.
+    rings: bool,
+    /// The cameras and screens that are shown, each with how often it began anew.
+    watched: Vec<(String, bool, u32)>,
+}
+
+/// Pictures of H.264, each after its length: 30 of 480 by 270, of which two are complete.
+const CLIP: &[u8] = include_bytes!("../media/clip.bin");
+
+fn pictures() -> Vec<&'static [u8]> {
+    let (mut rest, mut all) = (CLIP, Vec::new());
+    while let Some((size, more)) = rest.split_first_chunk::<4>() {
+        let (picture, more) = more.split_at(u32::from_be_bytes(*size) as usize);
+        all.push(picture);
+        rest = more;
+    }
+    all
+}
+
+impl VoiceCall {
+    /// A direct message has no server.
+    fn server(&self) -> &'static str {
+        if self.chat == "921" { "900" } else { "" }
+    }
 }
 
 struct BridgeState {
@@ -124,6 +148,8 @@ struct BridgeState {
     avatars: Mutex<HashMap<String, String>>,
     discord: Mutex<HashSet<String>>,
     calls: Mutex<HashMap<String, VoiceCall>>,
+    /// What rings, by account and call.
+    rings: Mutex<HashMap<(String, String), Value>>,
     png: Vec<u8>,
 }
 
@@ -204,10 +230,23 @@ impl BridgeState {
     fn voice_states(&self, account: &str) {
         let call = self.calls.lock().unwrap().get(account).cloned();
         let mut people = vec![
-            json!({ "id": "200", "name": "Lina K" }),
+            json!({ "id": "200", "name": "Lina K", "video": true }),
             json!({ "id": "300", "name": "tarek", "muted": true }),
         ];
-        if let Some(c) = call {
+        let calling = self
+            .rings
+            .lock()
+            .unwrap()
+            .contains_key(&(account.to_owned(), "700".to_owned()));
+        let direct = match &call {
+            Some(c) if c.server().is_empty() => {
+                let lina = json!({ "id": "200", "name": "Lina K", "ringing": c.rings, "video": !c.rings, "streaming": !c.rings });
+                json!({ "700": [json!({ "id": DISCORD_ME, "name": "tester", "muted": c.muted }), lina] })
+            }
+            _ if calling => json!({ "700": [{ "id": "200", "name": "Lina K" }] }),
+            _ => json!({}),
+        };
+        if let Some(c) = call.filter(|c| !c.server().is_empty()) {
             let mut me_obj = serde_json::Map::new();
             me_obj.insert("id".into(), json!(DISCORD_ME));
             me_obj.insert("name".into(), json!("Anas"));
@@ -222,8 +261,18 @@ impl BridgeState {
         self.emit(
             account,
             "voiceStates",
-            json!({ "servers": { "900": { "921": people } }, "complete": true }),
+            json!({ "servers": { "900": { "921": people }, "": direct }, "complete": true }),
         );
+    }
+
+    fn ring_ends(&self, account: &str, id: &str) -> bool {
+        let key = (account.to_owned(), id.to_owned());
+        let Some(mut ring) = self.rings.lock().unwrap().remove(&key) else {
+            return false;
+        };
+        ring["on"] = json!(false);
+        self.emit(account, "ring", ring);
+        true
     }
 
     fn call_state(&self, account: &str) {
@@ -233,15 +282,44 @@ impl BridgeState {
                 "voiceCall",
                 json!({
                     "state": c.state,
-                    "serverId": "900",
+                    "serverId": c.server(),
                     "channelId": c.chat,
                     "selfMute": c.muted,
                     "selfDeaf": c.deafened,
                     "canSpeak": true,
                     "e2ee": c.state == "connected",
                     "protocol": 1,
+                    "watching": c.watched.iter().map(|(user, screen, _)| json!({ "user": user, "screen": screen })).collect::<Vec<_>>(),
                 }),
             );
+        }
+    }
+
+    /// Sends the clip as someone's camera or screen until it is no longer watched.
+    async fn send_video(self: Arc<Self>, account: String, user: String, screen: bool) {
+        let clip = pictures();
+        let (mut at, mut began) = (0, 0);
+        loop {
+            let now = {
+                let calls = self.calls.lock().unwrap();
+                let shown = calls.get(&account).and_then(|c| {
+                    let mut all = c.watched.iter();
+                    all.find(|w| w.0 == user && w.1 == screen).map(|w| w.2)
+                });
+                let Some(now) = shown else { return };
+                now
+            };
+            if now != began {
+                (at, began) = (0, now);
+            }
+            let picture = clip[at % clip.len()];
+            self.emit(
+                &account,
+                "voiceVideo",
+                json!({ "user": user, "screen": screen, "key": at % 15 == 0, "data": b64_encode(picture) }),
+            );
+            at += 1;
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
 
@@ -874,14 +952,23 @@ impl BridgeState {
                     .get("deafened")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.log(json!({ "method": "voiceJoin", "account": account, "chat": chat, "muted": muted, "deafened": deafened }));
+                let start = params["start"] == json!(true);
+                let mut entry = json!({ "method": "voiceJoin", "account": account, "chat": chat, "muted": muted, "deafened": deafened });
+                if chat == "700" {
+                    entry["start"] = json!(start);
+                }
+                self.log(entry);
                 if !self.connected.lock().unwrap().contains(&account) {
                     return Err(BridgeError::new(
                         "Discord is not connected.",
                         "notConnected",
                     ));
                 }
-                if chat != "921" {
+                let answers = chat == "700" && self.ring_ends(&account, &chat);
+                if chat == "700" && !answers && !start {
+                    return Err(BridgeError::new("This call has ended.", "notFound"));
+                }
+                if chat != "921" && chat != "700" {
                     return Err(BridgeError::new(
                         "This voice channel no longer exists.",
                         "notFound",
@@ -895,6 +982,8 @@ impl BridgeState {
                         deafened,
                         state: "connecting".into(),
                         frames: 0,
+                        rings: !answers,
+                        watched: Vec::new(),
                     },
                 );
                 self.call_state(&account);
@@ -916,6 +1005,14 @@ impl BridgeState {
                         state.voice_states(&acc);
                     }
                 });
+                Ok(json!({}))
+            }
+            "callDecline" => {
+                let id = params["id"].as_str().unwrap_or_default().to_owned();
+                self.log(json!({ "method": "callDecline", "account": account, "id": id }));
+                if !self.ring_ends(&account, &id) {
+                    return Err(BridgeError::new("This call has ended.", "notFound"));
+                }
                 Ok(json!({}))
             }
             "voiceSet" => {
@@ -940,11 +1037,42 @@ impl BridgeState {
                 self.voice_states(&account);
                 Ok(json!({}))
             }
+            "voiceWatch" => {
+                let user = params["user"].as_str().unwrap_or_default().to_owned();
+                let (screen, on) = (params["screen"] == json!(true), params["on"] == json!(true));
+                self.log(json!({ "method": "voiceWatch", "account": account, "user": user, "screen": screen, "on": on }));
+                let begins = {
+                    let mut calls = self.calls.lock().unwrap();
+                    let Some(c) = calls.get_mut(&account) else {
+                        return Err(BridgeError::new("You are not in a call.", "conflict"));
+                    };
+                    let known = c.watched.iter_mut().find(|w| w.0 == user && w.1 == screen);
+                    match (known, on) {
+                        (Some(known), true) => {
+                            known.2 += 1;
+                            false
+                        }
+                        (None, true) => {
+                            c.watched.push((user.clone(), screen, 0));
+                            true
+                        }
+                        (_, false) => {
+                            c.watched.retain(|w| w.0 != user || w.1 != screen);
+                            false
+                        }
+                    }
+                };
+                self.call_state(&account);
+                if begins {
+                    tokio::spawn(self.clone().send_video(account, user, screen));
+                }
+                Ok(json!({}))
+            }
             "voiceLeave" => {
                 self.log(json!({ "method": "voiceLeave", "account": account }));
                 let removed = self.calls.lock().unwrap().remove(&account);
                 if let Some(c) = removed {
-                    self.emit(&account, "voiceCall", json!({ "state": "ended", "serverId": "900", "channelId": c.chat, "reason": "left" }));
+                    self.emit(&account, "voiceCall", json!({ "state": "ended", "serverId": c.server(), "channelId": c.chat, "reason": "left" }));
                     self.voice_states(&account);
                 }
                 Ok(json!({}))
@@ -1119,6 +1247,25 @@ impl BridgeState {
                     let name = data["event"].as_str().unwrap_or_default();
                     self.emit(account, name, data["data"].clone());
                 }
+                "ring" => {
+                    let id = data["id"].as_str().unwrap_or_default().to_owned();
+                    if data["on"] == json!(true) {
+                        let key = (account.to_owned(), id);
+                        self.rings.lock().unwrap().insert(key, data.clone());
+                        self.emit(account, "ring", data.clone());
+                    } else {
+                        self.ring_ends(account, &id);
+                    }
+                    if self.discord.lock().unwrap().contains(account) {
+                        self.voice_states(account);
+                    }
+                }
+                "answered" => {
+                    if let Some(c) = self.calls.lock().unwrap().get_mut(account) {
+                        c.rings = false;
+                    }
+                    self.voice_states(account);
+                }
                 "avatar" => {
                     let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
                     self.avatars.lock().unwrap().insert(text("id"), text("url"));
@@ -1207,12 +1354,13 @@ pub fn chat_bridge_fixture(_args: &[String]) -> ExitCode {
             avatars: Mutex::default(),
             discord: Mutex::default(),
             calls: Mutex::default(),
+            rings: Mutex::default(),
             png: make_png(4, 3),
         });
 
         // Control folder watcher (every 100 ms).
         let control_state = state.clone();
-        let control_re = regex::Regex::new(r"^([0-9a-f-]{36})\.(pair|incoming|receipt|loggedout|resend|scan|ingest|voiceend|event|avatar)(\.json)?$").unwrap();
+        let control_re = regex::Regex::new(r"^([0-9a-f-]{36})\.(pair|incoming|receipt|loggedout|resend|scan|ingest|voiceend|event|avatar|ring|answered)(\.json)?$").unwrap();
         let watcher = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(100));
             loop {
