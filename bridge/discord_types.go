@@ -111,6 +111,7 @@ type dcGuild struct {
 	Unavailable bool           `json:"unavailable"`
 	Roles       []dcRole       `json:"roles"`
 	Channels    []dcChannel    `json:"channels"`
+	Threads     []dcChannel    `json:"threads"` // active ones the account is in
 	Members     []dcMember     `json:"members"`
 	VoiceStates []dcVoiceState `json:"voice_states"`
 	Emojis      []dcEmoji      `json:"emojis"`
@@ -212,7 +213,7 @@ type dcServerOut struct {
 
 type dcChatOut struct {
 	ID         string `json:"id"`
-	Kind       string `json:"kind"` // direct, group, channel, voice
+	Kind       string `json:"kind"` // direct, group, channel, thread, forum, voice
 	Name       string `json:"name"`
 	ServerID   string `json:"serverId,omitempty"`
 	Section    string `json:"section,omitempty"`

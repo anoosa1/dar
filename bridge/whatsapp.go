@@ -338,6 +338,13 @@ func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
 			ci.IsForwarded, ci.ForwardingScore = proto.Bool(true), proto.Uint32(p.Details.Forwarded)
 		}
 	}
+	seconds := a.timer(ctx, chat)
+	if seconds > 0 {
+		if ci == nil {
+			ci = &waE2E.ContextInfo{}
+		}
+		ci.Expiration = proto.Uint32(uint32(seconds))
+	}
 	var msg *waE2E.Message
 	if len(p.Files) == 1 {
 		msg, err = a.waMessage(ctx, p.Files[0], text, ci)
@@ -356,6 +363,10 @@ func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
 		return nil, fail("sendFailed", "WhatsApp did not accept the message.")
 	}
 	a.rememberSent(ctx, chat, resp.ID, msg)
+	if expires := a.expiry(ctx, chat, resp.Timestamp.UnixMilli(), msg); expires > 0 {
+		sent := chatMessage{ID: resp.ID, Chat: chat.String(), At: resp.Timestamp.UnixMilli(), FromMe: true}
+		a.ingest(ctx, map[string]any{"kind": "changes", "messages": []chatMessage{sent.change(resp.ID, details{Expires: expires})}})
+	}
 	return map[string]any{"id": resp.ID, "at": resp.Timestamp.UnixMilli()}, nil
 }
 
@@ -388,7 +399,7 @@ func (b *bridge) markRead(ctx context.Context, raw json.RawMessage) (any, error)
 	}
 	for senderID, ids := range bySender {
 		sender := types.EmptyJID
-		if chat.Server == types.GroupServer {
+		if chat.Server == types.GroupServer || chat == types.StatusBroadcastJID {
 			if sender, err = types.ParseJID(senderID); err != nil {
 				continue
 			}
@@ -495,7 +506,17 @@ func (a *account) handle(raw any) bool {
 		}
 	case *events.PushName:
 		return a.chatState(ctx, evt.JID, chatInfo{Name: a.personName(ctx, a.normalize(ctx, evt.JID, evt.JIDAlt), evt.NewPushName)})
+	case *events.JoinedGroup:
+		// Also one that has no messages yet.
+		return a.storeGroup(ctx, evt.JID, evt.Name) == nil
 	case *events.GroupInfo:
+		if evt.Ephemeral != nil {
+			seconds := int64(0)
+			if evt.Ephemeral.IsEphemeral {
+				seconds = int64(evt.Ephemeral.DisappearingTimer)
+			}
+			_ = a.setTimer(ctx, evt.JID, seconds)
+		}
 		if evt.Name != nil {
 			return a.chatState(ctx, evt.JID, chatInfo{Name: evt.Name.Name})
 		}
@@ -504,6 +525,9 @@ func (a *account) handle(raw any) bool {
 }
 
 func kindOfChat(jid types.JID) string {
+	if jid == types.StatusBroadcastJID {
+		return "status"
+	}
 	if jid.Server == types.GroupServer {
 		return "group"
 	}
@@ -531,6 +555,9 @@ func (a *account) syncGroupNames() {
 	var chats []chatInfo
 	for _, group := range groups {
 		chats = append(chats, chatInfo{ID: group.JID.String(), Kind: "group", Name: group.Name})
+		if group.IsEphemeral {
+			_ = a.setTimer(ctx, group.JID, int64(group.DisappearingTimer))
+		}
 	}
 	if len(chats) > 0 {
 		a.ingest(ctx, map[string]any{"kind": "chatState", "chats": chats})

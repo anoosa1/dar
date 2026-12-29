@@ -464,7 +464,7 @@ func (c *dcCall) watch(ctx context.Context, conn *voiceConn) {
 // ---- one voice gateway connection with its UDP socket ----
 
 type voiceConn struct {
-	call                                                       *dcCall
+	call                                                           *dcCall
 	userID, guildID, channelID, sessionID, token, endpoint, scheme string
 
 	ws      atomic.Pointer[websocket.Conn]

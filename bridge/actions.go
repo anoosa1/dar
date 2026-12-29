@@ -286,7 +286,13 @@ func (b *bridge) groupInfo(ctx context.Context, raw json.RawMessage) (any, error
 		name := a.personName(ctx, jid, member.DisplayName)
 		members = append(members, person{JID: jid.String(), Name: name, Admin: member.IsAdmin || member.IsSuperAdmin})
 	}
-	return map[string]any{"name": info.Name, "topic": info.Topic, "members": members, "created": info.GroupCreated.UnixMilli()}, nil
+	mine := false
+	for _, member := range info.Participants {
+		mine = mine || (member.IsAdmin || member.IsSuperAdmin) && (a.isMe(member.JID) || a.isMe(member.PhoneNumber) || a.isMe(member.LID))
+	}
+	// Who may do what, so that nothing is offered that WhatsApp would refuse.
+	return map[string]any{"name": info.Name, "topic": info.Topic, "members": members, "created": info.GroupCreated.UnixMilli(),
+		"admin": mine, "announce": info.IsAnnounce, "locked": info.IsLocked, "disappearing": info.DisappearingTimer}, nil
 }
 
 type historyParams struct {

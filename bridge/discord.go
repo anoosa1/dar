@@ -41,6 +41,8 @@ type guildState struct {
 	seen              map[string]string // who wrote lately, by user
 	emojis            []dcEmoji
 	stickers          []dcSticker
+	notify            int // 0 every message, 1 mentions, 2 nothing
+	quietEveryone     bool
 }
 
 type readState struct {
@@ -66,6 +68,8 @@ type dcAccount struct {
 	guilds      map[string]*guildState
 	privates    map[string]*dcChannel
 	friends     map[string]bool
+	relations   map[string]int                  // friends, blocked and requests, as Discord numbers them
+	lists       map[string]chan json.RawMessage // member lists under way, by server
 	reads       map[string]readState
 	channelMute map[string]int64
 	asked       map[string]chan []dcMember // member searches under way, by nonce
@@ -75,7 +79,7 @@ type dcAccount struct {
 
 func (b *bridge) newDiscordAccount(id string) *dcAccount {
 	return &dcAccount{id: id, bridge: b, kv: newKV(id, b.backend), users: map[string]dcUser{}, guilds: map[string]*guildState{},
-		privates: map[string]*dcChannel{}, friends: map[string]bool{}, reads: map[string]readState{}, channelMute: map[string]int64{}, asked: map[string]chan []dcMember{}}
+		privates: map[string]*dcChannel{}, friends: map[string]bool{}, relations: map[string]int{}, lists: map[string]chan json.RawMessage{}, reads: map[string]readState{}, channelMute: map[string]int64{}, asked: map[string]chan []dcMember{}}
 }
 
 func (a *dcAccount) emit(event string, data any) { a.bridge.peer.emit(a.id, event, data) }
@@ -154,6 +158,8 @@ type guildSettings struct {
 	MuteConfig *struct {
 		EndTime *string `json:"end_time"`
 	} `json:"mute_config"`
+	Notify           int  `json:"message_notifications"`
+	QuietEveryone    bool `json:"suppress_everyone"`
 	ChannelOverrides []struct {
 		ChannelID  string `json:"channel_id"`
 		Muted      bool   `json:"muted"`
@@ -181,7 +187,7 @@ func (a *dcAccount) applySettings(list []guildSettings) {
 		muted := muteUntil(s.Muted, s.MuteConfig)
 		if s.GuildID != nil && *s.GuildID != "" {
 			if g := a.guilds[*s.GuildID]; g != nil {
-				g.mutedUntil = muted
+				g.mutedUntil, g.notify, g.quietEveryone = muted, s.Notify, s.QuietEveryone
 			}
 		}
 		for _, o := range s.ChannelOverrides {
@@ -212,6 +218,11 @@ func newGuildState(g dcGuild, order int) *guildState {
 		c.GuildID = g.ID
 		s.channels[c.ID] = &c
 	}
+	for i := range g.Threads {
+		c := g.Threads[i]
+		c.GuildID = g.ID
+		s.channels[c.ID] = &c
+	}
 	return s
 }
 
@@ -234,6 +245,7 @@ func (a *dcAccount) ready(ctx context.Context, raw json.RawMessage) {
 		a.bridge.log.Warnf("Discord READY could not be read: %v", err)
 		return
 	}
+	kept, _, _ := getJSON[[]dcChannel](ctx, a.kv, keyDiscordThreads)
 	a.mu.Lock()
 	a.me, a.status = r.User, r.Settings.Status
 	a.users = map[string]dcUser{r.User.ID: r.User}
@@ -261,6 +273,7 @@ func (a *dcAccount) ready(ctx context.Context, raw json.RawMessage) {
 		}
 		a.guilds[g.ID] = s
 	}
+	a.restoreThreads(kept)
 	a.privates = map[string]*dcChannel{}
 	for i := range r.PrivateChannels {
 		c := r.PrivateChannels[i]
@@ -279,7 +292,7 @@ func (a *dcAccount) ready(ctx context.Context, raw json.RawMessage) {
 	}
 	a.channelMute = map[string]int64{}
 	a.applySettings(entries[guildSettings](r.UserGuildSettings))
-	a.friends = map[string]bool{}
+	a.friends, a.relations = map[string]bool{}, map[string]int{}
 	for _, raw := range r.Relationships {
 		a.addRelationship(raw)
 	}
@@ -338,6 +351,7 @@ func (a *dcAccount) addRelationship(raw json.RawMessage) {
 		a.users[rel.User.ID] = *rel.User
 		id = rel.User.ID
 	}
+	a.relations[id] = rel.Type
 	if rel.Type == 1 {
 		a.friends[id] = true
 	} else {
@@ -417,15 +431,19 @@ func (a *dcAccount) unreadOf(c *dcChannel) (int, int) {
 func (a *dcAccount) guildChats(g *guildState) []dcChatOut {
 	out := []dcChatOut{}
 	for _, c := range g.channels {
-		if c.Type != channelText && c.Type != channelNews && c.Type != channelVoice {
+		if c.Type != channelText && c.Type != channelNews && c.Type != channelVoice && !c.isForum() && !c.isThread() {
 			continue
 		}
-		if g.permissions(c, a.me.ID)&permView == 0 {
+		if !g.mayView(c, a.me.ID) {
 			continue
+		}
+		home := g.home(c)
+		if c.isThread() && home == c {
+			continue // Its channel is not there any more.
 		}
 		section, sectionPos := "", -1
-		if c.ParentID != nil {
-			if parent := g.channels[*c.ParentID]; parent != nil {
+		if home.ParentID != nil {
+			if parent := g.channels[*home.ParentID]; parent != nil {
 				section, sectionPos = parent.Name, parent.Position
 			}
 		}
@@ -439,8 +457,17 @@ func (a *dcAccount) guildChats(g *guildState) []dcChatOut {
 		if c.Topic != nil {
 			topic = *c.Topic
 		}
+		order := fmt.Sprintf("%06d/%d/%06d/%s", sectionPos+1, voice, home.Position, home.ID)
+		switch {
+		case c.isForum():
+			kind = "forum"
+		case c.isThread():
+			// A thread stands below its channel, and says which one that is.
+			kind, topic = "thread", "#"+home.Name
+			order += "/" + c.ID
+		}
 		out = append(out, dcChatOut{ID: c.ID, Kind: kind, Name: c.Name, ServerID: g.id, Section: section, Topic: topic,
-			Order: fmt.Sprintf("%06d/%d/%06d/%s", sectionPos+1, voice, c.Position, c.ID), Unread: &unread, Mentions: &mentions, MutedUntil: &muted, At: snowflakeTime(string(c.LastMessageID))})
+			Order: order, Unread: &unread, Mentions: &mentions, MutedUntil: &muted, At: snowflakeTime(string(c.LastMessageID))})
 	}
 	return out
 }
@@ -788,7 +815,7 @@ func (a *dcAccount) knownChannel(m *dcMessage) (bool, []dcChatOut) {
 			return false, nil
 		}
 		c := g.channels[m.ChannelID]
-		if c == nil || g.permissions(c, a.me.ID)&permView == 0 {
+		if c == nil || !g.mayView(c, a.me.ID) {
 			return false, nil
 		}
 		c.LastMessageID = flexID(m.ID)
@@ -878,6 +905,10 @@ func (a *dcAccount) dispatch(ctx context.Context, event string, raw json.RawMess
 		a.ingest(ctx, map[string]any{"kind": "changes", "messages": []chatMessage{base.change(d.MessageID, details{Vote: choice})}})
 	case "GUILD_MEMBERS_CHUNK":
 		a.membersArrived(raw)
+	case "GUILD_MEMBER_LIST_UPDATE":
+		a.listArrived(raw)
+	case "THREAD_CREATE", "THREAD_UPDATE", "THREAD_DELETE":
+		a.threadEvent(ctx, event, raw)
 	case "GUILD_EMOJIS_UPDATE", "GUILD_STICKERS_UPDATE":
 		var d struct {
 			GuildID  string      `json:"guild_id"`
@@ -982,8 +1013,15 @@ func (a *dcAccount) dispatch(ctx context.Context, event string, raw json.RawMess
 		if old != nil {
 			s.order, s.myRoles, s.mutedUntil = old.order, old.myRoles, old.mutedUntil
 			s.seen = old.seen
+			s.notify, s.quietEveryone = old.notify, old.quietEveryone
 			if event == "GUILD_UPDATE" {
 				s.channels = old.channels
+			} else {
+				for id, c := range old.channels {
+					if c.isThread() && s.channels[id] == nil {
+						s.channels[id] = c
+					}
+				}
 			}
 			if event == "GUILD_UPDATE" || g.VoiceStates == nil {
 				s.voice, s.nicks = old.voice, old.nicks
@@ -1083,6 +1121,7 @@ func (a *dcAccount) dispatch(ctx context.Context, event string, raw json.RawMess
 			}
 			if json.Unmarshal(raw, &rel) == nil {
 				delete(a.friends, rel.ID)
+				delete(a.relations, rel.ID)
 			}
 		}
 		a.mu.Unlock()

@@ -128,6 +128,8 @@ func main() {
 	p.handle("gifs", b.route(nil, b.dcGifs))
 	p.handle("chatSetting", b.route(b.chatSetting, b.dcMute))
 	p.handle("groupInfo", b.route(b.groupInfo, nil))
+	p.handle("manage", b.route(b.manage, b.dcManage))
+	p.handle("look", b.route(b.look, b.dcLook))
 	p.handle("requestHistory", b.route(b.requestHistory, b.dcHistory))
 	p.handle("friends", b.route(nil, b.dcFriends))
 	p.handle("openDirect", b.route(nil, b.dcOpenDM))

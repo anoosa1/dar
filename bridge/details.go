@@ -29,6 +29,8 @@ type details struct {
 	Starred     *bool `json:"starred,omitempty"`
 	Pinned      *bool `json:"pinned,omitempty"`
 	PinnedUntil int64 `json:"pinnedUntil,omitempty"` // Unix ms; 0 for as long as it stays
+	// Expires is when the message disappears, in Unix ms.
+	Expires int64 `json:"expires,omitempty"`
 }
 
 // ref is something a text names: "@name", "#name" or ":name:" in the text stands for an ID.
@@ -91,7 +93,7 @@ type people struct {
 const thumbLimit = 24 << 10
 
 func (d details) empty() bool {
-	return len(d.Refs) == 0 && d.Forwarded == 0 && len(d.Cards) == 0 && d.Poll == nil && d.Place == nil && len(d.People) == 0
+	return len(d.Refs) == 0 && d.Forwarded == 0 && len(d.Cards) == 0 && d.Poll == nil && d.Place == nil && len(d.People) == 0 && d.Expires == 0
 }
 
 // orNil leaves details out of a message that has none.

@@ -762,7 +762,9 @@ func (s *waStore) DeleteExpiredPrivacyTokens(ctx context.Context, cutoff time.Ti
 
 // NCT salt
 
-func (s *waStore) PutNCTSalt(ctx context.Context, salt []byte) error { return s.kv.put(ctx, "nct", salt, 0) }
+func (s *waStore) PutNCTSalt(ctx context.Context, salt []byte) error {
+	return s.kv.put(ctx, "nct", salt, 0)
+}
 
 func (s *waStore) GetNCTSalt(ctx context.Context) ([]byte, error) {
 	value, _, err := s.kv.get(ctx, "nct")

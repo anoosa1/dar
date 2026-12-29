@@ -124,7 +124,10 @@ func newFakeDiscord(t *testing.T, version int) (*fakeVoice, string, string) {
 		f.ws = conn
 		f.mu.Unlock()
 		ctx := r.Context()
-		send := func(op int, d any) { raw, _ := json.Marshal(map[string]any{"op": op, "d": d}); _ = conn.Write(ctx, websocket.MessageText, raw) }
+		send := func(op int, d any) {
+			raw, _ := json.Marshal(map[string]any{"op": op, "d": d})
+			_ = conn.Write(ctx, websocket.MessageText, raw)
+		}
 		send(8, map[string]any{"heartbeat_interval": 30000})
 		for {
 			_, raw, err := conn.Read(ctx)

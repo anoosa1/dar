@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strings"
+	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waWeb"
@@ -46,9 +47,9 @@ type chatInfo struct {
 	At         int64  `json:"at,omitempty"`
 }
 
-// skipChat leaves out status updates, channels and broadcast lists.
+// skipChat leaves out channels and broadcast lists.
 func skipChat(jid types.JID) bool {
-	return jid.IsEmpty() || jid.Server == types.BroadcastServer || jid.Server == types.NewsletterServer
+	return jid.IsEmpty() || jid.Server == types.BroadcastServer && jid != types.StatusBroadcastJID || jid.Server == types.NewsletterServer
 }
 
 // normalize gives one chat or person a single ID: the phone number form when known.
@@ -159,7 +160,8 @@ func (a *account) convert(ctx context.Context, evt *events.Message, status strin
 	chat := a.normalize(ctx, info.Chat, chatAlt)
 	sender := a.normalize(ctx, info.Sender, info.SenderAlt)
 	out := chatMessage{ID: info.ID, Chat: chat.String(), Sender: sender.String(), FromMe: info.IsFromMe, At: info.Timestamp.UnixMilli(), Status: status}
-	if info.IsGroup && !info.IsFromMe {
+	isStatus := info.Chat == types.StatusBroadcastJID
+	if (info.IsGroup || isStatus) && !info.IsFromMe {
 		out.SenderName = a.personName(ctx, sender, info.PushName)
 	}
 	msg := evt.Message
@@ -199,6 +201,8 @@ func (a *account) convert(ctx context.Context, evt *events.Message, status strin
 			text, d := a.detailsOf(ctx, edited, textOf(edited))
 			out.Kind, out.Target, out.Text, out.Details = "edit", protocol.GetKey().GetID(), text, d.orNil()
 			return out, out.Target != ""
+		case waE2E.ProtocolMessage_EPHEMERAL_SETTING:
+			_ = a.setTimer(ctx, chat, int64(protocol.GetEphemeralExpiration()))
 		}
 		return out, false
 	}
@@ -209,6 +213,10 @@ func (a *account) convert(ctx context.Context, evt *events.Message, status strin
 	out.Kind, out.FileName = kind, fileName
 	var d details
 	out.Text, d = a.detailsOf(ctx, msg, text)
+	d.Expires = a.expiry(ctx, chat, out.At, msg)
+	if d.Expires > 0 && d.Expires < time.Now().UnixMilli() {
+		return out, false
+	}
 	out.Details, out.Mention = d.orNil(), !info.IsFromMe && a.mentionsMe(d.Refs)
 	if ci := contextOf(msg); ci != nil && ci.GetStanzaID() != "" {
 		out.QuotedID = ci.GetStanzaID()
