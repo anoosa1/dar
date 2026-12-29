@@ -19,6 +19,71 @@ use crate::files::types::FileTile;
 use crate::icons::Icon;
 use crate::ui::ActionMenu;
 
+/// What a chat is called: its name, else its number.
+fn name_of(thread: &ChatThread) -> String {
+    if !thread.name.is_empty() {
+        return thread.name.clone();
+    }
+    Some(phone_of(&thread.jid))
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "Chat".into())
+}
+
+/// The picture, the name and what kind of chat it is.
+fn hero(info: &ChatInfo) -> impl IntoView + use<> {
+    let thread = info.thread.clone();
+    let name = name_of(&thread);
+    let group = thread.kind == "group";
+    let discord = info.account.platform == "discord";
+    let channel = !thread.server_id.is_empty();
+    let status = thread.kind == "status";
+    let platform = info.account.platform.clone();
+    let subtitle = if channel {
+        format!(
+            "{}{}",
+            info.server
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Server".into()),
+            if thread.section.is_empty() {
+                String::new()
+            } else {
+                format!(" \u{b7} {}", thread.section)
+            }
+        )
+    } else if group {
+        format!(
+            "Group{}",
+            info.group
+                .as_ref()
+                .map(|g| format!(" \u{b7} {} members", g.members.len()))
+                .unwrap_or_default()
+        )
+    } else if status {
+        "What your contacts share for a day".into()
+    } else if discord {
+        "Direct message".into()
+    } else {
+        phone_of(&thread.jid)
+    };
+
+    view! {
+        <div class="chat-info-hero">
+            {if channel {
+                view! {
+                    <span class="chat-channel-mark is-large" aria-hidden="true">
+                        <Icon name=channel_icon(&thread.kind)/>
+                    </span>
+                }.into_any()
+            } else {
+                view! { <ChatAvatar name=name.clone() group=group size="is-large" face=Face::chat(&thread)/> }.into_any()
+            }}
+            <h3>{if channel { format!("#{name}") } else { name.clone() }}</h3>
+            <p>{format!("{subtitle} \u{b7} {}", platform_name(&platform))}</p>
+        </div>
+    }
+}
+
 /// Tabbed inspector sheet showing contact/group/channel overview, shared media, and members.
 #[component]
 pub fn ChatInfoSheet(
@@ -69,6 +134,28 @@ pub fn ChatInfoSheet(
         });
     });
 
+    // The buttons are drawn again only when they change, or a message that arrives would close
+    // the menu that is open.
+    let buttons = Memo::new(move |_| {
+        info.with(|i| {
+            let ChatInfo {
+                thread, account, ..
+            } = i.as_ref()?;
+            let linked = matches!(
+                account.state.as_str(),
+                "connected" | "connecting" | "disconnected"
+            );
+            (linked && thread.kind != "status").then(|| {
+                (
+                    muted(thread),
+                    thread.pinned,
+                    thread.archived,
+                    account.platform == "discord",
+                )
+            })
+        })
+    });
+
     let title = move || {
         info.with(|i| match i {
             Some(i) if !i.thread.server_id.is_empty() => "Channel info",
@@ -107,16 +194,67 @@ pub fn ChatInfoSheet(
                 {move || (info.with(Option::is_none) && error.with(String::is_empty)).then(|| view! {
                     <p class="chat-empty" role="status">"Loading\u{2026}"</p>
                 })}
+                {move || info.with(|i| i.as_ref().map(hero))}
+                {move || buttons.get().map(|(quiet, pinned, archived, discord)| view! {
+                    <div class="chat-info-actions">
+                        {if quiet {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="is-on"
+                                    on:click=move |_| {
+                                        on_setting.try_run(ChatSetting {
+                                            muted_until: Some(0),
+                                            ..Default::default()
+                                        });
+                                    }
+                                >
+                                    <span><Icon name="bell"/></span>"Unmute"
+                                </button>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <ActionMenu
+                                    label="Mute"
+                                    class="chat-info-mute"
+                                    actions=Callback::new(move |_| mute_menu_items(on_setting))
+                                >
+                                    <span><Icon name="bellOff"/></span>"Mute"
+                                </ActionMenu>
+                            }.into_any()
+                        }}
+                        {(!discord).then(|| view! {
+                            <button
+                                type="button"
+                                class=if pinned { "is-on" } else { "" }
+                                disabled=archived
+                                on:click=move |_| {
+                                    on_setting.try_run(ChatSetting {
+                                        pinned: Some(!pinned),
+                                        ..Default::default()
+                                    });
+                                }
+                            >
+                                <span><Icon name="pin"/></span>{if pinned { "Unpin" } else { "Pin" }}
+                            </button>
+                            <button
+                                type="button"
+                                class=if archived { "is-on" } else { "" }
+                                on:click=move |_| {
+                                    on_setting.try_run(ChatSetting {
+                                        archived: Some(!archived),
+                                        ..Default::default()
+                                    });
+                                }
+                            >
+                                <span><Icon name="archive"/></span>{if archived { "Unarchive" } else { "Archive" }}
+                            </button>
+                        })}
+                    </div>
+                })}
                 {move || info.get().map(|info| {
                     let thread = info.thread.clone();
-                    let name = if !thread.name.is_empty() {
-                        thread.name.clone()
-                    } else {
-                        Some(phone_of(&thread.jid))
-                            .filter(|p| !p.is_empty())
-                            .unwrap_or_else(|| "Chat".into())
-                    };
-                    let quiet = muted(&thread);
+                    let name = name_of(&thread);
                     let group = thread.kind == "group";
                     let pictures: Vec<_> = info
                         .media
@@ -141,39 +279,12 @@ pub fn ChatInfoSheet(
                     let platform = info.account.platform.clone();
                     let status = thread.kind == "status";
                     let has_members = (group || discord) && thread.kind != "voice";
-                    let subtitle = if channel {
-                        format!(
-                            "{}{}",
-                            info.server.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Server".into()),
-                            if thread.section.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" \u{b7} {}", thread.section)
-                            }
-                        )
-                    } else if group {
-                        format!(
-                            "Group{}",
-                            info.group
-                                .as_ref()
-                                .map(|g| format!(" \u{b7} {} members", g.members.len()))
-                                .unwrap_or_default()
-                        )
-                    } else if status {
-                        "What your contacts share for a day".into()
-                    } else if discord {
-                        "Direct message".into()
-                    } else {
-                        phone_of(&thread.jid)
-                    };
                     let topic = info
                         .group
                         .as_ref()
                         .map(|g| g.topic.clone())
                         .filter(|t| !t.is_empty())
                         .unwrap_or_else(|| thread.topic.clone());
-                    let pinned = thread.pinned;
-                    let archived = thread.archived;
                     let tid = thread_key.get_value();
                     let thread_sv = StoredValue::new(thread.clone());
                     let shown_sender = if channel { format!("#{name}") } else { name.clone() };
@@ -188,76 +299,6 @@ pub fn ChatInfoSheet(
                     };
 
                     view! {
-                        <div class="chat-info-hero">
-                            {if channel {
-                                view! {
-                                    <span class="chat-channel-mark is-large" aria-hidden="true">
-                                        <Icon name=channel_icon(&thread.kind)/>
-                                    </span>
-                                }.into_any()
-                            } else {
-                                view! { <ChatAvatar name=name.clone() group=group size="is-large" face=Face::chat(&thread)/> }.into_any()
-                            }}
-                            <h3>{if channel { format!("#{name}") } else { name.clone() }}</h3>
-                            <p>{format!("{subtitle} \u{b7} {}", platform_name(&platform))}</p>
-                        </div>
-                        {(linked && !status).then(|| view! {
-                            <div class="chat-info-actions">
-                                {if quiet {
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class="is-on"
-                                            on:click=move |_| {
-                                                on_setting.try_run(ChatSetting {
-                                                    muted_until: Some(0),
-                                                    ..Default::default()
-                                                });
-                                            }
-                                        >
-                                            <span><Icon name="bell"/></span>"Unmute"
-                                        </button>
-                                    }.into_any()
-                                } else {
-                                    view! {
-                                        <ActionMenu
-                                            label="Mute"
-                                            class="chat-info-mute"
-                                            actions=Callback::new(move |_| mute_menu_items(on_setting))
-                                        >
-                                            <span><Icon name="bellOff"/></span>"Mute"
-                                        </ActionMenu>
-                                    }.into_any()
-                                }}
-                                {(!discord).then(|| view! {
-                                    <button
-                                        type="button"
-                                        class=if pinned { "is-on" } else { "" }
-                                        disabled=archived
-                                        on:click=move |_| {
-                                            on_setting.try_run(ChatSetting {
-                                                pinned: Some(!pinned),
-                                                ..Default::default()
-                                            });
-                                        }
-                                    >
-                                        <span><Icon name="pin"/></span>{if pinned { "Unpin" } else { "Pin" }}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class=if archived { "is-on" } else { "" }
-                                        on:click=move |_| {
-                                            on_setting.try_run(ChatSetting {
-                                                archived: Some(!archived),
-                                                ..Default::default()
-                                            });
-                                        }
-                                    >
-                                        <span><Icon name="archive"/></span>{if archived { "Unarchive" } else { "Archive" }}
-                                    </button>
-                                })}
-                            </div>
-                        })}
                         <div class="chat-info-tabs" role="tablist" aria-label="Chat info sections">
                             <button
                                 type="button"
@@ -434,7 +475,7 @@ pub fn ChatInfoSheet(
                                                 <dt><Icon name="clock"/>"Messages in Dar"</dt>
                                                 <dd>{format!("{}{}", locale_number(info.messages), if info.complete { "" } else { "+" })}</dd>
                                             </div>
-                                            {quiet.then(|| view! {
+                                            {muted(&thread).then(|| view! {
                                                 <div>
                                                     <dt><Icon name="bellOff"/>"Muted"</dt>
                                                     <dd>{if thread.muted_until == -1.0 {

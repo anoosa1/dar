@@ -22,6 +22,8 @@ const MAX_DEPTH: u8 = 4;
 /// How a text is read: with Markdown or not, and what it names, longest first.
 pub(crate) struct Style {
     markdown: bool,
+    /// On WhatsApp one star makes text bold and one tilde strikes it.
+    whatsapp: bool,
     /// Messages stored before Dar kept what they name: anything after an @ is a mention.
     guess: bool,
     refs: Vec<(String, ChatRef)>,
@@ -33,6 +35,7 @@ impl Style {
         refs.sort_by_key(|(token, _)| std::cmp::Reverse(token.len()));
         Self {
             markdown,
+            whatsapp: !discord,
             guess: discord && refs.is_empty(),
             refs,
         }
@@ -181,7 +184,7 @@ fn find_closing_pair(s: &str, from: usize, delim: &str) -> Option<usize> {
     None
 }
 
-fn find_closing_italic(s: &str, start: usize, delim: char) -> Option<usize> {
+fn find_closing_single(s: &str, start: usize, delim: char) -> Option<usize> {
     if let Some(prev) = prev_char(s, start)
         && (prev.is_alphanumeric() || prev == delim)
     {
@@ -289,10 +292,18 @@ fn parse_inline_depth(s: &str, style: &Style, depth: u8) -> Vec<Token> {
                 continue;
             }
 
-            if let Some(delim) = rest.chars().next().filter(|&c| c == '*' || c == '_') {
-                if let Some(close) = find_closing_italic(s, i, delim) {
+            if let Some(delim) = rest
+                .chars()
+                .next()
+                .filter(|&c| matches!(c, '*' | '_') || (c == '~' && style.whatsapp))
+            {
+                if let Some(close) = find_closing_single(s, i, delim) {
                     let inner = parse_inline_depth(&s[i + 1..close], style, depth + 1);
-                    tokens.push(Token::Italic(inner));
+                    tokens.push(match delim {
+                        '~' => Token::Strike(inner),
+                        '*' if style.whatsapp => Token::Bold(inner),
+                        _ => Token::Italic(inner),
+                    });
                     i = close + 1;
                     continue;
                 }
@@ -438,7 +449,7 @@ mod tests {
             parse_one(
                 "Run `caddy reload` with **zero** ~~downtime~~ and *care*.",
                 true,
-                false
+                true
             ),
             vec![
                 Token::Text("Run ".into()),
@@ -451,6 +462,26 @@ mod tests {
                 Token::Italic(vec![Token::Text("care".into())]),
                 Token::Text(".".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn reads_single_marks_as_the_service_does() {
+        let text = |t: &str| vec![Token::Text(t.into())];
+        assert_eq!(
+            parse_one("*now* ~later~ _maybe_ 2~3", true, false),
+            vec![
+                Token::Bold(text("now")),
+                Token::Text(" ".into()),
+                Token::Strike(text("later")),
+                Token::Text(" ".into()),
+                Token::Italic(text("maybe")),
+                Token::Text(" 2~3".into()),
+            ]
+        );
+        assert_eq!(
+            parse_one("*now* ~later~", true, true),
+            vec![Token::Italic(text("now")), Token::Text(" ~later~".into())]
         );
     }
 
