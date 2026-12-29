@@ -21,6 +21,11 @@ const NAME: usize = 64;
 const TEXT: usize = 65536;
 const PAGE: f64 = 50.0;
 const MESSAGE_PAGE: f64 = 60.0;
+/// So many messages at once for a copy on a PC, and so many results of a search.
+const COPY_PAGE: f64 = 200.0;
+const FOUND: usize = 60;
+/// A search looks at so many messages.
+const LOOKED_AT: usize = 60_000;
 const MESSAGES_PER_ACCOUNT: u32 = 500_000;
 const AUTO_DOWNLOAD: f64 = 16.0 * 1024.0 * 1024.0;
 /// Files in one message, Discord's limit; WhatsApp sends one each.
@@ -54,7 +59,7 @@ const KINDS: [&str; 11] = [
 const WRITTEN_KINDS: [&str; 5] = ["text", "location", "contact", "poll", "sticker"];
 /// How many starred or pinned messages are listed.
 const MARKED: usize = 100;
-pub const READ_OPERATIONS: [&str; 22] = [
+pub const READ_OPERATIONS: [&str; 23] = [
     "access",
     "overview",
     "changes",
@@ -76,6 +81,7 @@ pub const READ_OPERATIONS: [&str; 22] = [
     "find",
     "newest",
     "marked",
+    "search",
     "recentStickers",
 ];
 
@@ -1565,9 +1571,17 @@ fn message_page(
         rows.push(r);
     }
     rows.reverse();
-    // A Dar contact names group senders too.
-    let messages: Vec<Value> = rows
-        .iter()
+    json!({ "thread": expose_thread(thread, Some(names)), "messages": named_messages(ctx, thread, &rows, names), "before": more })
+}
+
+/// Messages of a chat for the page or an app. A Dar contact names group senders too.
+fn named_messages(
+    ctx: &ReducerContext,
+    thread: &ChatThread,
+    rows: &[ChatMessage],
+    names: &ContactNames,
+) -> Vec<Value> {
+    rows.iter()
         .map(|r| {
             let contact = if thread.kind == "group" && !r.from_me {
                 names.find(&r.sender)
@@ -1583,8 +1597,7 @@ fn message_page(
             };
             expose_message(ctx, &named, reactions_of(ctx, &r.id))
         })
-        .collect();
-    json!({ "thread": expose_thread(thread, Some(names)), "messages": messages, "before": more })
+        .collect()
 }
 
 fn first_message(ctx: &ReducerContext, thread_id: &str) -> Option<ChatMessage> {
@@ -1680,7 +1693,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             ))
         }
         "messages" => {
-            keys(p, &["threadId", "before", "limit"])?;
+            keys(p, &["threadId", "before", "limit", "ids"])?;
             let t = thread(p.get("threadId"))?;
             let before = optional(p.get("before"), 500)?;
             if !before.is_empty() && !before.starts_with(&format!("{}/", t.id)) {
@@ -1688,13 +1701,81 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             }
             let a = account(Some(&json!(t.account_id)))?;
             let names = ContactNames::new(ctx, user_id, &a.jid);
-            Ok(message_page(
-                ctx,
-                &t,
-                &before,
-                limit(p.get("limit"), MESSAGE_PAGE)?,
-                &names,
-            ))
+            if let Some(ids) = p.get("ids") {
+                // Only these, for a copy that knows which ones changed. Those that are gone are
+                // not in the answer.
+                let ids = ids.as_array().filter(|l| l.len() <= COPY_PAGE as usize);
+                let mut rows = Vec::new();
+                for id in ids.ok_or("invalidInput")? {
+                    let id = format!("{}/{}", t.id, message_id(Some(id))?);
+                    rows.extend(ctx.db.chat_messages().id().find(id));
+                }
+                let messages = named_messages(ctx, &t, &rows, &names);
+                return Ok(
+                    json!({ "thread": expose_thread(&t, Some(&names)), "messages": messages }),
+                );
+            }
+            let limit = match p.get("limit") {
+                None => MESSAGE_PAGE as usize,
+                some => limit(some, COPY_PAGE)?,
+            };
+            Ok(message_page(ctx, &t, &before, limit, &names))
+        }
+        "search" => {
+            // Messages with all of these words, the newest first in each chat.
+            keys(p, &["query", "threadId"])?;
+            let query = text(p.get("query"), 200, true)?.to_lowercase();
+            let words: Vec<&str> = query.split_whitespace().collect();
+            if words.is_empty() {
+                return Ok(json!({ "items": [] }));
+            }
+            let mut chats: Vec<ChatThread> = Vec::new();
+            if p.contains_key("threadId") {
+                chats.push(thread(p.get("threadId"))?);
+            } else {
+                for a in ctx.db.chat_accounts().owner_id().filter(user_id) {
+                    chats.extend(ctx.db.chat_threads().account_id().filter(a.id.as_str()));
+                }
+                chats.sort_by(|a, b| b.at.total_cmp(&a.at));
+            }
+            // One chat may fill the answer, but not when all are looked through.
+            let most = if chats.len() == 1 { FOUND } else { 8 };
+            let mut found: Vec<(ChatThread, ChatMessage)> = Vec::new();
+            let mut left = LOOKED_AT;
+            for t in chats {
+                let range = prefix(&t.id);
+                let rows = ctx.db.chat_messages().thread_key();
+                let rows = rows.filter(crate::bounds(&range)).take(left);
+                let mut own = 0;
+                for m in rows {
+                    left -= 1;
+                    let low = m.text.to_lowercase();
+                    let names = m.file_name.to_lowercase();
+                    if m.deleted || !words.iter().all(|w| low.contains(w) || names.contains(w)) {
+                        continue;
+                    }
+                    found.push((t.clone(), m));
+                    own += 1;
+                    if own >= most {
+                        break;
+                    }
+                }
+                if left == 0 || found.len() >= FOUND {
+                    break;
+                }
+            }
+            found.sort_by(|a, b| b.1.at.total_cmp(&a.1.at));
+            let mut names: HashMap<String, ContactNames> = HashMap::new();
+            let mut items = Vec::new();
+            for (t, m) in found {
+                let own = names.entry(t.account_id.clone()).or_insert_with(|| {
+                    let a = ctx.db.chat_accounts().id().find(t.account_id.clone());
+                    ContactNames::new(ctx, user_id, &a.map(|a| a.jid).unwrap_or_default())
+                });
+                let message = named_messages(ctx, &t, std::slice::from_ref(&m), own).pop();
+                items.push(json!({ "thread": expose_thread(&t, Some(own)), "message": message }));
+            }
+            Ok(json!({ "items": items }))
         }
         "markRead" => {
             // Returns the newest incoming messages so the runtime can send read receipts.
@@ -3930,9 +4011,9 @@ pub fn service_chat(
 /// What an app with an app password may do. Accounts are linked and removed only in Dar itself.
 fn app_may(scope: &str, operation: &str) -> bool {
     match operation {
-        "access" | "overview" | "changes" | "threads" | "messages" | "account" | "servers"
-        | "find" | "media" | "target" | "marked" | "recentStickers" | "chatTarget" | "chatInfo"
-        | "oldest" | "newest" | "names" | "contactSearch" => {
+        "access" | "overview" | "changes" | "threads" | "messages" | "search" | "account"
+        | "servers" | "find" | "media" | "target" | "marked" | "recentStickers" | "chatTarget"
+        | "chatInfo" | "oldest" | "newest" | "names" | "contactSearch" => {
             crate::scopes::password_allows(scope, "chat", "read")
         }
         "markRead"

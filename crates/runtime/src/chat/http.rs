@@ -189,8 +189,27 @@ async fn dispatch(
         if let Some(before) = query.get("before").filter(|s| !s.is_empty()) {
             params.insert("before".to_owned(), json!(before));
         }
+        if let Some(limit) = query.get("limit").and_then(|n| n.parse::<u32>().ok()) {
+            params.insert("limit".to_owned(), json!(limit));
+        }
+        // Only the messages with these IDs, for a copy on a PC.
+        if let Some(ids) = query.get("ids") {
+            let ids: Vec<&str> = ids.split(',').filter(|s| !s.is_empty()).collect();
+            params.insert("ids".to_owned(), json!(ids));
+        }
         return Ok(Some(ok(chat
             .call(session_id, "messages", Value::Object(params))
+            .await?)?));
+    }
+    if path == "/search" && *method == Method::GET {
+        let mut params = Map::new();
+        let words = str_query(query.get("q"), 200)?;
+        params.insert("query".to_owned(), json!(words));
+        if let Some(id) = query.get("threadId").filter(|v| !v.is_empty()) {
+            params.insert("threadId".to_owned(), json!(id));
+        }
+        return Ok(Some(ok(chat
+            .call(session_id, "search", Value::Object(params))
             .await?)?));
     }
     if path == "/chats" && *method == Method::POST {

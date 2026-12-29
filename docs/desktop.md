@@ -121,6 +121,11 @@ shared Markdown model for tags and links. The separately installable
 default browser. Sign in there with the intended account. Only the app URL
 is passed to the browser.
 
+## Chats
+
+`dar-desktop chat` keeps a copy of Chat for [reading offline](chat-copy.md), with an app password of
+its own.
+
 ## Projects
 
 Run `dar-desktop clone FOLDER_ID` for a [stable Git URL](git.md#clone-addresses).

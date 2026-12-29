@@ -137,6 +137,10 @@ sending. `runtime/src/chat/app.rs` serves it:
   notification. The password is checked again every minute; removing it ends the connection.
 - With a password that only reads, the person is never shown as online or typing.
 
+- `/search?q=` finds messages with all of these words, in every chat or with `threadId=` in one.
+- `/messages` takes `limit=` (up to 200), and `ids=` for only these messages: what `dar-desktop` needs
+  for the [copy for reading offline](chat-copy.md).
+
 Apps never talk to WhatsApp or Discord. Without Dar they can't send, and nothing is sent later.
 
 ## Discord (text)
@@ -237,6 +241,7 @@ Apps never talk to WhatsApp or Discord. Without Dar they can't send, and nothing
 7. Done: sending files; mentions, polls, places, contacts, stickers, GIFs, forwarding and stars.
 8. Done: pictures, online and typing, notifications, loading only what changed.
 9. Done: app passwords for Chat, for apps on a PC.
+10. Done: a [copy on a PC](chat-copy.md) for reading offline.
 
 Verify with `nix develop -c cargo xtask verify --only chat` (Go tests with local fake
 Discord servers, a fake bridge for the integration and browser tests; never a real

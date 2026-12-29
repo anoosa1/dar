@@ -1,4 +1,5 @@
 mod api;
+mod chat;
 mod mount;
 mod projects;
 mod sync;
@@ -44,7 +45,11 @@ fn private(dir: &Path) -> Result<()> {
         );
         path.push(component);
         if !path.try_exists()? {
-            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                // Another process of the user was faster.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                made => made?,
+            }
         }
         ensure!(
             path.symlink_metadata()?.is_dir(),
@@ -112,6 +117,7 @@ struct Service {
     api: Option<Arc<Api>>,
     mount: Option<fuser::BackgroundSession>,
     pins: sync::Pins,
+    chat: chat::ChatCopy,
 }
 
 impl Service {
@@ -135,6 +141,9 @@ impl Service {
                 .context("missing command argument")
         };
         let cmd = arg(0)?;
+        if cmd == "chat" {
+            return self.chat.run(&args[1..], input);
+        }
         let profile = self.state.join("profile.json");
         if cmd == "connect" {
             let identity = if self.state.join("identity.json").try_exists()? {
@@ -266,7 +275,14 @@ fn serve(path: &Path) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     let pins = sync::Pins::open(&state, &dar)?;
+    let chat_folder = chat::default_folder(&home);
+    ensure!(
+        !chat_folder.starts_with(&dar),
+        "keep the copy of Chat outside ~/Dar"
+    );
+    let chat = chat::ChatCopy::open(&state, chat_folder);
     let mut service = Service {
+        chat,
         state,
         dar,
         api: None,
@@ -322,10 +338,11 @@ fn main() -> Result<()> {
     }
     let launch = cmd == "launch";
     let mut input = String::new();
-    if cmd == "connect" {
+    let for_chat = cmd == "chat" && args.get(1).is_some_and(|s| s == "connect");
+    if cmd == "connect" || for_chat {
         ensure!(
             !std::io::stdin().is_terminal(),
-            "pipe a Files app password on standard input"
+            "pipe the app password on standard input"
         );
         std::io::stdin().take(2048).read_to_string(&mut input)?;
     } else if cmd == "notes" && args.get(1).is_some_and(|s| s == "save") {

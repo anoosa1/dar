@@ -15,27 +15,34 @@ pub const SUITE: Suite = Suite {
 };
 
 /// An app password, as an app uses it.
-struct App {
-    base: String,
-    id: String,
-    header: String,
+pub struct App {
+    pub base: String,
+    pub id: String,
+    pub header: String,
+    pub secret: String,
 }
 
 impl App {
-    async fn new(session: &Session, scope: &str) -> Result<Self> {
+    pub async fn new(session: &Session, scope: &str) -> Result<Self> {
         let wish = json!({ "label": "Laptop", "scope": scope });
         let made = session.post("/api/v1/auth/app-passwords", &wish).await?;
         let made = made.expect(201)?.json()?;
         let text = |key: &str| made[key].as_str().context(key).map(str::to_owned);
         let sign_in = format!("admin:{}", text("secret")?);
         Ok(Self {
+            secret: text("secret")?,
             base: session.base.clone(),
             id: text("id")?,
             header: format!("Basic {}", dar_acceptance::base64(sign_in.as_bytes())),
         })
     }
 
-    async fn ask(&self, method: &str, route: &str, body: Option<Value>) -> Result<(u16, Value)> {
+    pub async fn ask(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Value)> {
         let address = format!("{}/api/v1/chat{route}", self.base);
         let request = reqwest::Client::new()
             .request(method.parse()?, address)

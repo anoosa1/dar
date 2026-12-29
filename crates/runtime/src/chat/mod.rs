@@ -42,6 +42,7 @@ pub(crate) const CHAT_READ_OPERATIONS: &[&str] = &[
     "find",
     "newest",
     "marked",
+    "search",
     "recentStickers",
 ];
 

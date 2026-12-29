@@ -32,6 +32,7 @@ mod calendar_subscriptions;
 mod chat;
 mod chat_app;
 mod chat_browser;
+mod chat_copy;
 mod chat_discord;
 mod chat_files;
 mod chat_files_browser;
@@ -120,6 +121,7 @@ pub const SUITES: &[Suite] = &[
     chat_discord::SUITE,
     chat_files::SUITE,
     chat_app::SUITE,
+    chat_copy::SUITE,
     chat_live::SUITE,
     chat_more::SUITE,
     shared_ui_browser::SUITE,

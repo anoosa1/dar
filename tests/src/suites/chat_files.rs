@@ -69,7 +69,7 @@ async fn call(session: &Session, method: &str, route: &str, body: Option<&Value>
     reply.json()
 }
 
-async fn add(
+pub async fn add(
     session: &Session,
     name: &str,
     mime: &str,
