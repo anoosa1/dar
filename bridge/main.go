@@ -134,6 +134,7 @@ func main() {
 	p.handle("friends", b.route(nil, b.dcFriends))
 	p.handle("openDirect", b.route(nil, b.dcOpenDM))
 	p.handle("voiceJoin", b.route(nil, b.dcVoiceJoin))
+	p.handle("callDecline", b.route(b.callDecline, b.dcCallDecline))
 	p.handle("voiceLeave", b.route(nil, b.dcVoiceLeave))
 	p.handle("voiceSet", b.route(nil, b.dcVoiceSet))
 	p.handle("voiceAudio", b.route(nil, b.dcVoiceAudio))

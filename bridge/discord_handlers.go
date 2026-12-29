@@ -525,11 +525,13 @@ func fetchTo(ctx context.Context, client *http.Client, link, path string) (int, 
 // ---- voice ----
 
 type dcVoiceParams struct {
-	Account  string   `json:"account"`
-	Chat     string   `json:"chat"`
-	Muted    bool     `json:"muted"`
-	Deafened bool     `json:"deafened"`
-	Frames   [][]byte `json:"frames"`
+	Account  string `json:"account"`
+	Chat     string `json:"chat"`
+	Muted    bool   `json:"muted"`
+	Deafened bool   `json:"deafened"`
+	// Start calls the people of a direct message, if there is no call yet.
+	Start  bool     `json:"start"`
+	Frames [][]byte `json:"frames"`
 }
 
 func (b *bridge) dcVoice(raw json.RawMessage) (*dcAccount, dcVoiceParams, error) {
@@ -550,7 +552,7 @@ func (b *bridge) dcVoiceJoin(ctx context.Context, raw json.RawMessage) (any, err
 	if !validSnowflake(p.Chat) {
 		return nil, fail("invalidInput", "Unknown channel.")
 	}
-	return map[string]any{}, a.voiceJoin(ctx, p.Chat, p.Muted, p.Deafened)
+	return map[string]any{}, a.voiceJoin(ctx, p.Chat, p.Muted, p.Deafened, p.Start)
 }
 
 func (b *bridge) dcVoiceLeave(_ context.Context, raw json.RawMessage) (any, error) {

@@ -74,12 +74,16 @@ type dcAccount struct {
 	channelMute map[string]int64
 	asked       map[string]chan []dcMember // member searches under way, by nonce
 	call        *dcCall
+	calls       map[string]*dcDirectCall // under way in direct messages, by chat
+	rung        map[string]bool          // the ones that ring here
+	callLog     map[string]dcMessage     // messages of calls that go on
 	gw          atomic.Pointer[gateway]
 }
 
 func (b *bridge) newDiscordAccount(id string) *dcAccount {
 	return &dcAccount{id: id, bridge: b, kv: newKV(id, b.backend), users: map[string]dcUser{}, guilds: map[string]*guildState{},
-		privates: map[string]*dcChannel{}, friends: map[string]bool{}, relations: map[string]int{}, lists: map[string]chan json.RawMessage{}, reads: map[string]readState{}, channelMute: map[string]int64{}, asked: map[string]chan []dcMember{}}
+		privates: map[string]*dcChannel{}, friends: map[string]bool{}, relations: map[string]int{}, lists: map[string]chan json.RawMessage{}, reads: map[string]readState{}, channelMute: map[string]int64{}, asked: map[string]chan []dcMember{},
+		calls: map[string]*dcDirectCall{}, rung: map[string]bool{}, callLog: map[string]dcMessage{}}
 }
 
 func (a *dcAccount) emit(event string, data any) { a.bridge.peer.emit(a.id, event, data) }
@@ -311,6 +315,7 @@ func (a *dcAccount) ready(ctx context.Context, raw json.RawMessage) {
 		a.syncGuild(ctx, id)
 	}
 	a.syncPrivates(ctx, nil)
+	a.callsAnew()
 	a.emitVoice(true)
 	a.emit("connected", map[string]any{"name": r.User.name()})
 	a.presences(r.Presences)
@@ -667,6 +672,8 @@ func (a *dcAccount) convertMessage(m *dcMessage) (dcMessageOut, []string, bool) 
 	a.remember(m.Author)
 	switch m.Type {
 	case 0, 19, 20, 23:
+	case 3:
+		out.Text = a.callText(m)
 	case 7:
 		out.Text = "joined the server."
 	case 6:
@@ -845,6 +852,8 @@ func (a *dcAccount) dispatch(ctx context.Context, event string, raw json.RawMess
 		a.voiceStateUpdate(raw)
 	case "VOICE_SERVER_UPDATE":
 		a.voiceServerUpdate(raw)
+	case "CALL_CREATE", "CALL_UPDATE", "CALL_DELETE":
+		a.callEvent(event, raw)
 	case "READY_SUPPLEMENTAL", "PRESENCE_UPDATE", "TYPING_START":
 		a.presenceEvent(event, raw)
 	case "MESSAGE_CREATE":
@@ -852,12 +861,15 @@ func (a *dcAccount) dispatch(ctx context.Context, event string, raw json.RawMess
 		if json.Unmarshal(raw, &m) != nil {
 			return
 		}
+		if a.callMessage(ctx, m) {
+			return
+		}
 		if ok, chats := a.knownChannel(&m); ok {
 			a.storeMessages(ctx, "messages", []dcMessage{m}, chats)
 		}
 	case "MESSAGE_UPDATE":
 		var m dcMessage
-		if json.Unmarshal(raw, &m) != nil {
+		if json.Unmarshal(raw, &m) != nil || a.callMessage(ctx, m) {
 			return
 		}
 		// Discord also updates a message when its embeds are ready, a poll ends or it is pinned.

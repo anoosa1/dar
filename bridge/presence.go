@@ -318,8 +318,12 @@ func (b *bridge) dcWatch(ctx context.Context, raw json.RawMessage) (any, error) 
 		return nil, err
 	}
 	a.mu.Lock()
-	guild := a.guildOf(p.Chat)
+	guild, private := a.guildOf(p.Chat), a.privates[p.Chat]
 	a.mu.Unlock()
+	if g := a.gw.Load(); private != nil && g != nil {
+		// Whether a call is going on there.
+		return map[string]any{}, g.send(ctx, 13, map[string]any{"channel_id": p.Chat})
+	}
 	if guild == "" {
 		return map[string]any{}, nil
 	}

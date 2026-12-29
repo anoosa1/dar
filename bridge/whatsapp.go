@@ -42,6 +42,9 @@ type account struct {
 	linking   atomic.Bool
 	stopped   atomic.Bool
 	watching  watching
+
+	ringMu  sync.Mutex
+	ringing map[string]waRing // calls that ring, by their ID
 }
 
 // Ask the phone for as much history as it will send, and say what Dar is in Linked devices.
@@ -447,6 +450,8 @@ func (a *account) handle(raw any) bool {
 		go a.resumePresence()
 	case *events.ChatPresence, *events.Presence, *events.Picture:
 		a.presenceEvent(ctx, raw)
+	case *events.CallOffer, *events.CallOfferNotice, *events.CallAccept, *events.CallReject, *events.CallTerminate:
+		a.callEvent(ctx, raw)
 	case *events.Disconnected:
 		a.emit("disconnected", map[string]any{})
 	case *events.KeepAliveTimeout:

@@ -77,6 +77,7 @@ type fakeVoice struct {
 	client  *net.UDPAddr
 	packets chan []byte
 	joins   chan map[string]any
+	server  string // which the voice server was asked for
 }
 
 // fakeDiscord is a main gateway that answers a voice join with a voice server, and that
@@ -147,6 +148,7 @@ func newFakeDiscord(t *testing.T, version int) (*fakeVoice, string, string) {
 			switch m.Op {
 			case 0:
 				var id struct {
+					Server  string `json:"server_id"`
 					Token   string `json:"token"`
 					Session string `json:"session_id"`
 					Max     int    `json:"max_dave_protocol_version"`
@@ -155,6 +157,9 @@ func newFakeDiscord(t *testing.T, version int) (*fakeVoice, string, string) {
 				if id.Token != "voice-token" || id.Session != "voice-session" || id.Max < 1 {
 					t.Errorf("identify %s", m.D)
 				}
+				f.mu.Lock()
+				f.server = id.Server
+				f.mu.Unlock()
 				port := f.udp.LocalAddr().(*net.UDPAddr).Port
 				send(2, map[string]any{"ssrc": 7, "ip": "127.0.0.1", "port": port, "modes": []string{"aead_xchacha20_poly1305_rtpsize", "aead_aes256_gcm_rtpsize"}})
 			case 1:
@@ -209,11 +214,14 @@ func newFakeDiscord(t *testing.T, version int) (*fakeVoice, string, string) {
 				send(0, "READY", ready)
 			case 4:
 				f.joins <- m.D
-				channel := m.D["channel_id"]
-				send(0, "VOICE_STATE_UPDATE", map[string]any{"guild_id": "900", "channel_id": channel, "user_id": "100", "session_id": "voice-session",
+				channel, guild := m.D["channel_id"], m.D["guild_id"]
+				if guild == nil && channel != nil {
+					send(0, "CALL_CREATE", map[string]any{"channel_id": channel, "message_id": "1", "ringing": []string{}, "voice_states": []any{}})
+				}
+				send(0, "VOICE_STATE_UPDATE", map[string]any{"guild_id": guild, "channel_id": channel, "user_id": "100", "session_id": "voice-session",
 					"self_mute": m.D["self_mute"], "self_deaf": m.D["self_deaf"]})
 				if channel != nil {
-					send(0, "VOICE_SERVER_UPDATE", map[string]any{"guild_id": "900", "token": "voice-token", "endpoint": strings.TrimPrefix(voice.URL, "http://")})
+					send(0, "VOICE_SERVER_UPDATE", map[string]any{"guild_id": guild, "token": "voice-token", "endpoint": strings.TrimPrefix(voice.URL, "http://")})
 				}
 			}
 		}
@@ -254,7 +262,7 @@ func startVoiceAccount(t *testing.T, version int) (*dcAccount, *testPeer, *fakeV
 	a.start("token")
 	t.Cleanup(a.stop)
 	waitFor(t, "the account to connect", func() bool { _, ok := tp.event("connected"); return ok })
-	if err := a.voiceJoin(context.Background(), "921", false, false); err != nil {
+	if err := a.voiceJoin(context.Background(), "921", false, false, false); err != nil {
 		t.Fatal(err)
 	}
 	join := <-f.joins
@@ -361,11 +369,11 @@ func TestEncryptedCallHoldsAudioUntilKeysAreAgreed(t *testing.T) {
 func TestVoiceJoinNeedsPermission(t *testing.T) {
 	a, _ := newTestDiscord(t)
 	a.ready(context.Background(), json.RawMessage(readyFixture))
-	err := a.voiceJoin(context.Background(), "921", false, false)
+	err := a.voiceJoin(context.Background(), "921", false, false, false)
 	if coded, ok := err.(*codedError); !ok || coded.code != "forbidden" {
 		t.Fatalf("%v", err)
 	}
-	if err = a.voiceJoin(context.Background(), "911", false, false); err == nil {
+	if err = a.voiceJoin(context.Background(), "911", false, false, false); err == nil {
 		t.Fatal("joined a text channel")
 	}
 }

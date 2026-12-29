@@ -188,6 +188,10 @@ type dcMessage struct {
 			Mentions    []dcUser       `json:"mentions"`
 		} `json:"message"`
 	} `json:"message_snapshots"`
+	Call *struct {
+		People []string `json:"participants"`
+		Ended  *string  `json:"ended_timestamp"`
+	} `json:"call"`
 	Poll      *dcPoll      `json:"poll"`
 	Pinned    bool         `json:"pinned"`
 	WebhookID string       `json:"webhook_id"`

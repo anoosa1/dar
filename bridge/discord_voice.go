@@ -26,7 +26,8 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-// Discord voice in server voice channels. The main gateway asks to join (op 4) and answers
+// Discord voice in the voice channels of servers and in direct messages, which have no server
+// (its ID is empty). The main gateway asks to join (op 4) and answers
 // with the voice session and server; the bridge then opens the voice gateway, finds its
 // address over UDP and sends and receives Opus in RTP, transport-encrypted and, with
 // DAVE, end-to-end encrypted by dave-go. Opus is encoded and decoded in the browser.
@@ -67,6 +68,17 @@ type dcVoiceMemberOut struct {
 	Deafened  bool   `json:"deafened,omitempty"`
 	Video     bool   `json:"video,omitempty"`
 	Streaming bool   `json:"streaming,omitempty"`
+	// Ringing is someone who was called and did not answer yet.
+	Ringing bool `json:"ringing,omitempty"`
+}
+
+func (vs dcVoiceState) out(name string) dcVoiceMemberOut {
+	return dcVoiceMemberOut{ID: vs.UserID, Name: name, Muted: vs.SelfMute || vs.Mute || vs.Suppress,
+		Deafened: vs.SelfDeaf || vs.Deaf, Video: vs.SelfVideo, Streaming: vs.SelfStream}
+}
+
+func sortMembers(list []dcVoiceMemberOut) {
+	sort.Slice(list, func(i, j int) bool { return strings.ToLower(list[i].Name) < strings.ToLower(list[j].Name) })
 }
 
 // setVoiceState records one state; a.mu is held.
@@ -98,22 +110,18 @@ func (a *dcAccount) voiceOut(g *guildState) map[string][]dcVoiceMemberOut {
 		}
 		name := g.nicks[user]
 		if name == "" {
-			if u, ok := a.users[user]; ok {
-				name = u.name()
-			} else {
-				name = "Someone"
-			}
+			name = a.nameOf(user)
 		}
-		out[c.ID] = append(out[c.ID], dcVoiceMemberOut{ID: user, Name: name, Muted: vs.SelfMute || vs.Mute || vs.Suppress,
-			Deafened: vs.SelfDeaf || vs.Deaf, Video: vs.SelfVideo, Streaming: vs.SelfStream})
+		out[c.ID] = append(out[c.ID], vs.out(name))
 	}
 	for _, list := range out {
-		sort.Slice(list, func(i, j int) bool { return strings.ToLower(list[i].Name) < strings.ToLower(list[j].Name) })
+		sortMembers(list)
 	}
 	return out
 }
 
 // emitVoice reports the voice channels of the given servers; complete replaces every server.
+// The calls in direct messages are those of the server without an ID.
 func (a *dcAccount) emitVoice(complete bool, ids ...string) {
 	a.mu.Lock()
 	servers := map[string]any{}
@@ -121,9 +129,12 @@ func (a *dcAccount) emitVoice(complete bool, ids ...string) {
 		for id, g := range a.guilds {
 			servers[id] = a.voiceOut(g)
 		}
+		servers[""] = a.directOut()
 	} else {
 		for _, id := range ids {
-			if g := a.guilds[id]; g != nil {
+			if id == "" {
+				servers[id] = a.directOut()
+			} else if g := a.guilds[id]; g != nil {
 				servers[id] = a.voiceOut(g)
 			} else {
 				servers[id] = map[string]any{}
@@ -136,13 +147,15 @@ func (a *dcAccount) emitVoice(complete bool, ids ...string) {
 
 func (a *dcAccount) voiceStateUpdate(raw json.RawMessage) {
 	var vs dcVoiceState
-	if json.Unmarshal(raw, &vs) != nil || vs.GuildID == "" || vs.UserID == "" {
-		return // calls in direct messages are not supported
+	if json.Unmarshal(raw, &vs) != nil || vs.UserID == "" {
+		return
 	}
 	a.mu.Lock()
 	g := a.guilds[vs.GuildID]
 	if g != nil {
 		a.setVoiceState(g, vs)
+	} else if vs.GuildID == "" {
+		a.directVoice(vs)
 	}
 	me := vs.UserID == a.me.ID
 	call := a.call
@@ -150,7 +163,7 @@ func (a *dcAccount) voiceStateUpdate(raw json.RawMessage) {
 	if me && call != nil && call.guildID == vs.GuildID {
 		call.onState(vs)
 	}
-	if g != nil {
+	if g != nil || vs.GuildID == "" {
 		a.emitVoice(false, vs.GuildID)
 	}
 }
@@ -180,7 +193,7 @@ func (a *dcAccount) voiceServerUpdate(raw json.RawMessage) {
 
 type dcCall struct {
 	a       *dcAccount
-	guildID string
+	guildID string // empty in a direct message
 	ctx     context.Context
 	cancel  context.CancelFunc
 
@@ -197,6 +210,7 @@ type dcCall struct {
 	connCancel context.CancelFunc
 	attempts   int
 	ended      bool
+	ring       bool // whether to call the others once the call exists
 }
 
 func (c *dcCall) snapshot() map[string]any {
@@ -224,12 +238,52 @@ func (c *dcCall) voiceUpdate(ctx context.Context, channel *string) error {
 	if gw == nil {
 		return fail("notConnected", "Discord is not connected.")
 	}
-	return gw.send(ctx, 4, map[string]any{"guild_id": c.guildID, "channel_id": channel, "self_mute": mute, "self_deaf": deaf, "self_video": false})
+	var guild any
+	if c.guildID != "" {
+		guild = c.guildID
+	}
+	return gw.send(ctx, 4, map[string]any{"guild_id": guild, "channel_id": channel, "self_mute": mute, "self_deaf": deaf, "self_video": false})
 }
 
-// voiceJoin joins a voice channel, leaving any call this account is in first.
-func (a *dcAccount) voiceJoin(ctx context.Context, channel string, mute, deaf bool) error {
+// canCall is whether Discord lets this account call the people of a direct message.
+func (a *dcAccount) canCall(ctx context.Context, chat string) error {
+	var d struct {
+		Ringable bool `json:"ringable"`
+	}
+	if err := a.api.do(ctx, http.MethodGet, "/channels/"+chat+"/call", nil, &d); err != nil {
+		return err
+	}
+	if !d.Ringable {
+		return fail("forbidden", "Discord does not let you call here. You may have to be friends first.")
+	}
+	return nil
+}
+
+// joinDirect takes part in the call of a direct message, or starts one.
+func (a *dcAccount) joinDirect(ctx context.Context, chat string, mute, deaf, start bool) error {
 	a.mu.Lock()
+	c := a.calls[chat]
+	goesOn := c != nil && len(c.voice) > 0
+	a.mu.Unlock()
+	if !goesOn && !start {
+		return fail("notFound", "This call has ended.")
+	}
+	if !goesOn {
+		if err := a.canCall(ctx, chat); err != nil {
+			return err
+		}
+	}
+	return a.enter(ctx, &dcCall{channelID: chat, selfMute: mute, selfDeaf: deaf, canSpeak: true, ring: !goesOn})
+}
+
+// voiceJoin joins a voice channel or a call, leaving any call this account is in first. Only
+// start begins a call in a direct message that has none.
+func (a *dcAccount) voiceJoin(ctx context.Context, channel string, mute, deaf, start bool) error {
+	a.mu.Lock()
+	if a.privates[channel] != nil {
+		a.mu.Unlock()
+		return a.joinDirect(ctx, channel, mute, deaf, start)
+	}
 	var g *guildState
 	var c *dcChannel
 	for _, guild := range a.guilds {
@@ -258,14 +312,22 @@ func (a *dcAccount) voiceJoin(ctx context.Context, channel string, mute, deaf bo
 			return fail("conflict", "This voice channel is full.")
 		}
 	}
+	a.mu.Unlock()
+	return a.enter(ctx, &dcCall{guildID: g.id, channelID: channel, selfMute: mute || perms&permSpeak == 0,
+		selfDeaf: deaf, canSpeak: perms&permSpeak != 0})
+}
+
+// enter begins to connect a call, after the one before it was left.
+func (a *dcAccount) enter(ctx context.Context, call *dcCall) error {
+	a.mu.Lock()
 	old := a.call
 	a.mu.Unlock()
 	if old != nil {
-		old.end("moved", old.guildID != g.id)
+		old.end("moved", old.guildID != call.guildID)
 	}
 	callCtx, cancel := context.WithCancel(context.Background())
-	call := &dcCall{a: a, guildID: g.id, ctx: callCtx, cancel: cancel, channelID: channel, selfMute: mute || perms&permSpeak == 0,
-		selfDeaf: deaf, canSpeak: perms&permSpeak != 0, state: "connecting"}
+	call.a, call.ctx, call.cancel, call.state = a, callCtx, cancel, "connecting"
+	channel := call.channelID
 	a.mu.Lock()
 	a.call = call
 	a.mu.Unlock()
@@ -384,7 +446,11 @@ func (c *dcCall) restart() {
 	}
 	old, cancelOld := c.conn, c.connCancel
 	ctx, cancel := context.WithCancel(c.ctx)
-	conn := &voiceConn{call: c, userID: me, guildID: c.guildID, channelID: c.channelID, sessionID: c.sessionID,
+	server := c.guildID
+	if server == "" {
+		server = c.channelID
+	}
+	conn := &voiceConn{call: c, userID: me, guildID: server, channelID: c.channelID, sessionID: c.sessionID,
 		token: c.token, endpoint: c.endpoint, scheme: c.a.bridge.discordURLs.voiceScheme, ssrcUsers: map[uint32]string{}}
 	conn.dave = davesession.New(godave.UserID(me), conn, davesession.WithLogger(daveLog))
 	if id, err := strconv.ParseUint(c.channelID, 10, 64); err == nil {
