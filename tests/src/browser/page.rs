@@ -235,6 +235,8 @@ pub(crate) struct PageInner {
     navigation: watch::Sender<Navigation>,
     console: Mutex<Vec<(u64, Listener<ConsoleMessage>)>>,
     errors: Mutex<Vec<(u64, Listener<String>)>>,
+    /// Everything that went wrong in the page, to save when its case fails.
+    trouble: Mutex<Vec<String>>,
     requests: Mutex<Vec<(u64, Listener<Request>)>>,
     finished: Mutex<Vec<(u64, Listener<Request>)>>,
     failed: Mutex<Vec<(u64, Listener<Request>)>>,
@@ -306,6 +308,7 @@ impl Page {
             .0,
             console: Mutex::default(),
             errors: Mutex::default(),
+            trouble: Mutex::default(),
             requests: Mutex::default(),
             finished: Mutex::default(),
             failed: Mutex::default(),
@@ -464,6 +467,9 @@ impl Page {
                         other => other,
                     }
                     .to_owned();
+                    if kind == "error" {
+                        self.inner.trouble.lock().unwrap().push(text.clone());
+                    }
                     self.emit(&self.inner.console, &ConsoleMessage { kind, text });
                 }
                 "Log.entryAdded" => {
@@ -493,6 +499,8 @@ impl Page {
                                 .unwrap_or("Uncaught exception")
                                 .to_owned()
                         });
+                    let trouble = &self.inner.trouble;
+                    trouble.lock().unwrap().push(description.clone());
                     let first = description.lines().next().unwrap_or_default();
                     let message = first
                         .split_once(": ")
@@ -1810,7 +1818,7 @@ impl ApiRequest {
 static OPEN: Mutex<Vec<(String, Page)>> = Mutex::new(Vec::new());
 
 /// Saves a full-page screenshot of every page `suite` still has open to `dir`
-/// (`failure-<case>-<n>.png`), and forgets its closed pages.
+/// (`failure-<case>-<n>.png`) and what went wrong in it (`.log`), and forgets its closed pages.
 pub async fn screenshot_open_pages(suite: &str, case: &str, dir: &Path) {
     let pages: Vec<Page> = {
         let mut open = OPEN.lock().unwrap();
@@ -1823,5 +1831,9 @@ pub async fn screenshot_open_pages(suite: &str, case: &str, dir: &Path) {
     for (index, page) in pages.iter().enumerate() {
         let path = dir.join(format!("failure-{case}-{index}.png"));
         let _ = tokio::time::timeout(Duration::from_secs(10), page.screenshot(&path, true)).await;
+        let trouble = page.inner.trouble.lock().unwrap().join("\n");
+        if !trouble.is_empty() {
+            let _ = std::fs::write(path.with_extension("log"), trouble);
+        }
     }
 }
