@@ -22,11 +22,13 @@ use crate::auth::{KeyBox, random_bytes, secrets_dir};
 use crate::blobs::Blobs;
 use crate::db::Database;
 use crate::error::{AppError, Result};
+use crate::push::Push;
 
 use super::bridge::{Bridge, BridgeHandler};
 use super::live::{LiveHandler, LiveSocket, spawn_live_socket};
 use super::media::ChatMedia;
 use super::pictures::Pictures;
+use super::presence::Presence;
 use super::{
     CHAT_LIMIT_DISCORD_TEXT, CHAT_READ_OPERATIONS, is_account_id, json_i64, now_ms, value_to_string,
 };
@@ -143,12 +145,14 @@ impl Voice {
     }
 }
 
-struct ChatInner {
-    db: Database,
+pub(super) struct ChatInner {
+    pub(super) db: Database,
     key_box: KeyBox,
-    bridge: Bridge,
+    pub(super) bridge: Bridge,
     media: ChatMedia,
-    pictures: Pictures,
+    pub(super) pictures: Pictures,
+    pub(super) push: Push,
+    pub(super) presence: Presence,
     /// Members of WhatsApp groups, for a minute while someone writes a mention.
     people: Mutex<HashMap<String, (Instant, Vec<Value>)>>,
     closing: AtomicBool,
@@ -174,6 +178,7 @@ impl ChatRuntime {
         enabled: bool,
         blobs: Blobs,
         allow_private: bool,
+        push: Push,
     ) -> std::io::Result<Self> {
         let key_box = KeyBox::open(&secrets_dir(root), "chat-keys")?;
         let downloads_env = root.join("chat-downloads").to_string_lossy().into_owned();
@@ -188,6 +193,8 @@ impl ChatRuntime {
             bridge: bridge.clone(),
             media,
             pictures: Pictures::open(root, allow_private)?,
+            push,
+            presence: Presence::default(),
             people: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             active: AtomicBool::new(enabled),
@@ -1166,7 +1173,7 @@ impl ChatRuntime {
     }
 
     /// Serves one browser's live socket for an account it was authorized for.
-    pub fn attach_live(&self, account_id: String, socket: WebSocket) {
+    pub fn attach_live(&self, account_id: String, socket: WebSocket) -> LiveSocket {
         let handler = Arc::new(AccountLiveHandler {
             inner: self.inner.clone(),
             account_id: account_id.clone(),
@@ -1185,6 +1192,7 @@ impl ChatRuntime {
         }
         // Release the reader task only after hello & ownership frames have been queued.
         let _ = start_tx.send(());
+        live
     }
 
     /// Joins a Discord voice channel; the call's progress arrives on the live socket.
@@ -1304,6 +1312,10 @@ impl ChatRuntime {
             .await
     }
 
+    pub(super) fn inner(&self) -> &Arc<ChatInner> {
+        &self.inner
+    }
+
     pub(super) fn bridge(&self) -> &Bridge {
         &self.inner.bridge
     }
@@ -1414,7 +1426,7 @@ impl LiveHandler for AccountLiveHandler {
 }
 
 impl ChatInner {
-    async fn worker(&self, operation: &str, value: Value) -> Result<Value> {
+    pub(super) async fn worker(&self, operation: &str, value: Value) -> Result<Value> {
         self.db
             .operation(
                 "service_chat_worker",
@@ -1425,7 +1437,12 @@ impl ChatInner {
             .await
     }
 
-    async fn call(&self, session_id: &str, operation: &str, value: Value) -> Result<Value> {
+    pub(super) async fn call(
+        &self,
+        session_id: &str,
+        operation: &str,
+        value: Value,
+    ) -> Result<Value> {
         self.db
             .operation(
                 "service_chat",
@@ -1867,7 +1884,9 @@ impl ChatInner {
                     self.flush_state(&account_id).await;
                     params.remove("account");
                     params.insert("accountId".to_owned(), json!(account_id));
+                    self.said(&account_id, params.get("messages"));
                     let result = self.worker("ingest", Value::Object(params)).await?;
+                    self.notify(&result);
                     if let Some(download) = result["download"].as_array() {
                         let ids: Vec<String> = download
                             .iter()
@@ -1978,13 +1997,20 @@ impl ChatInner {
                 let _ = self.enqueue_state(&account_id, "connecting", Some(jid), "");
             }
             "connected" => {
-                let _ = self.enqueue_state(&account_id, "connected", None, "");
+                let done = self.enqueue_state(&account_id, "connected", None, "");
+                let inner = self.clone();
+                tokio::spawn(async move {
+                    let _ = done.await;
+                    inner.presence_connected(&account_id);
+                });
             }
             "disconnected" | "connectFailure" => {
+                self.presence_lost(&account_id);
                 let detail = value_to_string(data.get("reason"));
                 let _ = self.enqueue_state(&account_id, "disconnected", None, &detail);
             }
             "loggedOut" => {
+                self.presence_lost(&account_id);
                 {
                     let mut voices = self.voices.lock().expect("voices");
                     if let Some(v) = voices.get_mut(&account_id) {
@@ -2014,6 +2040,7 @@ impl ChatInner {
             "voiceStates" | "voiceCall" | "voiceAudio" => {
                 self.voice_event(&account_id, &event, data);
             }
+            "typing" | "presence" | "picture" => self.presence_event(&account_id, &event, data),
             "mediaRetried" => {
                 let chat = value_to_string(data.get("chat"));
                 let msg_id = value_to_string(data.get("id"));

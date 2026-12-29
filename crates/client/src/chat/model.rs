@@ -11,6 +11,7 @@ use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 
+use super::presence::{Face, Presence};
 use crate::api;
 use crate::dates::{local_date, local_time};
 use crate::icons::Icon;
@@ -153,6 +154,10 @@ pub struct ChatPrefs {
     pub send_key: String,
     pub format_markdown: bool,
     pub show_emoji: bool,
+    /// What others see of this user while Dar is open.
+    pub show_online: bool,
+    pub show_typing: bool,
+    pub notify: bool,
 }
 
 impl Default for ChatPrefs {
@@ -162,6 +167,9 @@ impl Default for ChatPrefs {
             send_key: "enter".into(),
             format_markdown: true,
             show_emoji: true,
+            show_online: true,
+            show_typing: true,
+            notify: false,
         }
     }
 }
@@ -187,6 +195,15 @@ impl ChatPrefs {
         }
         if let Some(emoji) = prefs.rest.get("chatShowEmoji").and_then(|v| v.as_bool()) {
             out.show_emoji = emoji;
+        }
+        for (key, value) in [
+            ("chatShowOnline", &mut out.show_online),
+            ("chatShowTyping", &mut out.show_typing),
+            ("chatNotify", &mut out.notify),
+        ] {
+            if let Some(saved) = prefs.rest.get(key).and_then(|v| v.as_bool()) {
+                *value = saved;
+            }
         }
         out
     }
@@ -898,6 +915,11 @@ pub fn initials(name: &str) -> String {
     out.to_uppercase()
 }
 
+/// The account a chat's or message's `id` belongs to.
+pub fn account_of(id: &str) -> &str {
+    id.split('/').next().unwrap_or_default()
+}
+
 pub fn phone_of(jid: &str) -> String {
     match jid.strip_suffix("@s.whatsapp.net") {
         Some(_) => format!("+{}", jid.split('@').next().unwrap_or_default()),
@@ -1032,8 +1054,15 @@ pub fn ChatAvatar(
     #[prop(into)] name: String,
     group: bool,
     #[prop(optional, into)] size: String,
+    /// Whose picture covers the initials, when there is one.
+    #[prop(optional)]
+    face: Face,
+    /// The direct chat whose other person shows a dot while they are online.
+    #[prop(optional, into)]
+    chat: String,
 ) -> impl IntoView {
     let class = format!("chat-avatar contact-initials {} {size}", avatar_hue(&name));
+    let presence = use_context::<Presence>();
     view! {
         <span class=class aria-hidden="true">
             {if group {
@@ -1041,7 +1070,42 @@ pub fn ChatAvatar(
             } else {
                 initials(&name).into_any()
             }}
+            <FacePicture face=face/>
+            {move || {
+                let person = presence.filter(|_| !chat.is_empty())?.person(&chat)?;
+                person.is_here().then(|| view! { <span class=format!("chat-dot is-{}", person.state)></span> })
+            }}
         </span>
+    }
+}
+
+/// Someone's picture over their initials, which stay when there is none.
+#[component]
+pub fn FacePicture(face: Face) -> impl IntoView {
+    let presence = use_context::<Presence>();
+    let address = Memo::new(move |_| presence.and_then(|p| p.picture(&face)));
+    let shown = RwSignal::new(false);
+    move || {
+        address.get().map(|address| {
+            let lost = address.clone();
+            view! {
+                <img
+                    class="chat-face"
+                    class:is-shown=move || shown.get()
+                    src=address
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    on:load=move |_| shown.set(true)
+                    on:error=move |_| {
+                        shown.set(false);
+                        if let Some(presence) = presence {
+                            presence.no_picture(lost.clone());
+                        }
+                    }
+                />
+            }
+        })
     }
 }
 

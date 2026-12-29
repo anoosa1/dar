@@ -645,7 +645,7 @@ async fn threads_are_edited_forked_and_talked_about(t: &Ctx) -> Result<()> {
 }
 
 /// A browser maker's notification service: what it was sent, head and body.
-async fn service() -> Result<(
+pub async fn service() -> Result<(
     String,
     tokio::sync::mpsc::UnboundedReceiver<(String, usize)>,
 )> {
@@ -711,13 +711,19 @@ async fn devices_are_told_while_no_page_is_open(t: &Ctx) -> Result<()> {
     assert!(
         head.contains("content-encoding: aes128gcm") && head.contains("authorization: vapid t=")
     );
-    assert!(head.contains(&format!("topic: {}", thread.id.replace('-', ""))));
+    let topic = |head: &str| {
+        let topic = head.lines().find_map(|l| l.strip_prefix("topic: "));
+        topic.map(str::to_owned)
+    };
+    assert_eq!(topic(&head).map(|t| t.len()), Some(24));
     assert!(length > 150, "{length}");
     thread
         .reply(&card, json!({ "kind": "decide", "decision": "once" }))
         .await?;
     page.turns(1).await?;
-    next(&mut sent).await?;
+    // The same topic: it takes the place of the first one.
+    let second: (String, usize) = next(&mut sent).await?;
+    assert_eq!(topic(&second.0), topic(&head));
     // Stopped by the user: nobody has to be told.
     thread.send("wait", json!({})).await?;
     page.until(|p| p.texts().last() == Some(&"Waiting for you."))

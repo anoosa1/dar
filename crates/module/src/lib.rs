@@ -14,6 +14,7 @@ pub mod books;
 pub mod browse;
 pub mod chat;
 pub mod chat_details;
+pub mod chat_recent;
 mod conversion;
 mod desktop;
 pub mod files;

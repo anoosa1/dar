@@ -15,6 +15,7 @@ use super::model::{
     ChatThread, narrow, now, phone_of, platform_name, qr_matrix, qr_path, search_params,
     window_clipboard_write,
 };
+use super::presence::Face;
 use crate::api::{self, BrowserSession, Req, format_bytes};
 use crate::files::picker::{FolderPicker, Selection};
 use crate::files::types::FileTile;
@@ -774,7 +775,7 @@ pub fn NewChatPane(
                                 let phone = c.phone.clone();
                                 view! {
                                     <div role="listitem"><button type="button" class="chat-pick" disabled=move || busy.get() on:click=move |_| open(phone.clone())>
-                                        <ChatAvatar name=c.name.clone() group=false size="is-small"/><span><b>{c.name.clone()}</b><small>{format!("{}{}", c.phone, if c.label.is_empty() { String::new() } else { format!(" \u{b7} {}", c.label) })}</small></span>
+                                        <ChatAvatar name=c.name.clone() group=false size="is-small" face=Face::phone(&account_id.get_value(), &c.phone)/><span><b>{c.name.clone()}</b><small>{format!("{}{}", c.phone, if c.label.is_empty() { String::new() } else { format!(" \u{b7} {}", c.label) })}</small></span>
                                     </button></div>
                                 }
                             }).collect_view()}
@@ -869,7 +870,7 @@ pub fn NewMessagePane(
                                 let id = f.id.clone();
                                 view! {
                                     <div role="listitem"><button type="button" class="chat-pick" disabled=move || busy.get() on:click=move |_| open(id.clone())>
-                                        <ChatAvatar name=f.name.clone() group=false size="is-small"/><span><b>{f.name.clone()}</b><small>{f.username.clone()}</small></span>
+                                        <ChatAvatar name=f.name.clone() group=false size="is-small" face=Face::person(&account_id.get_value(), &f.id)/><span><b>{f.name.clone()}</b><small>{f.username.clone()}</small></span>
                                     </button></div>
                                 }
                             }).collect_view()}

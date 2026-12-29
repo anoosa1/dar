@@ -120,6 +120,8 @@ struct BridgeState {
     linking: Mutex<HashSet<String>>,
     connected: Mutex<HashSet<String>>,
     resent: Mutex<HashSet<String>>,
+    /// Where the pictures of people are, by their ID.
+    avatars: Mutex<HashMap<String, String>>,
     discord: Mutex<HashSet<String>>,
     calls: Mutex<HashMap<String, VoiceCall>>,
     png: Vec<u8>,
@@ -676,7 +678,13 @@ impl BridgeState {
                 let now = now_ms();
                 Ok(json!({ "id": format!("X{now}"), "at": now }))
             }
-            "chatSetting" | "mark" | "vote" => {
+            "avatar" => {
+                self.log_with_params(method, &params);
+                let id = params["id"].as_str().unwrap_or_default();
+                let known = self.avatars.lock().unwrap().get(id).cloned();
+                Ok(json!({ "url": known.unwrap_or_default() }))
+            }
+            "chatSetting" | "mark" | "vote" | "online" | "watch" | "typing" => {
                 self.log_with_params(method, &params);
                 Ok(json!({}))
             }
@@ -1045,6 +1053,14 @@ impl BridgeState {
                         }
                     }
                 }
+                "event" => {
+                    let name = data["event"].as_str().unwrap_or_default();
+                    self.emit(account, name, data["data"].clone());
+                }
+                "avatar" => {
+                    let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
+                    self.avatars.lock().unwrap().insert(text("id"), text("url"));
+                }
                 "ingest" => {
                     let mut map = data.as_object().cloned().unwrap_or_default();
                     map.insert("account".into(), json!(account));
@@ -1126,6 +1142,7 @@ pub fn chat_bridge_fixture(_args: &[String]) -> ExitCode {
             linking: Mutex::default(),
             connected: Mutex::default(),
             resent: Mutex::default(),
+            avatars: Mutex::default(),
             discord: Mutex::default(),
             calls: Mutex::default(),
             png: make_png(4, 3),
@@ -1133,7 +1150,7 @@ pub fn chat_bridge_fixture(_args: &[String]) -> ExitCode {
 
         // Control folder watcher (every 100 ms).
         let control_state = state.clone();
-        let control_re = regex::Regex::new(r"^([0-9a-f-]{36})\.(pair|incoming|receipt|loggedout|resend|scan|ingest|voiceend)(\.json)?$").unwrap();
+        let control_re = regex::Regex::new(r"^([0-9a-f-]{36})\.(pair|incoming|receipt|loggedout|resend|scan|ingest|voiceend|event|avatar)(\.json)?$").unwrap();
         let watcher = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(100));
             loop {

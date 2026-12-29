@@ -39,6 +39,10 @@ impl LiveSocket {
         self.id
     }
 
+    pub fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::Relaxed)
+    }
+
     /// Sends a JSON text message if the socket is still open.
     pub fn send_text(&self, value: &Value) {
         if !self.closed.load(Ordering::Relaxed) {

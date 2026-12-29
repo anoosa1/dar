@@ -309,6 +309,7 @@
 }
 
 .chat-server-mark {
+  position: relative;
   display: grid;
   place-items: center;
   flex: none;

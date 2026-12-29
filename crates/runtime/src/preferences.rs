@@ -469,6 +469,9 @@ pub fn merge(
     );
     put("chatFormatMarkdown", flag("chatFormatMarkdown", true)?);
     put("chatShowEmoji", flag("chatShowEmoji", true)?);
+    put("chatShowOnline", flag("chatShowOnline", true)?);
+    put("chatShowTyping", flag("chatShowTyping", true)?);
+    put("chatNotify", flag("chatNotify", false)?);
     let within = |key: &str, max: i64, fallback: i64| -> Result<Value> {
         let value = get(key, json!(fallback));
         match whole(&value) {

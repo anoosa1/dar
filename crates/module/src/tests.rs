@@ -996,3 +996,96 @@ fn conversion_fence_blocks_inflight_upload_and_ancestor_changes_but_allows_sibli
     })
     .unwrap();
 }
+
+#[test]
+fn chat_tells_what_changed_and_what_to_notify_about() {
+    use crate::chat::{service_chat, service_chat_worker};
+    use serde_json::{Value, json};
+    let test = setup();
+    let me = "11111111-1111-4111-8111-111111111111";
+    browser_account(&test, me, "anas", BROWSER, true);
+    let ask = |operation: &str, body: Value| {
+        call(&test, |ctx| {
+            service_chat(ctx, BROWSER.into(), operation.into(), body.to_string())
+        })
+        .unwrap()
+    };
+    let work = |operation: &str, body: Value| {
+        call(&test, |ctx| {
+            service_chat_worker(ctx, operation.into(), body.to_string())
+        })
+        .unwrap()
+    };
+    let account = ask("beginLink", json!({ "platform": "whatsapp" }))["accountId"].clone();
+    work(
+        "state",
+        json!({ "accountId": account, "state": "connected", "jid": "15550001111@s.whatsapp.net" }),
+    );
+    let family = "120363000000000001@g.us";
+    let sara = "15550002222@s.whatsapp.net";
+    let now = 1_795_000_000_000.0;
+    let arrives = |chat: &str, id: &str, at: f64, text: &str| {
+        work(
+            "ingest",
+            json!({ "accountId": account, "kind": "messages",
+                "chats": [{ "id": chat, "kind": if chat == family { "group" } else { "direct" }, "name": if chat == family { "Family" } else { "Sara" } }],
+                "messages": [{ "id": id, "chat": chat, "sender": sara, "senderName": "Sara", "fromMe": false, "at": at, "kind": "text", "text": text }] }),
+        )
+    };
+    let thread = |chat: &str| format!("{}/{chat}", account.as_str().unwrap());
+
+    // Nobody can be told what changed before they were first told anything.
+    let first = ask("changes", json!({}));
+    assert_eq!(first["reset"], json!(true));
+    let since = |at: &Value| ask("changes", json!({ "after": at["revision"] }));
+    assert_eq!(since(&first)["chats"], json!([]));
+
+    // A new message is news, and says where it is.
+    let told = arrives(sara, "M1", now, "Hello");
+    assert_eq!(told["notify"][0]["title"], json!("Sara"));
+    assert_eq!(told["notify"][0]["body"], json!("Hello"));
+    assert_eq!(told["ownerId"], json!(me));
+    let told = arrives(family, "M2", now, "Lunch?");
+    assert_eq!(told["notify"][0]["title"], json!("Family"));
+    assert_eq!(told["notify"][0]["body"], json!("Sara: Lunch?"));
+    let second = since(&first);
+    assert_eq!(second["reset"], json!(false));
+    assert_eq!(
+        second["chats"],
+        json!([
+            { "threadId": thread(sara), "older": false, "messages": ["M1"] },
+            { "threadId": thread(family), "older": false, "messages": ["M2"] },
+        ])
+    );
+
+    // Old messages are not listed one by one, and are no news.
+    let told = arrives(sara, "M0", now - 30.0 * 86_400_000.0, "Long ago");
+    assert_eq!(told["notify"], json!([]));
+    let third = since(&second);
+    assert_eq!(
+        third["chats"],
+        json!([{ "threadId": thread(sara), "older": true, "messages": [] }])
+    );
+
+    // A muted chat stays silent.
+    ask(
+        "applyChatSetting",
+        json!({ "threadId": thread(family), "mutedUntil": -1 }),
+    );
+    assert_eq!(arrives(family, "M3", now, "Hello?")["notify"], json!([]));
+
+    // Someone who knows a time before or after Dar's own reads everything again.
+    assert_eq!(ask("changes", json!({ "after": 5 }))["reset"], json!(true));
+    let later = first["revision"].as_f64().unwrap() + 5000.0;
+    assert_eq!(
+        ask("changes", json!({ "after": later }))["reset"],
+        json!(true)
+    );
+
+    // A deleted account is one change.
+    let before = since(&third);
+    ask("deleteAccount", json!({ "accountId": account }));
+    let after = since(&before);
+    assert_eq!(after["chats"], json!([]));
+    assert_eq!(after["accounts"], json!([account]));
+}

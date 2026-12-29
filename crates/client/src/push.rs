@@ -1,5 +1,6 @@
 //! Notifications while no page of Dar is open. The browser gives an address at its maker's
-//! service; Dar sends encrypted messages there.
+//! service; Dar sends encrypted messages there. Each app keeps its own list of browsers, at the
+//! route given here.
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -7,9 +8,51 @@ use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-use super::store::Pcs;
+use crate::api;
 
 const WORKER: &str = "/push-worker.js";
+
+pub fn notification_ctor() -> Option<js_sys::Function> {
+    let val = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("Notification")).ok()?;
+    if val.is_undefined() || val.is_null() {
+        return None;
+    }
+    val.dyn_into::<js_sys::Function>().ok()
+}
+
+/// `granted`, `denied`, `default` (not asked yet) or `unsupported`.
+pub fn notification_permission() -> String {
+    let Some(ctor) = notification_ctor() else {
+        return "unsupported".into();
+    };
+    js_sys::Reflect::get(&ctor, &JsValue::from_str("permission"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_else(|| "unsupported".into())
+}
+
+pub async fn request_notification_permission() -> String {
+    let Some(ctor) = notification_ctor() else {
+        return "unsupported".into();
+    };
+    let Ok(req) = js_sys::Reflect::get(&ctor, &JsValue::from_str("requestPermission")) else {
+        return notification_permission();
+    };
+    let Ok(req) = req.dyn_into::<js_sys::Function>() else {
+        return notification_permission();
+    };
+    let Ok(promise_val) = req.call0(&ctor) else {
+        return notification_permission();
+    };
+    let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>() else {
+        return notification_permission();
+    };
+    JsFuture::from(promise)
+        .await
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_else(notification_permission)
+}
 
 #[derive(Deserialize)]
 struct Key {
@@ -23,16 +66,16 @@ fn container() -> Option<web_sys::ServiceWorkerContainer> {
     value.dyn_into().ok()
 }
 
-/// Makes this browser hear about agents, also with no page open. Nothing happens where the
+/// Makes this browser hear about an app, also with no page open. Nothing happens where the
 /// browser has no such service, or the user has not allowed notifications.
-pub async fn subscribe(pcs: Pcs) -> Option<()> {
+pub async fn subscribe(route: &str, csrf: &str) -> Option<()> {
     let registering = container()?.register(WORKER);
     let worker = JsFuture::from(registering).await.ok()?;
     let worker: web_sys::ServiceWorkerRegistration = worker.dyn_into().ok()?;
     let ready = JsFuture::from(container()?.ready().ok()?).await.ok();
     ready?;
     let manager = worker.push_manager().ok()?;
-    let key = pcs.push::<Key>("GET", None).await.ok()?.key;
+    let key = api::get::<Key>(route).await.ok()?.key;
     let options = web_sys::PushSubscriptionOptionsInit::new();
     options.set_user_visible_only(true);
     options.set_application_server_key(&JsValue::from_str(&key));
@@ -49,11 +92,11 @@ pub async fn subscribe(pcs: Pcs) -> Option<()> {
     let text = js_sys::JSON::stringify(&subscription.ok()?).ok()?;
     let value: Value = serde_json::from_str(&text.as_string()?).ok()?;
     let body = json!({ "endpoint": value["endpoint"], "keys": value["keys"] });
-    pcs.push::<Value>("POST", Some(body)).await.ok()?;
+    let _: Value = api::send(route, "POST", Some(body), csrf).await.ok()?;
     Some(())
 }
 
-pub async fn unsubscribe(pcs: Pcs) -> Option<()> {
+pub async fn unsubscribe(route: &str, csrf: &str) -> Option<()> {
     let worker = JsFuture::from(container()?.get_registration_with_document_url(WORKER))
         .await
         .ok()?;
@@ -61,8 +104,11 @@ pub async fn unsubscribe(pcs: Pcs) -> Option<()> {
     let found = JsFuture::from(worker.push_manager().ok()?.get_subscription().ok()?).await;
     let subscription: web_sys::PushSubscription = found.ok()?.dyn_into().ok()?;
     let body = json!({ "endpoint": subscription.endpoint() });
-    let _ = pcs.push::<Value>("DELETE", Some(body)).await;
-    let _ = JsFuture::from(subscription.unsubscribe().ok()?).await;
+    let left: Value = api::send(route, "DELETE", Some(body), csrf).await.ok()?;
+    // Another app still sends to this browser.
+    if left["used"] != json!(true) {
+        let _ = JsFuture::from(subscription.unsubscribe().ok()?).await;
+    }
     Some(())
 }
 

@@ -21,7 +21,7 @@ use crate::agent::pages::{
 use crate::agent::pc::{
     AddPc, AgentCommand, AutomationsPage, Failure, Habits, Heard, PairSheet, PasswordSheet,
     PcDetails, PcDraft, PcFolder, PcFolderPicker, PcPreview, PcRepository, PcReview, PcThread, Pcs,
-    RepositoryPicker, SideChats, WorkTree, markdown as pc_markdown, push, source,
+    RepositoryPicker, SideChats, WorkTree, markdown as pc_markdown, source,
 };
 use crate::agent::surfaces::{
     AgentScheduleEntry, ContextChip, FilesSurface, PreviewSurface, ProjectScript,
@@ -38,6 +38,9 @@ use crate::git::parts::HistoryBranch;
 use crate::history::history_failure;
 use crate::icons::Icon;
 use crate::markdown::Markdown;
+use crate::push::{
+    self, notification_ctor, notification_permission, request_notification_permission,
+};
 use crate::random_uuid;
 use crate::settings::{AppSettingsButton, Notice};
 use crate::shared::{self, Preferences};
@@ -258,46 +261,8 @@ pub(super) async fn write_clipboard(text: &str) -> Result<(), ()> {
     JsFuture::from(promise).await.map(|_| ()).map_err(|_| ())
 }
 
-fn notification_ctor() -> Option<js_sys::Function> {
-    let val = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("Notification")).ok()?;
-    if val.is_undefined() || val.is_null() {
-        return None;
-    }
-    val.dyn_into::<js_sys::Function>().ok()
-}
-
-fn notification_permission() -> String {
-    let Some(ctor) = notification_ctor() else {
-        return "unsupported".into();
-    };
-    js_sys::Reflect::get(&ctor, &JsValue::from_str("permission"))
-        .ok()
-        .and_then(|v| v.as_string())
-        .unwrap_or_else(|| "unsupported".into())
-}
-
-async fn request_notification_permission() -> String {
-    let Some(ctor) = notification_ctor() else {
-        return "unsupported".into();
-    };
-    let Ok(req) = js_sys::Reflect::get(&ctor, &JsValue::from_str("requestPermission")) else {
-        return notification_permission();
-    };
-    let Ok(req) = req.dyn_into::<js_sys::Function>() else {
-        return notification_permission();
-    };
-    let Ok(promise_val) = req.call0(&ctor) else {
-        return notification_permission();
-    };
-    let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>() else {
-        return notification_permission();
-    };
-    JsFuture::from(promise)
-        .await
-        .ok()
-        .and_then(|v| v.as_string())
-        .unwrap_or_else(notification_permission)
-}
+/// The browsers that hear about agents.
+const PUSH: &str = "/api/v1/agent/push";
 
 fn show_notification(title: &str, body: &str, tag: &str, on_click: Option<Box<dyn FnMut()>>) {
     let Some(ctor) = notification_ctor() else {
@@ -7448,12 +7413,14 @@ pub fn AgentWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> i
     Effect::new(move |before: Option<bool>| {
         let wanted = push_wanted.get();
         if wanted {
+            let csrf = csrf_sv.get_value();
             spawn_local(async move {
-                push::subscribe(pcs).await;
+                push::subscribe(PUSH, &csrf).await;
             });
         } else if before == Some(true) && !notify_enabled.get_untracked() {
+            let csrf = csrf_sv.get_value();
             spawn_local(async move {
-                push::unsubscribe(pcs).await;
+                push::unsubscribe(PUSH, &csrf).await;
             });
         }
         wanted

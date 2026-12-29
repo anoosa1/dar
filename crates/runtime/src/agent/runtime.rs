@@ -628,16 +628,12 @@ impl AgentRuntime {
         root: &Path,
         codex_file: PathBuf,
         claude_file: PathBuf,
-        development: bool,
+        push: crate::push::Push,
     ) -> std::io::Result<Self> {
         db.call("service_agent_worker", json!(["", "", "startup", ""]))
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let pc = super::pc::Hub::new(
-            db.clone(),
-            crate::auth::secrets_dir(root).join("agent-push.json"),
-            development,
-        )?;
+        let pc = super::pc::Hub::new(db.clone(), push);
         pc.run_schedules();
         Ok(Self {
             pc,
@@ -688,7 +684,6 @@ impl AgentRuntime {
     }
 
     pub fn cancel_session(&self, session_id: &str) {
-        self.pc.forget_session(session_id);
         let runs: Vec<Arc<ActiveRun>> = self
             .active
             .lock()

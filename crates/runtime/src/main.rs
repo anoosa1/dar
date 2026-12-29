@@ -36,6 +36,7 @@ mod photos;
 mod pim;
 mod prayers;
 mod preferences;
+mod push;
 mod root;
 mod scim_model;
 mod staging;
@@ -265,6 +266,11 @@ async fn async_main(args: Vec<String>) {
         photos.clone(),
         immich_allow_local,
     );
+    let push = push::Push::open(
+        auth::secrets_dir(&root).join("agent-push.json"),
+        development,
+    )
+    .unwrap_or_else(|e| fail(format!("The notifications could not be read: {e}")));
     let chat = chat::ChatRuntime::open(
         db.clone(),
         &root,
@@ -272,10 +278,11 @@ async fn async_main(args: Vec<String>) {
         chat_enabled,
         blobs.clone(),
         news_allow_private,
+        push.clone(),
     )
     .await
     .unwrap_or_else(|e| fail(format!("The chat runtime could not start: {e}")));
-    let agent = agent::AgentRuntime::open(db.clone(), &root, codex_file, claude_file, development)
+    let agent = agent::AgentRuntime::open(db.clone(), &root, codex_file, claude_file, push.clone())
         .await
         .unwrap_or_else(|e| fail(format!("The agent runtime could not start: {e}")));
     let torrents_config = torrents::TorrentsConfig::from_env().unwrap_or_else(|e| fail(e));
@@ -298,6 +305,7 @@ async fn async_main(args: Vec<String>) {
         media,
         chat,
         agent,
+        push,
         torrents.clone(),
     ));
     runtime

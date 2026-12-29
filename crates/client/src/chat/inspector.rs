@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use super::{
-    BASE, ChatAvatar, ChatFile, ChatInfo, ChatSetting, ChatThread, LightboxItem, local_name,
+    BASE, ChatAvatar, ChatFile, ChatInfo, ChatSetting, ChatThread, Face, LightboxItem, local_name,
     media_url, mute_menu_items, muted, phone_of, platform_name, search_params,
 };
 use crate::api::{self, BrowserSession, format_bytes};
@@ -21,6 +21,7 @@ use crate::ui::ActionMenu;
 pub fn ChatInfoSheet(
     thread_id: String,
     session: BrowserSession,
+    /// Counts what changed in this chat.
     epoch: RwSignal<u32>,
     on_close: Callback<()>,
     on_setting: Callback<ChatSetting>,
@@ -187,7 +188,7 @@ pub fn ChatInfoSheet(
                                     </span>
                                 }.into_any()
                             } else {
-                                view! { <ChatAvatar name=name.clone() group=group size="is-large"/> }.into_any()
+                                view! { <ChatAvatar name=name.clone() group=group size="is-large" face=Face::chat(&thread)/> }.into_any()
                             }}
                             <h3>{if channel { format!("#{name}") } else { name.clone() }}</h3>
                             <p>{format!("{subtitle} \u{b7} {}", platform_name(&platform))}</p>
@@ -354,6 +355,7 @@ pub fn ChatInfoSheet(
                                 }.into_any()
                             }
                             "members" => {
+                                let member_account = info.account.id.clone();
                                 let members_heading = format!(
                                     "Members{}",
                                     info.group
@@ -384,7 +386,7 @@ pub fn ChatInfoSheet(
                                                     };
                                                     view! {
                                                         <li>
-                                                            <ChatAvatar name=avatar_name group=false size="is-tiny"/>
+                                                            <ChatAvatar name=avatar_name group=false size="is-tiny" face=Face::person(&member_account, &member.jid)/>
                                                             <span class="chat-member-name">{shown}</span>
                                                             {member.admin.then(|| view! { <small>"Admin"</small> })}
                                                         </li>
@@ -419,7 +421,7 @@ pub fn ChatInfoSheet(
                                                             search_params(&[("book", &contact.book), ("contact", &contact.href)])
                                                         );
                                                         view! {
-                                                            <ChatAvatar name=contact.name.clone() group=false size="is-small"/>
+                                                            <ChatAvatar name=contact.name.clone() group=false size="is-small" face=Face::chat(&thread)/>
                                                             <div>
                                                                 <b>{contact.name.clone()}</b>
                                                                 <small>{format!("Dar contact{on_whatsapp}")}</small>

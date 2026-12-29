@@ -10,6 +10,7 @@ use spacetimedb::{ProcedureContext, ReducerContext, Table};
 use crate::app_settings::app_enabled;
 use crate::blobs::{is_blob_id, release_blob, store_blob};
 use crate::chat_details::{self as details, Vote};
+use crate::chat_recent as recent;
 use crate::tables::*;
 use crate::{Res, fail, now, row};
 
@@ -53,9 +54,10 @@ const KINDS: [&str; 11] = [
 const WRITTEN_KINDS: [&str; 5] = ["text", "location", "contact", "poll", "sticker"];
 /// How many starred or pinned messages are listed.
 const MARKED: usize = 100;
-pub const READ_OPERATIONS: [&str; 21] = [
+pub const READ_OPERATIONS: [&str; 22] = [
     "access",
     "overview",
+    "changes",
     "threads",
     "messages",
     "account",
@@ -186,15 +188,21 @@ fn chat_id(a: &ChatAccount, value: Option<&Value>) -> Res<String> {
 
 pub fn changed(ctx: &ReducerContext, user_id: &str) {
     let old = ctx.db.chat_changes().user_id().find(user_id.to_owned());
-    let next = ChatChange {
-        user_id: user_id.into(),
-        revision: old.as_ref().map_or(0, |o| o.revision).wrapping_add(1),
-    };
-    if old.is_some() {
-        ctx.db.chat_changes().user_id().update(next);
-    } else {
-        ctx.db.chat_changes().insert(next);
+    if let Some(old) = old {
+        ctx.db.chat_changes().user_id().update(ChatChange {
+            revision: old.revision.wrapping_add(1),
+            ..old
+        });
+        return;
     }
+    // Starts later than any revision before Dar's data was restored, so nobody takes it for one
+    // they know.
+    let revision = (now(ctx) / 1000.0) as u32;
+    recent::start_at(ctx, user_id, revision);
+    ctx.db.chat_changes().insert(ChatChange {
+        user_id: user_id.into(),
+        revision,
+    });
 }
 
 /// Fixed-width keys that sort newest first.
@@ -268,7 +276,7 @@ pub fn international_digits(value: &str, own: &str) -> String {
 }
 
 /// Dar contacts by phone number, from every address book the person can see. Never sent out.
-struct ContactNames<'a> {
+pub struct ContactNames<'a> {
     ctx: &'a ReducerContext,
     user_id: String,
     own: String,
@@ -276,7 +284,7 @@ struct ContactNames<'a> {
 }
 
 impl<'a> ContactNames<'a> {
-    fn new(ctx: &'a ReducerContext, user_id: &str, own_jid: &str) -> Self {
+    pub fn new(ctx: &'a ReducerContext, user_id: &str, own_jid: &str) -> Self {
         Self {
             ctx,
             user_id: user_id.into(),
@@ -317,7 +325,7 @@ impl<'a> ContactNames<'a> {
         }
         numbers
     }
-    fn find(&self, jid: &str) -> Option<Value> {
+    pub fn find(&self, jid: &str) -> Option<Value> {
         if !jid.ends_with("@s.whatsapp.net") {
             return None;
         }
@@ -369,7 +377,7 @@ fn books_rows(ctx: &ReducerContext, user_id: &str) -> Vec<(String, PimResource)>
     out
 }
 
-fn expose_thread(r: &ChatThread, names: Option<&ContactNames>) -> Value {
+pub fn expose_thread(r: &ChatThread, names: Option<&ContactNames>) -> Value {
     let contact = if r.kind == "direct" {
         names.and_then(|n| n.find(&r.jid))
     } else {
@@ -437,7 +445,7 @@ fn move_files(ctx: &ReducerContext, from: &str, to: &str) {
                 ctx.db.chat_media().insert(ChatMedia { id, ..file });
             }
             Some(there) if there.blob_id.is_empty() => {
-                ctx.db.chat_media().id().update(ChatMedia {
+                recent::media(ctx).update(ChatMedia {
                     blob_id: file.blob_id,
                     size: file.size,
                     state: file.state,
@@ -487,7 +495,7 @@ fn mark(ctx: &ReducerContext, r: ChatMessage, starred: Option<bool>, pinned: Opt
         pinned: pinned.map_or(r.pinned.clone(), |on| key(on, r.thread_key.clone())),
         ..r.clone()
     };
-    ctx.db.chat_messages().id().update(next);
+    recent::messages(ctx).update(next);
 }
 
 fn is_pinned(ctx: &ReducerContext, r: &ChatMessage) -> bool {
@@ -574,6 +582,7 @@ fn set_reaction(
     if old.as_ref().is_some_and(|o| o.at > at) {
         return;
     }
+    recent::note(ctx, row_id);
     if emoji.is_empty() {
         if old.is_some() {
             ctx.db.chat_reactions().id().delete(id);
@@ -627,7 +636,7 @@ fn revise_message(
             ..target.clone()
         }
     };
-    ctx.db.chat_messages().id().update(next.clone());
+    recent::messages(ctx).update(next.clone());
     if next.deleted {
         drop_files(ctx, &target.id);
         for r in ctx
@@ -662,6 +671,11 @@ fn revise_message(
     next
 }
 
+/// Whether something muted until then is silent now; -1 is for ever.
+pub fn quiet(until: f64, now: f64) -> bool {
+    until == -1.0 || until > now
+}
+
 fn expose_account(ctx: &ReducerContext, r: &ChatAccount) -> Value {
     let (mut chats, mut unread_chats, mut groups, mut archived, mut unread) = (0, 0, 0, 0, 0);
     for thread in ctx.db.chat_threads().account_id().filter(r.id.as_str()) {
@@ -682,9 +696,7 @@ fn expose_account(ctx: &ReducerContext, r: &ChatAccount) -> Value {
         }
         if thread.unread > 0 {
             unread_chats += 1;
-            if thread.muted_until == 0.0
-                || thread.muted_until > 0.0 && thread.muted_until < now(ctx)
-            {
+            if !quiet(thread.muted_until, now(ctx)) {
                 unread += 1;
             }
         }
@@ -751,6 +763,7 @@ fn drop_media(ctx: &ReducerContext, r: &ChatMedia) {
 }
 
 fn delete_account_rows(ctx: &ReducerContext, account: &ChatAccount) {
+    recent::forget_account(ctx, &account.owner_id, &account.id);
     delete_chats(ctx, &account.id);
     clear_keys(ctx, &account.id);
     ctx.db.chat_accounts().id().delete(account.id.clone());
@@ -770,11 +783,14 @@ fn clear_keys(ctx: &ReducerContext, account_id: &str) {
 }
 
 fn set_thread(ctx: &ReducerContext, old: &ChatThread, next: ChatThread) {
+    if *old == next {
+        return;
+    }
     if old.list_key != next.list_key {
         ctx.db.chat_threads().id().delete(old.id.clone());
-        ctx.db.chat_threads().insert(next);
+        recent::threads(ctx).insert(next);
     } else {
-        ctx.db.chat_threads().id().update(next);
+        recent::threads(ctx).update(next);
     }
 }
 
@@ -1104,7 +1120,7 @@ fn insert_message(
     status: String,
 ) -> String {
     let id = format!("{}/{}", thread.id, m.id);
-    ctx.db.chat_messages().insert(ChatMessage {
+    recent::messages(ctx).insert(ChatMessage {
         id: id.clone(),
         account_id: account.id.clone(),
         thread_key: thread_key(&thread.id, m.at, &m.id),
@@ -1188,6 +1204,7 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
     }
     let mut stored = account.messages;
     let mut download: Vec<String> = Vec::new();
+    let mut fresh: Vec<(String, String, bool)> = Vec::new();
     let thread = |id: &str, kind_of: &str, create: bool| -> Option<ChatThread> {
         let found = ctx
             .db
@@ -1198,7 +1215,7 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
             return found;
         }
         let created = new_thread(account, id, kind_of, 0.0);
-        ctx.db.chat_threads().insert(created.clone());
+        recent::threads(ctx).insert(created.clone());
         Some(created)
     };
     for c in &chats {
@@ -1293,7 +1310,7 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
         if let Some(old) = ctx.db.chat_messages().id().find(id.clone()) {
             // History repeats live messages; only a better delivery status changes them.
             if old.from_me && status_rank(&m.status) > status_rank(&old.status) {
-                ctx.db.chat_messages().id().update(ChatMessage {
+                recent::messages(ctx).update(ChatMessage {
                     status: m.status.clone(),
                     ..old
                 });
@@ -1322,6 +1339,9 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
         insert_media(ctx, account, &id, m);
         if live {
             download.extend(wanted_now(ctx, &id));
+            if !m.from_me {
+                fresh.push((t.id.clone(), id.clone(), m.mention));
+            }
         }
         let mut next = t.clone();
         if m.at >= t.at {
@@ -1396,7 +1416,7 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
                         && status_rank(&status) > status_rank(&r.status)
                     {
                         let at = r.at;
-                        ctx.db.chat_messages().id().update(ChatMessage {
+                        recent::messages(ctx).update(ChatMessage {
                             status: status.clone(),
                             ..r
                         });
@@ -1436,6 +1456,10 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
         .id()
         .find(account.id.clone())
         .unwrap_or_else(|| account.clone());
+    if (importing, history_progress) != (current.importing, current.history_progress) {
+        recent::note(ctx, &current.id);
+    }
+    let notify = recent::notices(ctx, &current, &fresh);
     ctx.db.chat_accounts().id().update(ChatAccount {
         messages: stored,
         synced_at: now(ctx),
@@ -1444,7 +1468,7 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
         ..current
     });
     changed(ctx, &account.owner_id);
-    Ok(json!({ "ok": true, "download": download }))
+    Ok(json!({ "ok": true, "download": download, "ownerId": account.owner_id, "notify": notify }))
 }
 
 trait Utf16 {
@@ -1611,7 +1635,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
     match operation {
         "access" => {
             keys(p, &[])?;
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "userId": user_id }))
         }
         "overview" => {
             keys(p, &[])?;
@@ -1621,6 +1645,11 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             Ok(
                 json!({ "accounts": list.iter().map(|a| expose_account(ctx, a)).collect::<Vec<_>>() }),
             )
+        }
+        "changes" => {
+            keys(p, &["after"])?;
+            let after = p.get("after").and_then(Value::as_f64).map(|n| n as u32);
+            Ok(recent::changes(ctx, user_id, after))
         }
         "threads" => {
             keys(p, &["accountId", "view", "cursor", "limit"])?;
@@ -1685,7 +1714,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                         items.push(json!({ "id": r.message_id, "sender": r.sender }));
                     }
                 }
-                ctx.db.chat_threads().id().update(ChatThread {
+                recent::threads(ctx).update(ChatThread {
                     unread: 0,
                     mentions: 0,
                     ..t.clone()
@@ -1728,6 +1757,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 }
                 clear_keys(ctx, &a.id);
                 let id = a.id.clone();
+                recent::note(ctx, &id);
                 ctx.db.chat_accounts().id().update(ChatAccount {
                     state: "linking".into(),
                     detail: String::new(),
@@ -1766,6 +1796,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 importing: false,
                 messages: 0,
             });
+            recent::note(ctx, &id);
             changed(ctx, user_id);
             Ok(json!({ "accountId": id }))
         }
@@ -1774,6 +1805,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             let a = account(p.get("accountId"))?;
             let name = text(p.get("name"), NAME, false)?.trim().to_owned();
             let next = ChatAccount { name, ..a };
+            recent::note(ctx, &next.id);
             ctx.db.chat_accounts().id().update(next.clone());
             changed(ctx, user_id);
             Ok(expose_account(ctx, &next))
@@ -1836,7 +1868,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 name: format!("+{digits}"),
                 ..new_thread(&a, &chat, "direct", now(ctx))
             };
-            ctx.db.chat_threads().insert(created.clone());
+            recent::threads(ctx).insert(created.clone());
             changed(ctx, user_id);
             Ok(expose_thread(&created, Some(&names)))
         }
@@ -1952,7 +1984,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 starred: String::new(),
                 pinned: String::new(),
             };
-            ctx.db.chat_messages().insert(created.clone());
+            recent::messages(ctx).insert(created.clone());
             for (i, file) in files.into_iter().enumerate() {
                 store_blob(ctx, &file.blob_id, file.size)?;
                 ctx.db.chat_media().insert(ChatMedia {
@@ -2028,7 +2060,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 ..r.clone()
             };
             if ok && !real_id.is_empty() && real_id != r.message_id {
-                ctx.db.chat_messages().id().delete(r.id.clone());
+                recent::messages(ctx).delete(r.id.clone());
                 next = ChatMessage {
                     id: format!("{}/{real_id}", t.id),
                     message_id: real_id.clone(),
@@ -2045,12 +2077,12 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                     changed(ctx, user_id);
                     return Ok(expose_message(ctx, &existing, Vec::new()));
                 }
-                ctx.db.chat_messages().insert(next.clone());
+                recent::messages(ctx).insert(next.clone());
             } else {
-                ctx.db.chat_messages().id().update(next.clone());
+                recent::messages(ctx).update(next.clone());
             }
             if t.preview_from_me && t.at == r.at {
-                ctx.db.chat_threads().id().update(ChatThread {
+                recent::threads(ctx).update(ChatThread {
                     preview_status: status.into(),
                     ..t.clone()
                 });
@@ -2078,7 +2110,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 details: details::with_error(&r.details, ""),
                 ..r
             };
-            ctx.db.chat_messages().id().update(next.clone());
+            recent::messages(ctx).update(next.clone());
             changed(ctx, user_id);
             let quoted = if next.quoted_id.is_empty() {
                 Value::Null
@@ -2171,10 +2203,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 at: now(ctx),
             };
             if let Some(next) = details::voted(&r.details, &vote) {
-                ctx.db
-                    .chat_messages()
-                    .id()
-                    .update(ChatMessage { details: next, ..r });
+                recent::messages(ctx).update(ChatMessage { details: next, ..r });
                 changed(ctx, user_id);
             }
             Ok(json!({ "ok": true }))
@@ -2335,7 +2364,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             {
                 ctx.db.chat_reactions().id().delete(x.id);
             }
-            ctx.db.chat_messages().id().delete(r.id.clone());
+            recent::messages(ctx).delete(r.id.clone());
             if t.at == r.at {
                 let next = match first_message(ctx, &t.id) {
                     Some(latest) => ChatThread {
@@ -2577,7 +2606,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 return fail("conflict");
             };
             drop_files(ctx, &r.id);
-            ctx.db.chat_messages().id().delete(r.id);
+            recent::messages(ctx).delete(r.id);
             changed(ctx, user_id);
             Ok(json!({ "ok": true }))
         }
@@ -2741,6 +2770,7 @@ pub fn chat_worker(ctx: &ReducerContext, operation: &str, p: &Doc) -> Res<Value>
                 ctx.db.chat_keys().id().delete(r.id);
                 removed += 1;
             }
+            recent::trim(ctx);
             Ok(json!({ "removed": removed }))
         }
         "state" => {
@@ -2761,6 +2791,7 @@ pub fn chat_worker(ctx: &ReducerContext, operation: &str, p: &Doc) -> Res<Value>
                 next.linked_at = now(ctx);
                 // Linking a different number or Discord user to this account starts its chats afresh.
                 if !a.jid.is_empty() && a.jid != next.jid {
+                    recent::forget_account(ctx, &a.owner_id, &a.id);
                     delete_chats(ctx, &a.id);
                     next.messages = 0;
                     next.history_progress = 0;
@@ -2769,6 +2800,7 @@ pub fn chat_worker(ctx: &ReducerContext, operation: &str, p: &Doc) -> Res<Value>
             if state == "loggedOut" {
                 next.importing = false;
             }
+            recent::note(ctx, &a.id);
             ctx.db.chat_accounts().id().update(next);
             changed(ctx, &a.owner_id);
             Ok(json!({ "ok": true, "ownerId": a.owner_id }))
@@ -2801,7 +2833,7 @@ pub fn chat_worker(ctx: &ReducerContext, operation: &str, p: &Doc) -> Res<Value>
             if !r.blob_id.is_empty() && r.blob_id != blob_id {
                 release_blob(ctx, &r.blob_id);
             }
-            ctx.db.chat_media().id().update(ChatMedia {
+            recent::media(ctx).update(ChatMedia {
                 blob_id,
                 size,
                 state: "stored".into(),
@@ -2827,7 +2859,7 @@ pub fn chat_worker(ctx: &ReducerContext, operation: &str, p: &Doc) -> Res<Value>
                 return fail("invalidInput");
             }
             if r.state != "stored" {
-                ctx.db.chat_media().id().update(ChatMedia { state, ..r });
+                recent::media(ctx).update(ChatMedia { state, ..r });
                 changed(ctx, &a.owner_id);
             }
             Ok(json!({ "ok": true }))
@@ -2877,6 +2909,7 @@ pub fn delete_chat_account(ctx: &ReducerContext, owner_id: &str) {
     {
         delete_account_rows(ctx, &a);
     }
+    recent::forget_user(ctx, owner_id);
 }
 
 /// Chats, messages and downloaded attachments for backups. Keys are left out: a restored
@@ -3335,6 +3368,7 @@ fn delete_thread(ctx: &ReducerContext, t: &ChatThread) -> u32 {
         ctx.db.chat_messages().id().delete(m.id);
         removed += 1;
     }
+    recent::note(ctx, &t.id);
     ctx.db.chat_threads().id().delete(t.id.clone());
     removed
 }
@@ -3349,6 +3383,7 @@ fn set_discord_reaction(
     count: f64,
     at: f64,
 ) {
+    recent::note(ctx, row_id);
     let id = format!("{row_id}|{who}|{emoji}");
     if count <= 0.0 {
         ctx.db.chat_reactions().id().delete(id);
@@ -3411,6 +3446,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
     let live = kind == "messages";
     let mut stored = account.messages as i64;
     let mut download: Vec<String> = Vec::new();
+    let mut fresh: Vec<(String, String, bool)> = Vec::new();
     let chats = p
         .get("chats")
         .and_then(Value::as_array)
@@ -3456,7 +3492,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
         match old {
             Some(old) => set_thread(ctx, &old, next),
             None => {
-                ctx.db.chat_threads().insert(next);
+                recent::threads(ctx).insert(next);
             }
         }
     };
@@ -3468,6 +3504,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
             if list.len() > 1000 {
                 return fail("operationTooLarge");
             }
+            recent::note(ctx, &account.id);
             let mut ids = Vec::new();
             for v in list {
                 let s = record(v)?;
@@ -3616,7 +3653,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                         .id()
                         .find(format!("{}/{}", t.id, m.nonce))
                 {
-                    ctx.db.chat_messages().id().delete(pending.id.clone());
+                    recent::messages(ctx).delete(pending.id.clone());
                     stored -= 1;
                     replaced = Some(pending.id);
                 }
@@ -3664,6 +3701,9 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                 }
                 if live {
                     download.extend(wanted_now(ctx, &id));
+                    if !m.from_me {
+                        fresh.push((t.id.clone(), id.clone(), m.mention));
+                    }
                 }
                 let current = ctx
                     .db
@@ -3733,6 +3773,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
                     continue;
                 }
                 if r.get("clear") == Some(&json!(true)) {
+                    recent::note(ctx, &row_id);
                     for old in ctx
                         .db
                         .chat_reactions()
@@ -3810,13 +3851,14 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
         .id()
         .find(account.id.clone())
         .unwrap_or_else(|| account.clone());
+    let notify = recent::notices(ctx, &current, &fresh);
     ctx.db.chat_accounts().id().update(ChatAccount {
         messages: stored.max(0) as u32,
         synced_at: now(ctx),
         ..current
     });
     changed(ctx, &account.owner_id);
-    Ok(json!({ "ok": true, "download": download }))
+    Ok(json!({ "ok": true, "download": download, "ownerId": account.owner_id, "notify": notify }))
 }
 
 /// The servers of a Discord account with their channels, for the sidebar.
@@ -3833,7 +3875,6 @@ fn discord_servers(ctx: &ReducerContext, account: &ChatAccount) -> Vec<Value> {
         }
     }
     let at = now(ctx);
-    let quiet = |until: f64| until == -1.0 || until > at;
     let mut servers: Vec<ChatServer> = ctx
         .db
         .chat_servers()
@@ -3849,7 +3890,8 @@ fn discord_servers(ctx: &ReducerContext, account: &ChatAccount) -> Vec<Value> {
         .map(|s| {
             let mut list = channels.remove(&s.server_id).unwrap_or_default();
             list.sort_by(|a, b| crate::locale_compare(&a.order, &b.order));
-            let unread = !quiet(s.muted_until) && list.iter().any(|t| t.unread > 0 && !quiet(t.muted_until));
+            let unread = !quiet(s.muted_until, at)
+                && list.iter().any(|t| t.unread > 0 && !quiet(t.muted_until, at));
             json!({ "id": s.id, "serverId": s.server_id, "name": s.name, "mutedUntil": s.muted_until, "unread": unread,
                 "mentions": list.iter().map(|t| t.mentions).sum::<u32>(), "channels": list.iter().map(|t| expose_thread(t, None)).collect::<Vec<_>>() })
         })

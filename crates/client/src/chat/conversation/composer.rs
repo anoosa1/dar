@@ -11,7 +11,7 @@ use wasm_bindgen::JsCast;
 
 use super::super::{
     BASE, CHAT_LIMITS_DISCORD_TEXT, CHAT_LIMITS_TEXT, ChatCard, ChatDraft, ChatMessage, ChatPrefs,
-    ChatRef, clock, picture_url, search_params,
+    ChatRef, Presence, clock, picture_url, search_params,
 };
 use super::dialogs::{ContactDialog, LocationDialog, PollDialog, Send};
 use super::files_from_list;
@@ -137,14 +137,28 @@ pub(super) fn Composer(
             let _ = el.focus();
         }
     };
+    let thread_sv = StoredValue::new(thread_id);
     let speak = move |_| {
         recorder.start(Callback::new(move |_| {
             on_notice.try_run("The browser did not allow the microphone.".to_owned());
         }));
     };
+    let presence = expect_context::<Presence>();
+    Effect::new(move |before: Option<bool>| {
+        let on = recorder.state.get() == Recording::On;
+        if on {
+            let tell = move || presence.records(&thread_sv.get_value());
+            tell();
+            if let Ok(timer) = set_interval_with_handle(tell, Duration::from_secs(4)) {
+                on_cleanup(move || timer.clear());
+            }
+        } else if before == Some(true) {
+            presence.rests();
+        }
+        on
+    });
     let emoji_open = RwSignal::new(false);
     let compose_ref = NodeRef::<html::Form>::new();
-    let thread_sv = StoredValue::new(thread_id);
     let account_id = StoredValue::new(account_id);
     let mentions = Mentions::new(thread_sv);
     let restore_draft = move || {
@@ -481,6 +495,9 @@ pub(super) fn Composer(
                         let value = event_target_value(&event);
                         text.set(value.clone());
                         keep_draft();
+                        if !is_editing.get_untracked() {
+                            presence.writes(&thread_sv.get_value(), value.trim().is_empty());
+                        }
                         if group.get_untracked() {
                             mentions.typed(&value, selection().1, discord.get_untracked());
                         }

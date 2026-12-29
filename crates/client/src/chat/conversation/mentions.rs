@@ -6,7 +6,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::Deserialize;
 
-use super::super::{BASE, ChatAvatar, ChatRef, search_params};
+use super::super::{BASE, ChatAvatar, ChatRef, Face, account_of, search_params};
 use crate::api;
 use crate::icons::Icon;
 
@@ -140,7 +140,7 @@ pub(super) fn MentionList(mentions: Mentions, on_take: Callback<usize>) -> impl 
                     >
                         {match icon {
                             Some(icon) => view! { <span class="chat-mention-icon" aria-hidden="true"><Icon name=icon/></span> }.into_any(),
-                            None => view! { <ChatAvatar name=r.name.clone() group=false size="is-small"/> }.into_any(),
+                            None => view! { <ChatAvatar name=r.name.clone() group=false size="is-small" face=mentions.thread_id.with_value(|id| Face::person(account_of(id), &r.id))/> }.into_any(),
                         }}
                         <b>{r.name.clone()}</b>
                         {(!detail.is_empty()).then(|| view! { <small>{detail}</small> })}

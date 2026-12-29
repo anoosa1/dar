@@ -1,6 +1,7 @@
 //! Notifications while no page is open (Web Push): a browser that asked for them gives an
-//! address at its maker's service and a key. Dar sends a short, encrypted message there when an
-//! agent finishes or needs the user; only that browser can read it.
+//! address at its maker's service and a key. Dar sends a short, encrypted message there, such as
+//! when an agent finishes or a chat message arrives; only that browser can read it. A browser has
+//! one address for all of Dar's apps and says which of them it wants to hear.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -8,9 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Key, Nonce};
+use axum::http::{Method, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use dar_agent_protocol::{Outcome, ThreadStatus};
 use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -18,9 +20,8 @@ use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
-use super::{Change, Hub};
 use crate::error::{AppError, Result};
 
 /// How long a service keeps a message for a device that is off.
@@ -30,7 +31,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What `PushSubscription.toJSON()` says.
 #[derive(Clone, Debug, Deserialize)]
-pub(super) struct Subscription {
+struct Subscription {
     endpoint: String,
     keys: Keys,
 }
@@ -49,6 +50,13 @@ struct Device {
     session_id: String,
     endpoint: String,
     keys: Keys,
+    /// Agent was the only one at first.
+    #[serde(default = "agent")]
+    apps: Vec<String>,
+}
+
+fn agent() -> Vec<String> {
+    vec!["agent".into()]
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -60,7 +68,7 @@ struct Stored {
 
 /// The devices that asked for notifications, in one private file.
 #[derive(Clone)]
-pub(super) struct Push {
+pub(crate) struct Push {
     file: PathBuf,
     stored: Arc<Mutex<Stored>>,
     /// Tests run a service of their own on this machine.
@@ -68,7 +76,7 @@ pub(super) struct Push {
 }
 
 impl Push {
-    pub(super) fn open(file: PathBuf, allow_private: bool) -> std::io::Result<Self> {
+    pub(crate) fn open(file: PathBuf, allow_private: bool) -> std::io::Result<Self> {
         let stored = match std::fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
@@ -112,11 +120,11 @@ impl Push {
     }
 
     /// The public key a browser asks its service with.
-    pub(super) fn key(&self) -> Result<String> {
+    fn key(&self) -> Result<String> {
         Ok(public(&self.signer()?))
     }
 
-    pub(super) fn add(&self, owner_id: &str, session_id: &str, new: Subscription) -> Result<()> {
+    fn add(&self, app: &str, owner_id: &str, session_id: &str, new: Subscription) -> Result<()> {
         let url = reqwest::Url::parse(&new.endpoint).map_err(|_| AppError::invalid())?;
         let secure = url.scheme() == "https" || self.allow_private && url.scheme() == "http";
         let length = |text: &str, n: usize| B64.decode(text).is_ok_and(|b| b.len() == n);
@@ -130,13 +138,22 @@ impl Push {
         {
             return Err(AppError::invalid());
         }
-        let device = Device {
+        let mut device = Device {
             owner_id: owner_id.into(),
             session_id: session_id.into(),
             endpoint: new.endpoint,
             keys: new.keys,
+            apps: vec![app.into()],
         };
         self.change(|stored| {
+            let known = stored
+                .devices
+                .iter()
+                .find(|d| d.endpoint == device.endpoint);
+            if let Some(known) = known.filter(|d| d.owner_id == owner_id) {
+                let others = known.apps.iter().filter(|a| *a != app);
+                device.apps.extend(others.cloned());
+            }
             stored.devices.retain(|d| d.endpoint != device.endpoint);
             let own = |d: &Device| d.owner_id == owner_id;
             if stored.devices.iter().filter(|d| own(d)).count() >= PER_USER
@@ -148,15 +165,47 @@ impl Push {
         })
     }
 
-    pub(super) fn remove(&self, owner_id: &str, endpoint: &str) -> Result<()> {
+    /// True when the browser still wants to hear another app.
+    fn leave(&self, app: &str, owner_id: &str, endpoint: &str) -> Result<bool> {
         self.change(|stored| {
-            stored
-                .devices
-                .retain(|d| d.owner_id != owner_id || d.endpoint != endpoint);
+            let own = |d: &Device| d.owner_id == owner_id && d.endpoint == endpoint;
+            for device in stored.devices.iter_mut().filter(|d| own(d)) {
+                device.apps.retain(|a| a != app);
+            }
+            stored.devices.retain(|d| !own(d) || !d.apps.is_empty());
+            stored.devices.iter().any(own)
         })
     }
 
-    pub(super) fn forget_session(&self, session_id: &str) {
+    fn remove(&self, endpoint: &str) {
+        let _ = self.change(|s| s.devices.retain(|d| d.endpoint != endpoint));
+    }
+
+    /// `GET`, `POST` and `DELETE` of an app's `push`.
+    pub(crate) fn answer(
+        &self,
+        method: &Method,
+        app: &str,
+        owner_id: &str,
+        session_id: &str,
+        body: Value,
+    ) -> Result<Value> {
+        match *method {
+            Method::GET => Ok(json!({ "key": self.key()? })),
+            Method::POST => {
+                let device = serde_json::from_value(body).map_err(|_| AppError::invalid())?;
+                self.add(app, owner_id, session_id, device)?;
+                Ok(json!({ "ok": true }))
+            }
+            Method::DELETE => {
+                let endpoint = body["endpoint"].as_str().ok_or_else(AppError::invalid)?;
+                Ok(json!({ "used": self.leave(app, owner_id, endpoint)? }))
+            }
+            _ => Err(AppError::new("methodNotAllowed", 405)),
+        }
+    }
+
+    pub(crate) fn forget_session(&self, session_id: &str) {
         let known = {
             let stored = self.stored.lock().expect("devices");
             stored.devices.iter().any(|d| d.session_id == session_id)
@@ -166,10 +215,42 @@ impl Push {
         }
     }
 
-    fn devices(&self, owner_id: &str) -> Vec<Device> {
+    fn devices(&self, app: &str, owner_id: &str) -> Vec<Device> {
         let stored = self.stored.lock().expect("devices");
-        let own = stored.devices.iter().filter(|d| d.owner_id == owner_id);
-        own.cloned().collect()
+        let own = |d: &&Device| d.owner_id == owner_id && d.apps.iter().any(|a| a == app);
+        stored.devices.iter().filter(own).cloned().collect()
+    }
+
+    /// Sends a message to the user's devices that want to hear an app, as long as their sessions
+    /// may still read it: `allowed` asks the database.
+    pub(crate) fn send<F>(
+        &self,
+        app: &str,
+        owner_id: &str,
+        topic: &str,
+        message: Value,
+        allowed: impl Fn(String) -> F + Send + 'static,
+    ) where
+        F: Future<Output = Result<Value>> + Send,
+    {
+        let devices = self.devices(app, owner_id);
+        if devices.is_empty() {
+            return;
+        }
+        // What a service takes: at most 32 characters.
+        let topic = B64.encode(&Sha256::digest(topic)[..18]);
+        let push = self.clone();
+        tokio::spawn(async move {
+            for device in devices {
+                let gone = match allowed(device.session_id.clone()).await {
+                    Ok(_) => matches!(push.deliver(&device, &topic, &message).await, Ok(false)),
+                    Err(e) => matches!(e.status, 401 | 403),
+                };
+                if gone {
+                    push.remove(&device.endpoint);
+                }
+            }
+        });
     }
 
     /// Hands a message to a device's service. False when the device is gone.
@@ -208,7 +289,7 @@ impl Push {
             .post(url)
             .header("ttl", KEEP)
             .header("urgency", "high")
-            // A newer message about the same thread replaces one that was not shown yet.
+            // A newer message about the same topic replaces one that was not shown yet.
             .header("topic", topic)
             .header("content-encoding", "aes128gcm")
             .header("content-type", "application/octet-stream")
@@ -231,54 +312,13 @@ impl Push {
     }
 }
 
-impl Hub {
-    /// Tells the user's devices when a thread starts to need them, or is done.
-    pub(super) fn notify(&self, change: &Change) {
-        let now = change.state.status;
-        if change.before.is_none_or(|b| b == now || !b.active()) {
-            return;
-        }
-        // Its end is told to the agent that started it.
-        if now == ThreadStatus::Idle && change.state.child_of.is_some() {
-            return;
-        }
-        let title = match (now, change.state.outcome) {
-            (ThreadStatus::Waiting, _) => "Agent needs you",
-            (ThreadStatus::Idle, Some(Outcome::Completed)) => "Agent finished",
-            (ThreadStatus::Idle, Some(Outcome::Failed)) => "Agent failed",
-            (ThreadStatus::Idle, Some(Outcome::Interrupted)) => "Agent was interrupted",
-            // The user stopped it.
-            _ => return,
-        };
-        let devices = self.0.push.devices(&change.owner_id);
-        if devices.is_empty() {
-            return;
-        }
-        let message = json!({
-            "title": title, "body": change.title, "thread": change.thread_id,
-            "url": format!("/agent?project={}&thread={}", change.project_id, change.thread_id),
-        });
-        let topic = change.thread_id.replace('-', "");
-        let hub = self.clone();
-        tokio::spawn(async move {
-            for device in devices {
-                // Only sessions that still exist, with an app that is still on.
-                let gone = match hub
-                    .page(device.session_id.as_str(), "runners", json!({}))
-                    .await
-                {
-                    Ok(_) => matches!(
-                        hub.0.push.deliver(&device, &topic, &message).await,
-                        Ok(false)
-                    ),
-                    Err(e) => matches!(e.status, 401 | 403),
-                };
-                if gone {
-                    let _ = hub.0.push.remove(&device.owner_id, &device.endpoint);
-                }
-            }
-        });
-    }
+/// The script that shows them. A browser wants it at the top of the site.
+pub(crate) fn worker() -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-cache"),
+    ];
+    (headers, include_str!("push-worker.js")).into_response()
 }
 
 fn public(key: &SigningKey) -> String {
@@ -377,20 +417,28 @@ mod tests {
         };
         let push = Push::open(file.clone(), false).unwrap();
         let key = push.key().unwrap();
-        push.add("a", "one", subscription("https://push.example/1"))
-            .unwrap();
-        push.add("a", "two", subscription("https://push.example/2"))
-            .unwrap();
-        assert!(
-            push.add("a", "two", subscription("http://push.example/2"))
-                .is_err()
-        );
+        let add = |app: &str, session: &str, endpoint: &str| {
+            push.add(app, "a", session, subscription(endpoint))
+        };
+        add("agent", "one", "https://push.example/1").unwrap();
+        add("agent", "two", "https://push.example/2").unwrap();
+        add("chat", "two", "https://push.example/2").unwrap();
+        assert!(add("agent", "two", "http://push.example/2").is_err());
         let push = Push::open(file, false).unwrap();
         assert_eq!(push.key().unwrap(), key);
         push.forget_session("one");
-        push.remove("b", "https://push.example/2").unwrap();
-        let left: Vec<String> = push.devices("a").into_iter().map(|d| d.endpoint).collect();
-        assert_eq!(left, ["https://push.example/2"]);
+        assert!(!push.leave("chat", "b", "https://push.example/2").unwrap());
+        let left = |app: &str| -> Vec<String> {
+            let devices = push.devices(app, "a").into_iter();
+            devices.map(|d| d.endpoint).collect()
+        };
+        assert_eq!(left("agent"), ["https://push.example/2"]);
+        assert_eq!(left("chat"), ["https://push.example/2"]);
+        assert!(push.leave("agent", "a", "https://push.example/2").unwrap());
+        assert_eq!(left("agent"), [""; 0]);
+        assert_eq!(left("chat"), ["https://push.example/2"]);
+        assert!(!push.leave("chat", "a", "https://push.example/2").unwrap());
+        assert_eq!(left("chat"), [""; 0]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

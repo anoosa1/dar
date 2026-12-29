@@ -59,6 +59,10 @@
   text-overflow: ellipsis;
 }
 
+.chat-who-typing {
+  color: var(--accent);
+}
+
 .chat-who-muted {
   display: inline-flex;
   align-items: center;
@@ -1781,6 +1785,17 @@ button.chat-quote:focus-visible {
   position: absolute;
   left: 12px;
   top: 6px;
+}
+
+/* WhatsApp groups: whose picture it is, beside the first message in a row. */
+.chat-conversation.has-faces .chat-message.is-in {
+  position: relative;
+  padding-left: 36px;
+}
+
+.chat-conversation.has-faces .chat-message-avatar {
+  left: 0;
+  top: 0;
 }
 
 .chat-conversation.is-flat .chat-line,

@@ -3,9 +3,9 @@
 use leptos::prelude::*;
 
 use super::super::{
-    CHAT_QUICK_REACTIONS, ChatAvatar, ChatFile, ChatMedia, ChatMessage, ChatPrefs, LightboxItem,
-    Ticks, clock, custom_emoji, emoji_label, fit, iso, kind_icon, kind_label, media_url, now,
-    phone_of, platform_name,
+    CHAT_QUICK_REACTIONS, ChatAvatar, ChatFile, ChatMedia, ChatMessage, ChatPrefs, Face,
+    LightboxItem, Ticks, account_of, clock, custom_emoji, emoji_label, fit, iso, kind_icon,
+    kind_label, media_url, now, phone_of, platform_name,
 };
 use super::cards::{CardView, Of, PeopleView, PlaceView, PollView, only_names_picture};
 use super::format::{CustomEmoji, Style, render_message_text};
@@ -490,8 +490,8 @@ pub(super) fn Bubble(
 
     view! {
         <div data-message=m.message_id.clone() class=class>
-            {(discord && show_name).then(|| view! {
-                <span class="chat-message-avatar"><ChatAvatar name=who.clone() group=false size="is-small"/></span>
+            {show_name.then(|| view! {
+                <span class="chat-message-avatar"><ChatAvatar name=who.clone() group=false size=if discord { "is-small" } else { "is-tiny" } face=Face::person(account_of(&m.id), &m.sender)/></span>
             })}
             <div class="chat-line">
                 <div class=if photo { "chat-bubble has-photo" } else { "chat-bubble" }>

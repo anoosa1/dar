@@ -43,7 +43,7 @@ data is kept and every account disconnects.
   edits, deletions, in-chat `Find` (`Ctrl/Cmd+F`), per-thread preserved drafts and configurable
   `Enter` / `Ctrl+Enter` sending + emoji picker. Sending is stored first as pending under WhatsApp's own message ID, so a retry
   can never duplicate it; failures offer Retry and Delete. Delivered and read ticks follow
-  receipts. Opening a chat sends read receipts.
+  receipts. Opening a chat, or coming back to it, sends read receipts.
 - **Message actions:** hover quick-react/reply buttons and the message menu react (`👍`/`❤️` +
   six quick reactions, or any emoji; chips under the bubble show who and remove yours), reply,
   forward, copy, star, pin, edit your text or caption within 15 minutes, delete for everyone (yours) or from Dar only (local; WhatsApp and the
@@ -51,8 +51,8 @@ data is kept and every account disconnects.
 - **Chat info & settings:** tabbed fourth sheet (`Overview`, `Media`, `Members`) with mute
   (8 hours, 1 week, always), pin and archive syncing through WhatsApp app state, recent photos and
   documents, and circular member avatars. `Chat settings` (`Accounts`, `Display`,
-  `Keyboard shortcuts`) saves `chatDensity` (`Comfortable`/`Compact`), `chatSendKey`,
-  `chatFormatMarkdown` and `chatShowEmoji`.
+  `Notifications`, `Keyboard shortcuts`) saves `chatDensity` (`Comfortable`/`Compact`), `chatSendKey`,
+  `chatFormatMarkdown`, `chatShowEmoji`, `chatNotify`, `chatShowOnline` and `chatShowTyping`.
 - **Attachments:** photos and stickers fit naturally (no stretching in flat channels) and open in
   an in-app lightbox (`Download` and `Save to Files`); videos play on request; voice notes and
   audio render in a waveform player with seek and `1×`/`1.5×`/`2×` playback speed; documents render
@@ -98,7 +98,30 @@ data is kept and every account disconnects.
   from your phone" asks for 50 more before the oldest one Dar has; they arrive as history.
 - **States:** connecting, reconnecting, unlinked (history stays, read-only), and lasting
   failures (another copy using the keys, a temporary ban, an outdated bridge).
-- **Live:** the browser subscribes to `my_chat_changes` and reloads what changed.
+- **Live:** the browser subscribes to `my_chat_changes`. When its revision moves, the page asks
+  `GET /api/v1/chat/changes?after=<revision>` which accounts, chats and messages changed and loads
+  only the list, the servers or the open chat again. The answer comes from `chat_recent`
+  (`module/src/chat_recent.rs`), which keeps the last 20,000 changes per person; `reset` means
+  that is not enough and everything loads again.
+
+## Right now (both platforms)
+
+- **Who is online or typing** goes through one WebSocket per page, `/api/v1/chat/live` without an
+  account (`runtime/src/chat/presence.rs`). The page says whether it is in front of you and which
+  chat is open (`here`), and when you write or record (`typing`); it hears `presence`, `typing`
+  and `picture`. Nothing of this is stored. WhatsApp tells about the people whose chats you have
+  opened, Discord about friends and people you message, with Idle and Do not disturb.
+- **What others see:** your accounts are online, and typing, only while a page is in front of you;
+  ten seconds after the last one goes they are not. Otherwise Dar's Discord session is invisible and
+  away, so the phone keeps its notifications. Messages are marked as read only while you look, too.
+  Settings turns either off.
+- **Pictures** of people, groups and servers come through Dar
+  (`GET /api/v1/chat/picture?accountId=&person=`), kept for a day or until the platform says that
+  one changed. Without one the initials stay (204).
+- **Notifications** (`runtime/src/push.rs`, shared with Agent) are Web Push, encrypted, and also
+  arrive while Dar is closed. Each browser asks for them in Chat's settings. Not for muted or
+  archived chats, chats in front of you, messages read elsewhere or older than twelve hours, and in
+  servers only when someone mentions you. They need a secure (https) address.
 
 ## Discord (text)
 
@@ -179,8 +202,8 @@ data is kept and every account disconnects.
   View-once media is not downloaded. Passkey-protected WhatsApp accounts cannot link yet.
 - A chat known first by its LID and later by its phone number may appear twice.
 - A failed message says why. Lottie stickers of Discord show their name.
-- Discord: messages up to 4,000 characters; no threads, forums, stage channels, member
-  lists, typing or presence yet. Voice only in server voice channels, audio only. Behaviour
+- Discord: messages up to 4,000 characters; no threads, forums, stage channels or
+  member lists yet. Voice only in server voice channels, audio only. Behaviour
   against Discord itself is verified by hand (tests use local fakes).
 
 ## Phases
@@ -188,14 +211,15 @@ data is kept and every account disconnects.
 1. Done: bridge, key store, link/unlink, text in and out, history, account tabs.
 2. Done: attachments into blobs, download, Save to Files, backups.
 3. Done: reactions, edits and deletions from Dar, chat info, mute/pin/archive, older
-   history on demand. Typing indicators are left out: they would need a push channel
-   beside the database change feed.
+   history on demand.
 4. Done: Dar contacts name chats (read-only towards WhatsApp); chat names and message text
    in the shared search (newest first, up to three messages per chat, 40,000 messages per
    search), and a result opens the chat at its message.
 5. Done: Discord text through the person's own account (above).
 6. Done: Discord voice in server voice channels (dock, call view, DAVE, browser audio over
    the live socket).
+7. Done: sending files; mentions, polls, places, contacts, stickers, GIFs, forwarding and stars.
+8. Done: pictures, online and typing, notifications, loading only what changed.
 
 Verify with `nix develop -c cargo xtask verify --only chat` (Go tests with local fake
 Discord servers, a fake bridge for the integration and browser tests; never a real

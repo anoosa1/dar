@@ -36,9 +36,9 @@ use recorder::Recorder;
 
 use super::{
     BASE, ChatAccount, ChatAvatar, ChatDetails, ChatDraft, ChatFile, ChatMessage, ChatMessagePage,
-    ChatPrefs, ChatSetting, ChatThread, Confirm, ConfirmAction, LightboxItem, RunFuture,
-    chat_time_key, day_label, message_of, mute_menu_items, muted, narrow, phone_of, platform_name,
-    search_params, window_clipboard_write,
+    ChatPrefs, ChatSetting, ChatThread, Confirm, ConfirmAction, Face, LightboxItem, Presence,
+    RunFuture, chat_time_key, day_label, message_of, mute_menu_items, muted, narrow, phone_of,
+    platform_name, search_params, window_clipboard_write,
 };
 use crate::api::{self, BrowserSession};
 use crate::icons::Icon;
@@ -104,6 +104,7 @@ pub fn Conversation(
     focus_message: String,
     #[prop(into)] account: Signal<ChatAccount>,
     session: BrowserSession,
+    /// Counts what changed in this chat.
     epoch: RwSignal<u32>,
     info: RwSignal<bool>,
     #[prop(into)] prefs: Signal<ChatPrefs>,
@@ -121,6 +122,7 @@ pub fn Conversation(
     on_lightbox: Callback<LightboxItem>,
 ) -> impl IntoView {
     let thread_id = StoredValue::new(thread_id);
+    let presence = expect_context::<Presence>();
     let csrf = StoredValue::new(session.csrf_token.clone());
     let page: RwSignal<Option<ChatMessagePage>> = RwSignal::new(None);
     let error = RwSignal::new(String::new());
@@ -219,7 +221,7 @@ pub fn Conversation(
                         page.try_set(Some(result));
                     }
                     error.try_set(String::new());
-                    if unread {
+                    if unread && presence.active.try_get_untracked() == Some(true) {
                         let _ = api::send::<Value>(
                             &format!("{BASE}/read"),
                             "POST",
@@ -243,6 +245,14 @@ pub fn Conversation(
             first.set_value(true);
         }
         spawn_local(load());
+    });
+    // What arrived while nobody was looking is read when they come back.
+    Effect::new(move |_| {
+        if presence.active.get()
+            && page.with_untracked(|p| p.as_ref().is_some_and(|p| p.thread.unread > 0))
+        {
+            spawn_local(load());
+        }
     });
     Effect::new(move |_| {
         if narrow() {
@@ -645,6 +655,7 @@ pub fn Conversation(
         stick.set_value(true);
         show_latest.set(false);
         text.set(String::new());
+        presence.rests();
         reply.set(None);
         drafts.update(|d| {
             d.remove(&id);
@@ -854,6 +865,17 @@ pub fn Conversation(
         Act::Retry => act_now("retry", m, json!({})),
         Act::Discard => act_now("discard", m, json!({})),
     };
+    let typing = Memo::new(move |_| {
+        let direct = !group.get() && !channel.get();
+        thread_id.with_value(|id| presence.typing(id, direct))
+    });
+    // The other person of a direct chat: online, or when they last were.
+    let known = Memo::new(move |_| {
+        if group.get() || channel.get() {
+            return None;
+        }
+        thread_id.with_value(|id| presence.person(id))?.words()
+    });
     let quiet = Memo::new(move |_| thread.with(|t| t.as_ref().is_some_and(muted)));
     let chat_actions = move || {
         let Some(t) = thread.get_untracked() else {
@@ -980,6 +1002,8 @@ pub fn Conversation(
         let mut c = String::from("chat-conversation");
         if discord.get() {
             c.push_str(" is-flat");
+        } else if group.get() {
+            c.push_str(" has-faces");
         }
         if prefs.get().is_compact() {
             c.push_str(" is-compact");
@@ -1030,14 +1054,26 @@ pub fn Conversation(
                         </span>
                     }.into_any()
                 } else {
-                    view! { <ChatAvatar name=name.get() group=group.get() size="is-small"/> }.into_any()
+                    {
+                        let (face, chat) = thread.with(|t| match t {
+                            Some(t) if t.kind == "group" => (Face::chat(t), String::new()),
+                            Some(t) => (Face::chat(t), t.id.clone()),
+                            None => Default::default(),
+                        });
+                        view! { <ChatAvatar name=name.get() group=group.get() size="is-small" face=face chat=chat/> }.into_any()
+                    }
                 }}
                 <div class="chat-who">
                     <h2 node_ref=heading tabindex="-1">{move || shown.get()}</h2>
                     <small>
                         {move || {
+                            if let Some(words) = typing.get() {
+                                return view! { <span class="chat-who-typing">{words}</span> }.into_any();
+                            }
                             let base = if channel.get() {
                                 thread.with(|t| t.as_ref().map(|t| t.topic.clone()).filter(|t| !t.is_empty())).unwrap_or_else(|| "Channel".into())
+                            } else if let Some(words) = known.get() {
+                                words
                             } else if discord.get() {
                                 if group.get() { "Group".into() } else { "Direct message".into() }
                             } else if group.get() {
@@ -1051,7 +1087,7 @@ pub fn Conversation(
                                 {quiet.get().then(|| view! {
                                     <span class="chat-who-muted">{sep}<Icon name="bellOff"/><span>"Muted"</span></span>
                                 })}
-                            }
+                            }.into_any()
                         }}
                     </small>
                 </div>

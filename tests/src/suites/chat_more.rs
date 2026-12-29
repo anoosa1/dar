@@ -23,11 +23,16 @@ pub fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn encode(s: &str) -> String {
+pub fn encode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-async fn raw(session: &Session, method: &str, route: &str, body: Option<&Value>) -> Result<Reply> {
+pub async fn raw(
+    session: &Session,
+    method: &str,
+    route: &str,
+    body: Option<&Value>,
+) -> Result<Reply> {
     let path = format!("/api/v1/chat{route}");
     match body {
         Some(b) => session.send_json(method, &path, b).await,
@@ -35,7 +40,7 @@ async fn raw(session: &Session, method: &str, route: &str, body: Option<&Value>)
     }
 }
 
-async fn get(session: &Session, route: &str) -> Result<Value> {
+pub async fn get(session: &Session, route: &str) -> Result<Value> {
     let reply = raw(session, "GET", route, None).await?;
     ensure!(
         reply.status == 200,
@@ -46,7 +51,7 @@ async fn get(session: &Session, route: &str) -> Result<Value> {
     reply.json()
 }
 
-async fn post(session: &Session, route: &str, body: Value) -> Result<Value> {
+pub async fn post(session: &Session, route: &str, body: Value) -> Result<Value> {
     let reply = raw(session, "POST", route, Some(&body)).await?;
     ensure!(
         (200..300).contains(&reply.status),
@@ -58,7 +63,7 @@ async fn post(session: &Session, route: &str, body: Value) -> Result<Value> {
 }
 
 /// What the bridge was last asked to do.
-fn last(control: &Path, method: &str) -> Value {
+pub fn last(control: &Path, method: &str) -> Value {
     read_bridge_log(control)
         .into_iter()
         .rfind(|e| e["method"] == json!(method))

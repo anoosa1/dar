@@ -10,20 +10,19 @@ use dar_agent_protocol::{
     ScheduleItem, SendRequest, ThreadState, Workspace,
 };
 use futures::StreamExt;
-use futures::channel::{mpsc, oneshot};
+use futures::channel::oneshot;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use wasm_bindgen::JsCast;
-use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::JsFuture;
 
 use super::project::PcFolder;
 use super::repository::PcRepository;
 use crate::agent::surfaces::{WorkspaceFileContent, encode_uri};
 use crate::api::{self, BrowserSession, Req};
+use crate::socket::{self, Connection, Signal};
 
 const BASE: &str = "/api/v1/agent";
 
@@ -170,12 +169,8 @@ pub struct Pcs {
     heard: StoredValue<Option<Callback<Heard>>>,
     preview: StoredValue<Option<Callback<PreviewEvent>>>,
     organized: StoredValue<Option<Callback<()>>>,
-}
-
-enum Signal {
-    Open,
-    Text(String),
-    Closed,
+    /// Counts what the connection said about PCs. An answer that was on its way meanwhile is older.
+    news: StoredValue<u32>,
 }
 
 impl Pcs {
@@ -232,6 +227,7 @@ impl Pcs {
             heard: StoredValue::new(None),
             preview: StoredValue::new(None),
             organized: StoredValue::new(None),
+            news: StoredValue::new(0),
         }
     }
 
@@ -265,12 +261,11 @@ impl Pcs {
     async fn run(self, stop: Rc<Cell<bool>>) {
         let mut failures = 0u32;
         while !stop.get() {
-            let (send, mut signals) = mpsc::unbounded();
-            let Some((socket, callbacks)) = connect(&send) else {
+            let Some(mut connection) = Connection::open(&format!("{BASE}/live")) else {
                 return;
             };
-            self.socket.try_set_value(Some(socket.clone()));
-            while let Some(signal) = signals.next().await {
+            self.socket.try_set_value(Some(connection.socket.clone()));
+            while let Some(signal) = connection.signals.next().await {
                 if stop.get() {
                     break;
                 }
@@ -291,11 +286,7 @@ impl Pcs {
                     Signal::Closed => break,
                 }
             }
-            socket.set_onopen(None);
-            socket.set_onmessage(None);
-            socket.set_onclose(None);
-            let _ = socket.close();
-            drop(callbacks);
+            drop(connection);
             if stop.get() {
                 return;
             }
@@ -318,12 +309,9 @@ impl Pcs {
     }
 
     fn say(self, request: &LiveRequest) {
-        let text = serde_json::to_string(request).expect("request");
         self.socket.try_with_value(|socket| {
-            if let Some(socket) = socket
-                && socket.ready_state() == web_sys::WebSocket::OPEN
-            {
-                let _ = socket.send_with_str(&text);
+            if let Some(socket) = socket {
+                socket::say(socket, request);
             }
         });
     }
@@ -493,12 +481,18 @@ impl Pcs {
                     self.load(thread_id);
                 }
             }
-            LiveEvent::Runner { runner } => self.show_runner(*runner),
-            LiveEvent::RunnerRemoved { id } => self.runners.update(|list| {
-                if let Some(list) = list {
-                    list.retain(|r| r.id != id);
-                }
-            }),
+            LiveEvent::Runner { runner } => {
+                self.news.update_value(|n| *n += 1);
+                self.show_runner(*runner);
+            }
+            LiveEvent::RunnerRemoved { id } => {
+                self.news.update_value(|n| *n += 1);
+                self.runners.update(|list| {
+                    if let Some(list) = list {
+                        list.retain(|r| r.id != id);
+                    }
+                });
+            }
             LiveEvent::Removed { from, .. } if this => self.cut(from),
             LiveEvent::Preview { thread_id, event } => {
                 let callback = self.preview.try_get_value().flatten();
@@ -545,6 +539,16 @@ impl Pcs {
                 None => list.push(runner),
             }
         });
+    }
+
+    /// Shows what a request answered about a PC, unless the connection said more since.
+    fn answered(self, runner: Runner, news: Option<u32>) {
+        let known = self
+            .runners
+            .with_untracked(|list| list.iter().flatten().any(|r| r.id == runner.id));
+        if !known || self.news.try_get_value() == news {
+            self.show_runner(runner);
+        }
     }
 
     // Requests. Those that reach a PC open the password sheet once per session and wait for it.
@@ -622,12 +626,17 @@ impl Pcs {
     }
 
     pub async fn refresh(self) -> Result<()> {
-        let list: RunnerList = self
-            .request("GET", &format!("{BASE}/runners"), None)
-            .await?;
-        self.runners.set(Some(list.items));
-        self.confirmed.set(list.confirmed);
-        Ok(())
+        loop {
+            let news = self.news.try_get_value();
+            let list: RunnerList = self
+                .request("GET", &format!("{BASE}/runners"), None)
+                .await?;
+            if self.news.try_get_value() == news {
+                self.runners.set(Some(list.items));
+                self.confirmed.set(list.confirmed);
+                return Ok(());
+            }
+        }
     }
 
     /// What a code from `dar-runner connect` stands for. The dash and the case do not matter.
@@ -638,19 +647,21 @@ impl Pcs {
 
     pub async fn pair(self, code: &str, name: &str) -> Result<Runner> {
         let route = format!("{BASE}/pair/{}", plain(code));
+        let news = self.news.try_get_value();
         let runner: Runner = self
             .request("POST", &route, Some(json!({ "name": name })))
             .await?;
-        self.show_runner(runner.clone());
+        self.answered(runner.clone(), news);
         Ok(runner)
     }
 
     pub async fn rename_runner(self, id: &str, name: &str) -> Result<()> {
         let route = format!("{BASE}/runners/{id}");
+        let news = self.news.try_get_value();
         let runner = self
             .request("PATCH", &route, Some(json!({ "name": name })))
             .await?;
-        self.show_runner(runner);
+        self.answered(runner, news);
         Ok(())
     }
 
@@ -860,11 +871,6 @@ impl Pcs {
         Ok(started.thread_id)
     }
 
-    /// Which browsers hear about agents while no page is open.
-    pub async fn push<T: DeserializeOwned>(self, method: &str, body: Option<Value>) -> Result<T> {
-        self.request(method, &format!("{BASE}/push"), body).await
-    }
-
     /// Every entry of any thread, oldest first.
     pub async fn history(self, thread_id: &str) -> Result<Vec<Entry>> {
         let route = format!("{BASE}/threads/{thread_id}/entries");
@@ -989,36 +995,6 @@ async fn ask(route: &str, request: Req<'_>) -> Result<Value> {
         _ => "The request could not be completed.".into(),
     };
     Err(Failure { code, message })
-}
-
-type Callbacks = (
-    Closure<dyn FnMut()>,
-    Closure<dyn FnMut(web_sys::MessageEvent)>,
-    Closure<dyn FnMut()>,
-);
-
-fn connect(send: &mpsc::UnboundedSender<Signal>) -> Option<(web_sys::WebSocket, Callbacks)> {
-    let origin = web_sys::window()?.location().origin().ok()?;
-    let address = format!("{}{BASE}/live", origin.replacen("http", "ws", 1));
-    let socket = web_sys::WebSocket::new(&address).ok()?;
-    let (opened, said, closed) = (send.clone(), send.clone(), send.clone());
-    let callbacks: Callbacks = (
-        Closure::new(move || {
-            let _ = opened.unbounded_send(Signal::Open);
-        }),
-        Closure::new(move |event: web_sys::MessageEvent| {
-            if let Some(text) = event.data().as_string() {
-                let _ = said.unbounded_send(Signal::Text(text));
-            }
-        }),
-        Closure::new(move || {
-            let _ = closed.unbounded_send(Signal::Closed);
-        }),
-    );
-    socket.set_onopen(Some(callbacks.0.as_ref().unchecked_ref()));
-    socket.set_onmessage(Some(callbacks.1.as_ref().unchecked_ref()));
-    socket.set_onclose(Some(callbacks.2.as_ref().unchecked_ref()));
-    Some((socket, callbacks))
 }
 
 #[cfg(test)]

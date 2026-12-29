@@ -19,11 +19,12 @@ use super::marked::MarkedPane;
 use super::model::{
     BASE, ChatAccount, ChatDraft, ChatFile, ChatOverview, ChatPrefs, ChatServer, ChatSetting,
     ChatThread, ChatThreadPage, ChatView, Confirm, ConfirmAction, LightboxItem, QuickFilter,
-    RunFuture, message_of, search_params,
+    RunFuture, account_of, message_of, search_params,
 };
 use super::panes::{
     AddContactPane, LinkPane, NewChatPane, NewMessagePane, RenamePane, SaveMediaPane,
 };
+use super::presence::Presence;
 use super::settings::ChatSettings;
 use super::sidebar::ChatSidebar;
 use super::thread_list::ThreadList;
@@ -31,9 +32,30 @@ use super::voice::{CallCodeDialog, VoiceDock, VoiceStage, use_voice};
 use crate::api::{self, BrowserSession};
 use crate::live::Live;
 use crate::module_bindings::*;
+use crate::push;
 use crate::shared::context;
 use crate::shell::WorkspaceHeader;
 use crate::ui::{MenuAction, active_element, document, listen, unique_id, window};
+
+/// The browsers that hear about new messages.
+const PUSH: &str = "/api/v1/chat/push";
+
+/// What changed since a revision (`GET /changes`).
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Changes {
+    revision: u32,
+    /// Too much, or too long ago, to tell.
+    reset: bool,
+    accounts: Vec<String>,
+    chats: Vec<ChangedChat>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ChangedChat {
+    thread_id: String,
+}
 
 #[derive(Clone)]
 enum Pane {
@@ -168,6 +190,43 @@ fn editing_target(target: &Option<web_sys::EventTarget>) -> bool {
             .is_some()
 }
 
+async fn thread_page(
+    account_id: &str,
+    view: ChatView,
+    cursor: Option<&str>,
+) -> Result<ChatThreadPage, api::RequestError> {
+    let mut pairs = vec![("accountId", account_id), ("view", view.as_str())];
+    pairs.extend(cursor.map(|c| ("cursor", c)));
+    api::get(&format!("{BASE}/threads?{}", search_params(&pairs))).await
+}
+
+fn append(page: &mut ChatThreadPage, next: ChatThreadPage) {
+    let known = |t: &ChatThread| page.threads.iter().any(|o| o.id == t.id);
+    let fresh: Vec<ChatThread> = next.threads.into_iter().filter(|t| !known(t)).collect();
+    page.threads.extend(fresh);
+    page.cursor = next.cursor;
+}
+
+/// The first pages of the chat list as one, and how many there were.
+async fn threads(
+    account_id: &str,
+    view: ChatView,
+    pages: usize,
+) -> Result<(ChatThreadPage, usize), api::RequestError> {
+    let mut page = thread_page(account_id, view, None).await?;
+    let mut loaded = 1;
+    while loaded < pages
+        && let Some(cursor) = page.cursor.clone()
+    {
+        append(
+            &mut page,
+            thread_page(account_id, view, Some(&cursor)).await?,
+        );
+        loaded += 1;
+    }
+    Ok((page, loaded))
+}
+
 #[derive(Clone, Copy)]
 struct Chat {
     session: StoredValue<BrowserSession>,
@@ -184,7 +243,17 @@ struct Chat {
     pane: RwSignal<Option<Pane>>,
     confirm: RwSignal<Option<Confirm>>,
     notice: RwSignal<String>,
+    /// Counts changes to the account's chats and servers.
     epoch: RwSignal<u32>,
+    /// Counts changes to the open chat.
+    open_epoch: RwSignal<u32>,
+    /// The newest revision this page knows.
+    known: StoredValue<Option<u32>>,
+    /// A question about changes is on its way, and whether to ask again after it.
+    asking: StoredValue<bool>,
+    again: StoredValue<bool>,
+    /// How many pages of the chat list are loaded.
+    pages: StoredValue<usize>,
     navigation: RwSignal<bool>,
     generation: StoredValue<u32>,
     origin: StoredValue<Option<send_wrapper::SendWrapper<web_sys::HtmlElement>>>,
@@ -203,6 +272,68 @@ impl Chat {
     fn account_id_now(self) -> String {
         self.account
             .with_untracked(|a| a.as_ref().map(|a| a.id.clone()).unwrap_or_default())
+    }
+
+    /// Loads everything on the page again.
+    fn reload(self) {
+        self.load_overview();
+        self.epoch.try_update(|n| *n += 1);
+        self.open_epoch.try_update(|n| *n += 1);
+    }
+
+    /// Asks what changed since the page last knew, and loads only that again.
+    fn catch_up(self) {
+        if self.asking.get_value() {
+            self.again.set_value(true);
+            return;
+        }
+        self.asking.set_value(true);
+        spawn_local(async move {
+            loop {
+                self.again.try_set_value(false);
+                let known = self.known.try_get_value().flatten();
+                let after = known.map(|n| format!("?after={n}")).unwrap_or_default();
+                let Ok(changes) = api::get::<Changes>(&format!("{BASE}/changes{after}")).await
+                else {
+                    break;
+                };
+                if self.known.try_set_value(Some(changes.revision)).is_some() {
+                    return;
+                }
+                if known.is_some() {
+                    self.apply(&changes);
+                }
+                if self.again.try_get_value() != Some(true) {
+                    break;
+                }
+            }
+            self.asking.try_set_value(false);
+        });
+    }
+
+    fn apply(self, changes: &Changes) {
+        if changes.reset {
+            self.reload();
+            return;
+        }
+        if changes.accounts.is_empty() && changes.chats.is_empty() {
+            return;
+        }
+        self.load_overview();
+        let account = self.account_id_now();
+        let itself = changes.accounts.contains(&account);
+        if itself
+            || changes
+                .chats
+                .iter()
+                .any(|c| account_of(&c.thread_id) == account)
+        {
+            self.epoch.update(|n| *n += 1);
+        }
+        let open = self.selected.get_untracked();
+        if itself || changes.chats.iter().any(|c| c.thread_id == open) {
+            self.open_epoch.update(|n| *n += 1);
+        }
     }
 
     fn load_overview(self) {
@@ -231,17 +362,15 @@ impl Chat {
         if !quiet {
             self.list_state.set("loading");
         }
+        let pages = if quiet { self.pages.get_value() } else { 1 };
         spawn_local(async move {
-            let url = format!(
-                "{BASE}/threads?{}",
-                search_params(&[("accountId", &account.id), ("view", view.as_str())])
-            );
-            let result = api::get::<ChatThreadPage>(&url).await;
+            let result = threads(&account.id, view, pages).await;
             if self.generation.try_get_value() != Some(ticket) {
                 return;
             }
             match result {
-                Ok(page) => {
+                Ok((page, pages)) => {
+                    self.pages.try_set_value(pages);
                     self.page.try_set(Some(page));
                     self.list_state.try_set("ready");
                 }
@@ -270,26 +399,13 @@ impl Chat {
         let ticket = self.generation.get_value();
         let view = self.view.get_untracked();
         spawn_local(async move {
-            let url = format!(
-                "{BASE}/threads?{}",
-                search_params(&[
-                    ("accountId", &account.id),
-                    ("view", view.as_str()),
-                    ("cursor", &cursor)
-                ])
-            );
-            match api::get::<ChatThreadPage>(&url).await {
+            match thread_page(&account.id, view, Some(&cursor)).await {
                 Ok(next) => {
                     if self.generation.try_get_value() == Some(ticket) {
+                        self.pages.try_update_value(|n| *n += 1);
                         self.page.try_update(|p| {
                             if let Some(p) = p {
-                                let fresh: Vec<ChatThread> = next
-                                    .threads
-                                    .into_iter()
-                                    .filter(|t| !p.threads.iter().any(|o| o.id == t.id))
-                                    .collect();
-                                p.threads.extend(fresh);
-                                p.cursor = next.cursor;
+                                append(p, next);
                             }
                         });
                     }
@@ -510,6 +626,11 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
         confirm: RwSignal::new(None),
         notice: RwSignal::new(String::new()),
         epoch: RwSignal::new(0),
+        open_epoch: RwSignal::new(0),
+        known: StoredValue::new(None),
+        asking: StoredValue::new(false),
+        again: StoredValue::new(false),
+        pages: StoredValue::new(1),
         navigation: RwSignal::new(false),
         generation: StoredValue::new(0),
         origin: StoredValue::new(None),
@@ -532,6 +653,9 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
             .value
             .with(|p| ChatPrefs::from_preferences(p.as_ref()))
     });
+
+    let presence = Presence::connect(chat.selected.into(), prefs.into());
+    provide_context(presence);
 
     let discord =
         Memo::new(move |_| account.with(|a| a.as_ref().is_some_and(|a| a.platform == "discord")));
@@ -564,6 +688,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
         }
     });
 
+    chat.catch_up();
     chat.load_overview();
     Effect::new(move |_| {
         account_key.track();
@@ -573,7 +698,6 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
     Effect::new(move |previous: Option<()>| {
         let epoch = chat.epoch.get();
         if previous.is_some() && epoch > 0 {
-            chat.load_overview();
             chat.load_threads(true);
         }
     });
@@ -628,7 +752,45 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
         }
     });
 
-    // SpacetimeDB live change feed: reload overview, active threads, and servers when rows change.
+    // New messages reach this browser with no page open too, once the user allowed it.
+    let permission = RwSignal::new(push::notification_permission());
+    let push_wanted =
+        Memo::new(move |_| prefs.with(|p| p.notify) && permission.with(|p| p == "granted"));
+    Effect::new(move |before: Option<bool>| {
+        let wanted = push_wanted.get();
+        let csrf = chat.csrf();
+        if wanted {
+            spawn_local(async move {
+                let done = push::subscribe(PUSH, &csrf).await.is_some();
+                let watched = chat
+                    .pane
+                    .try_with_untracked(|p| matches!(p, Some(Pane::Settings(_))));
+                if !done && watched == Some(true) {
+                    let text = "This browser could not be registered for notifications.";
+                    chat.notice.try_set(text.into());
+                }
+            });
+        } else if before == Some(true) {
+            spawn_local(async move {
+                push::unsubscribe(PUSH, &csrf).await;
+            });
+        }
+        wanted
+    });
+    push::on_open(move |url| {
+        let query = url.split_once('?').map(|(_, q)| q).unwrap_or_default();
+        if let Ok(params) = web_sys::UrlSearchParams::new_with_str(query)
+            && let Some(id) = params.get("chat")
+        {
+            let account = params.get("account").unwrap_or_default();
+            if account != account_key.get_untracked() {
+                chat.choose_account(account);
+            }
+            chat.open_thread(id, None);
+        }
+    });
+
+    // SpacetimeDB's live change feed says that something changed; the page asks what.
     let live = expect_context::<Live>();
     Effect::new(move |_| {
         let Some(c) = live.connection.get() else {
@@ -647,7 +809,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                 let handle = set_timeout_with_handle(
                     move || {
                         if !disposed.load(Ordering::Relaxed) {
-                            chat.epoch.try_update(|n| *n += 1);
+                            chat.catch_up();
                         }
                     },
                     Duration::from_millis(250),
@@ -689,10 +851,11 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
             }
         });
         let contacts = c.db.my_pim_changes().on_insert({
-            let (disposed, revision, bump) = (disposed.clone(), revision.clone(), bump.clone());
+            let (disposed, revision) = (disposed.clone(), revision.clone());
+            // Names come from the contacts.
             move |_, _| {
                 if !disposed.load(Ordering::Relaxed) && revision.load(Ordering::Relaxed) >= 0 {
-                    bump();
+                    chat.reload();
                 }
             }
         });
@@ -704,9 +867,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                     if disposed.load(Ordering::Relaxed) {
                         return;
                     }
-                    if revision.load(Ordering::Relaxed) >= 0 {
-                        chat.epoch.try_update(|n| *n += 1);
-                    }
+                    chat.catch_up();
                     let next = ctx
                         .db
                         .my_chat_changes()
@@ -1256,7 +1417,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                                     focus_message=focus
                                     account=Signal::derive(move || account.get().unwrap_or_else(|| a.clone()))
                                     session=session_sv.get_value()
-                                    epoch=chat.epoch
+                                    epoch=chat.open_epoch
                                     info=info
                                     prefs=prefs
                                     drafts=drafts
@@ -1298,7 +1459,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                                 <ChatInfoSheet
                                     thread_id=selected
                                     session=session_sv.get_value()
-                                    epoch=chat.epoch
+                                    epoch=chat.open_epoch
                                     on_close=Callback::new(move |_| info.set(false))
                                     on_setting=Callback::new(move |change: ChatSetting| chat.set_chat(setting_id.clone(), change))
                                     on_add_contact=Callback::new(move |thread: ChatThread| chat.pane.set(Some(Pane::AddContact(thread))))
@@ -1388,7 +1549,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                             on_close=close
                             on_saved=Callback::new(move |name: String| {
                                 chat.pane.set(None);
-                                chat.epoch.update(|n| *n += 1);
+                                chat.reload();
                                 chat.notice.set(format!("{name} added to Contacts"));
                             })
                         />
@@ -1421,6 +1582,7 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                             session=session
                             initial_section=initial_section
                             accounts=accounts
+                            permission=permission
                             on_close=close
                             on_link=Callback::new(move |_| link_pane(None, None))
                             actions=Callback::new(move |a: ChatAccount| chat.account_actions(a))

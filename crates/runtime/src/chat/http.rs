@@ -151,6 +151,18 @@ async fn dispatch(
     if path == "/overview" && *method == Method::GET {
         return Ok(Some(ok(chat.overview(session_id).await?)?));
     }
+    if path == "/changes" && *method == Method::GET {
+        let after = query.get("after").and_then(|v| v.parse::<u32>().ok());
+        let params = after.map_or(json!({}), |after| json!({ "after": after }));
+        return Ok(Some(ok(chat.call(session_id, "changes", params).await?)?));
+    }
+    if path == "/push" {
+        let body = match *method {
+            Method::GET => Value::Null,
+            _ => Value::Object(input(body, headers, &["endpoint", "keys"]).await?),
+        };
+        return Ok(Some(ok(chat.devices(method, session_id, body).await?)?));
+    }
     if path == "/threads" && *method == Method::GET {
         let mut params = Map::new();
         params.insert(

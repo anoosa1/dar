@@ -33,6 +33,7 @@ type gateway struct {
 	token    string
 	dispatch func(ctx context.Context, event string, data json.RawMessage)
 	state    func(state, detail string)
+	presence func() map[string]any
 
 	sessionID string
 	resumeURL string
@@ -139,7 +140,7 @@ func (g *gateway) session(ctx context.Context) int {
 		g.seq.Store(0)
 		err = g.send(ctx, 2, map[string]any{
 			"token": g.token, "capabilities": gatewayCapabilities, "properties": discordProperties(), "compress": false,
-			"presence":     map[string]any{"status": "unknown", "since": 0, "activities": []any{}, "afk": false},
+			"presence":     g.presence(),
 			"client_state": map[string]any{"guild_versions": map[string]any{}},
 		})
 	}

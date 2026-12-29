@@ -10,7 +10,6 @@ mod files;
 mod find;
 mod preview;
 mod project;
-pub mod push;
 mod repository;
 mod review;
 mod runners;

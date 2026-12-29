@@ -437,8 +437,9 @@ Selected from [settings mock B](spacetimedb/settings-revamp-mock-b.html) over
   clickable links and safe inline Markdown, clickable reply quotes (jumping to the source message),
   hover quick-react/reply controls, a custom waveform voice-note player (`1×`/`1.5×`/`2×`), an
   in-app media lightbox (`Save to Files`, `Download`), inline find-in-chat (`Ctrl/Cmd+F`),
-  per-thread saved drafts and a `Chat settings` sheet (`Accounts`, `Display`, `Keyboard shortcuts`)
-  with saved `chatDensity`, `chatSendKey`, `chatFormatMarkdown` and `chatShowEmoji` preferences.
+  per-thread saved drafts and a `Chat settings` sheet (`Accounts`, `Display`, `Notifications`,
+  `Keyboard shortcuts`). Pictures cover the initials; a small dot marks who is online (green), idle
+  or not to be disturbed; the accent color says who is typing, in the list and under the name.
   Right inspector sheet splits into `Overview`, `Media` and `Members` tabs (`bellOff` mute mark,
   fixed circular member avatars). See [Chat](chat.md).
 - **Torrents:** [mockup](spacetimedb/torrents-mock.html). Optional built-in BitTorrent workspace

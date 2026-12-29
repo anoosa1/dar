@@ -58,6 +58,7 @@ pub struct Runtime {
     pub media: crate::media::MediaRuntime,
     pub chat: crate::chat::ChatRuntime,
     pub agent: crate::agent::AgentRuntime,
+    pub(crate) push: crate::push::Push,
     pub torrents: crate::torrents::TorrentsRuntime,
 }
 
@@ -151,6 +152,7 @@ impl Runtime {
         media: crate::media::MediaRuntime,
         chat: crate::chat::ChatRuntime,
         agent: crate::agent::AgentRuntime,
+        push: crate::push::Push,
         torrents: crate::torrents::TorrentsRuntime,
     ) -> Self {
         let oidc = identity.provider.clone();
@@ -193,6 +195,7 @@ impl Runtime {
             media,
             chat,
             agent,
+            push,
             torrents,
         }
     }
@@ -478,16 +481,19 @@ pub async fn chat_live(State(runtime): State<Shared>, request: Request) -> Respo
         return StatusCode::NOT_FOUND.into_response();
     }
     let query = parts.uri.query().map(url_params).unwrap_or_default();
-    let account_id = query.get("accountId").cloned().unwrap_or_default();
-    let session_id = authenticated["session"]["id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    if runtime
-        .chat
-        .authorize_live(&session_id, &account_id)
-        .await
-        .is_err()
+    // With an account it carries that account's voice, otherwise what happens in all chats.
+    let account_id = query.get("accountId").cloned();
+    let id = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let (user_id, session_id) = (
+        id(&authenticated["user"]["id"]),
+        id(&authenticated["session"]["id"]),
+    );
+    if let Some(account_id) = &account_id
+        && runtime
+            .chat
+            .authorize_live(&session_id, account_id)
+            .await
+            .is_err()
     {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -502,7 +508,23 @@ pub async fn chat_live(State(runtime): State<Shared>, request: Request) -> Respo
     let runtime_clone = runtime.clone();
     ws.max_message_size(64 * 1024)
         .on_upgrade(move |socket| async move {
-            runtime_clone.chat.attach_live(account_id, socket);
+            let chat = &runtime_clone.chat;
+            let live = match account_id {
+                Some(id) => chat.attach_live(id, socket),
+                None => chat.attach_page(&user_id, &session_id, socket),
+            };
+            // A page of an ended session hears nothing more.
+            let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
+            minute.tick().await;
+            while live.is_open() {
+                minute.tick().await;
+                if matches!(
+                    runtime_clone.authenticate(secret.as_deref()).await,
+                    Ok(None)
+                ) {
+                    live.close(1008, "session");
+                }
+            }
         })
 }
 
@@ -1508,6 +1530,8 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
             db.call("service_revoke_session", json!([session_id]))
                 .await?;
             runtime.agent.cancel_session(&session_id);
+            // A signed-out browser hears nothing more.
+            runtime.push.forget_session(&session_id);
             return Ok(clear_cookie(runtime, json!({ "ok": true })));
         }
         (Method::POST, "/api/v1/auth/password") => {
@@ -1912,7 +1936,7 @@ async fn client(runtime: &Runtime, path: &str, headers: &HeaderMap) -> Result<Re
         };
         Some((rest, cache))
     } else if path == "/push-worker.js" {
-        return Ok(crate::agent::pc::push_worker());
+        return Ok(crate::push::worker());
     } else if path.starts_with("/chunks/") {
         Some((path.trim_start_matches('/'), IMMUTABLE))
     } else if path.starts_with("/sdk-") && (path.ends_with(".js") || path.ends_with(".css")) {

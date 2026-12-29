@@ -1,23 +1,28 @@
 //! Chat settings sheet (`ChatSettings`): linked accounts, display and composer preferences
-//! (`chatDensity`, `chatSendKey`, `chatFormatMarkdown`, `chatShowEmoji`), and keyboard shortcuts.
+//! (`chatDensity`, `chatSendKey`, `chatFormatMarkdown`, `chatShowEmoji`), notifications and what
+//! others see (`chatNotify`, `chatShowOnline`, `chatShowTyping`), and keyboard shortcuts.
 
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use serde_json::{Value, json};
 
 use super::model::{CHAT_LIMITS_ACCOUNTS, ChatAccount, phone_of, platform_name};
 use crate::api::BrowserSession;
 use crate::icons::Icon;
-use crate::settings::{
-    SaveProblems, Saver, Segmented, SettingRow, SettingSwitch, SettingsSheet,
-};
+use crate::push::request_notification_permission;
+use crate::settings::{SaveProblems, Saver, Segmented, SettingRow, SettingSwitch, SettingsSheet};
 use crate::ui::{ActionMenu, MenuAction};
 
-/// Chat settings sheet with Accounts, Display, and Keyboard shortcuts sections.
+const PRIVACY: &str = "Notifications";
+
+/// Chat settings sheet with accounts, display, notifications and what others see, and keyboard shortcuts.
 #[component]
 pub fn ChatSettings(
     session: BrowserSession,
     initial_section: &'static str,
     #[prop(into)] accounts: Signal<Vec<ChatAccount>>,
+    /// Whether this browser may show notifications.
+    permission: RwSignal<String>,
     on_close: Callback<()>,
     on_link: Callback<()>,
     actions: Callback<ChatAccount, Vec<MenuAction>>,
@@ -35,11 +40,31 @@ pub fn ChatSettings(
         saver.change(key, value, message, true);
     };
 
+    // A switch the browser refused shows its real state again.
+    let refused = RwSignal::new(0u32);
+    let notify = Callback::new(move |on: bool| {
+        spawn_local(async move {
+            if on && permission.get_untracked() == "default" {
+                permission.try_set(request_notification_permission().await);
+            }
+            if on && permission.try_get_untracked().as_deref() != Some("granted") {
+                refused.try_update(|n| *n += 1);
+                return;
+            }
+            let said = if on {
+                "Notifications on"
+            } else {
+                "Notifications off"
+            };
+            set("chatNotify", json!(on), said.into());
+        });
+    });
+
     view! {
         <SettingsSheet
             title="Chat settings"
             icon="chat"
-            sections=vec!["Accounts", "Display", "Keyboard shortcuts"]
+            sections=vec!["Accounts", "Display", PRIVACY, "Keyboard shortcuts"]
             section=section
             on_close=on_close
             notice=saver.notice
@@ -114,6 +139,60 @@ pub fn ChatSettings(
                 }.into_any(),
                 _ if saver.preferences.with(Option::is_none) => view! {
                     <p role="status">"Loading settings\u{2026}"</p>
+                }.into_any(),
+                PRIVACY => view! {
+                    <section class="settings-group" aria-label="Notifications">
+                        <h3>"Notifications"</h3>
+                        {move || {
+                            refused.track();
+                            let problem = match permission.get().as_str() {
+                                "denied" => Some("Your browser blocks notifications from Dar. Allow them in its settings for this site."),
+                                "unsupported" => Some("This browser cannot show notifications here. They need a secure (https) address."),
+                                _ => None,
+                            };
+                            match problem {
+                                Some(hint) => view! {
+                                    <SettingRow label="New messages" hint=hint state=Signal::stored(None)>
+                                        <span class="chat-account-badge is-warn">"Off"</span>
+                                    </SettingRow>
+                                }.into_any(),
+                                None => view! {
+                                    <SettingSwitch
+                                        label="New messages"
+                                        hint="Also while Dar is closed, in every browser where you allow it. Muted chats and the chat in front of you stay silent. In servers, only when someone mentions you."
+                                        state=saver.state("chatNotify")
+                                        checked=Signal::derive(move || {
+                                            permission.with(|p| p == "granted") && saver.value("chatNotify").as_bool() == Some(true)
+                                        })
+                                        on_change=notify
+                                    />
+                                }.into_any(),
+                            }
+                        }}
+                    </section>
+                    <section class="settings-group" aria-label="Privacy">
+                        <h3>"What others see"</h3>
+                        <SettingSwitch
+                            label="Show when I am online"
+                            hint="Only while Chat is open in front of you. Without it, WhatsApp may not tell you when others are online."
+                            state=saver.state("chatShowOnline")
+                            checked=flag("chatShowOnline", true)
+                            on_change=Callback::new(move |v: bool| {
+                                let msg = if v { "Others see when you are online" } else { "Others no longer see when you are online" };
+                                set("chatShowOnline", json!(v), msg.into());
+                            })
+                        />
+                        <SettingSwitch
+                            label="Show when I am typing"
+                            hint="Also when you record a voice message"
+                            state=saver.state("chatShowTyping")
+                            checked=flag("chatShowTyping", true)
+                            on_change=Callback::new(move |v: bool| {
+                                let msg = if v { "Others see when you are typing" } else { "Others no longer see when you are typing" };
+                                set("chatShowTyping", json!(v), msg.into());
+                            })
+                        />
+                    </section>
                 }.into_any(),
                 _ => view! {
                     <section class="settings-group" aria-label="Appearance">

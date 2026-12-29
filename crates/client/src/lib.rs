@@ -28,6 +28,8 @@ pub mod outline;
 pub mod photos;
 pub mod player;
 pub mod prayers;
+pub mod push;
+pub mod socket;
 pub mod torrents;
 pub mod videos;
 pub mod workspace;

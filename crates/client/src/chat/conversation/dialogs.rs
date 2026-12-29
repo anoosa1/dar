@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::{
-    BASE, ChatAvatar, ChatMessage, ChatOverview, ChatPerson, ChatServer, ChatThreadPage,
+    BASE, ChatAvatar, ChatMessage, ChatOverview, ChatPerson, ChatServer, ChatThreadPage, Face,
     message_of, platform_name, search_params, thread_display_name,
 };
 use crate::api;
@@ -291,7 +291,7 @@ pub(super) fn ContactDialog(
                             let (name, phone) = (c.name.clone(), c.phone.clone());
                             view! {
                                 <button type="button" class="chat-pick" aria-pressed=move || on.get().to_string() on:click=move |_| toggle(&c)>
-                                    <ChatAvatar name=name.clone() group=false size="is-small"/>
+                                    <ChatAvatar name=name.clone() group=false size="is-small" face=Face::phone(&account_id.get_value(), &phone)/>
                                     <span><b>{name.clone()}</b><small>{phone}</small></span>
                                 </button>
                             }
@@ -317,6 +317,7 @@ struct Target {
     name: String,
     detail: String,
     group: bool,
+    face: Face,
     at: f64,
 }
 
@@ -351,6 +352,7 @@ async fn targets() -> Result<Vec<Target>, api::RequestError> {
                         name: thread_display_name(t),
                         detail: place.clone(),
                         group: t.kind == "group",
+                        face: Face::chat(t),
                         at: t.at,
                     });
                 }
@@ -377,6 +379,7 @@ async fn targets() -> Result<Vec<Target>, api::RequestError> {
                         name: format!("#{}", c.name),
                         detail: format!("{} \u{b7} {place}", server.name),
                         group: true,
+                        face: Face::server(&account.id, &server.server_id),
                         at: c.at,
                     });
                 }
@@ -448,7 +451,7 @@ pub(super) fn ForwardDialog(
                                         });
                                     }
                                 >
-                                    <ChatAvatar name=t.name.clone() group=t.group size="is-small"/>
+                                    <ChatAvatar name=t.name.clone() group=t.group size="is-small" face=t.face/>
                                     <span><b>{t.name.clone()}</b><small>{t.detail}</small></span>
                                 </button>
                             }

@@ -206,6 +206,14 @@
   white-space: nowrap;
 }
 
+.chat-row-preview[hidden] {
+  display: none;
+}
+
+.chat-row:not(.is-selected) .chat-row-preview.is-typing {
+  color: var(--accent);
+}
+
 .chat-row-preview b {
   flex: none;
   font-weight: 600;
@@ -342,8 +350,47 @@
   width: 44px;
   height: 44px;
   border-radius: 50%;
+  position: relative;
   font-size: 14px;
   font-weight: 650;
+}
+
+.chat-avatar.contact-initials {
+  overflow: visible;
+}
+
+.chat-face {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--panel);
+  object-fit: cover;
+  opacity: 0;
+}
+
+.chat-face.is-shown {
+  opacity: 1;
+}
+
+.chat-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 28%;
+  height: 28%;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 2px var(--panel);
+}
+
+.chat-dot.is-idle {
+  background: var(--warning);
+}
+
+.chat-dot.is-dnd {
+  background: var(--danger);
 }
 
 .chat-avatar .icon {

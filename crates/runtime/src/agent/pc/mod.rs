@@ -7,18 +7,16 @@ mod http;
 mod link;
 mod live;
 mod preview;
-mod push;
 mod schedule;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dar_agent_protocol::{
-    Entry, LiveEvent, Message, Pairing, PairingRequest, PairingStatus, Place, Request, Runner,
-    ThreadState, ThreadStatus, ToRunner,
+    Entry, LiveEvent, Message, Outcome, Pairing, PairingRequest, PairingStatus, Place, Request,
+    Runner, ThreadState, ThreadStatus, ToRunner,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -28,8 +26,9 @@ use tokio::sync::{mpsc, oneshot};
 use super::CancelToken;
 use crate::db::Database;
 use crate::error::{AppError, Result};
+use crate::push::Push;
 
-pub(crate) use http::{bearer, handle, handle_runner, push_worker};
+pub(crate) use http::{bearer, handle, handle_runner};
 pub use link::{MAX_FRAME, runner_socket};
 pub use live::live_socket;
 
@@ -162,7 +161,7 @@ struct Inner {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     confirmed: Mutex<HashMap<String, Instant>>,
     pairings: Mutex<HashMap<String, Pending>>,
-    push: push::Push,
+    push: Push,
     stop: CancelToken,
 }
 
@@ -170,12 +169,7 @@ struct Inner {
 pub struct Hub(Arc<Inner>);
 
 impl Hub {
-    /// `devices` is the file of the browsers that asked for notifications.
-    pub fn new(db: Database, devices: PathBuf, development: bool) -> std::io::Result<Self> {
-        Ok(Self::with(db, push::Push::open(devices, development)?))
-    }
-
-    fn with(db: Database, push: push::Push) -> Self {
+    pub(crate) fn new(db: Database, push: Push) -> Self {
         Self(Arc::new(Inner {
             push,
             db,
@@ -207,9 +201,40 @@ impl Hub {
         self.0.stop.cancel();
     }
 
-    /// A signed-out browser hears nothing more.
-    pub fn forget_session(&self, session_id: &str) {
-        self.0.push.forget_session(session_id);
+    /// Tells the user's devices when a thread starts to need them, or is done.
+    fn notify(&self, change: &Change) {
+        let now = change.state.status;
+        if change.before.is_none_or(|b| b == now || !b.active()) {
+            return;
+        }
+        // Its end is told to the agent that started it.
+        if now == ThreadStatus::Idle && change.state.child_of.is_some() {
+            return;
+        }
+        let title = match (now, change.state.outcome) {
+            (ThreadStatus::Waiting, _) => "Agent needs you",
+            (ThreadStatus::Idle, Some(Outcome::Completed)) => "Agent finished",
+            (ThreadStatus::Idle, Some(Outcome::Failed)) => "Agent failed",
+            (ThreadStatus::Idle, Some(Outcome::Interrupted)) => "Agent was interrupted",
+            // The user stopped it.
+            _ => return,
+        };
+        let message = json!({
+            "title": title, "body": change.title, "thread": change.thread_id,
+            "url": format!("/agent?project={}&thread={}", change.project_id, change.thread_id),
+        });
+        let hub = self.clone();
+        self.0.push.send(
+            "agent",
+            &change.owner_id,
+            &change.thread_id,
+            message,
+            // Only sessions that still exist, with an app that is still on.
+            move |session| {
+                let hub = hub.clone();
+                async move { hub.page(session.as_str(), "runners", json!({})).await }
+            },
+        );
     }
 
     /// Ends every runner's connection (Agent was switched off).
@@ -620,12 +645,8 @@ pub(super) mod tests {
     pub fn hub() -> Hub {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let devices = std::env::temp_dir().join("dar-no-devices.json");
-        Hub::new(
-            Database::new("http://127.0.0.1:1", "test", ""),
-            devices,
-            false,
-        )
-        .unwrap()
+        let push = Push::open(devices, false).unwrap();
+        Hub::new(Database::new("http://127.0.0.1:1", "test", ""), push)
     }
 
     fn request(digest: &str) -> PairingRequest {

@@ -35,6 +35,7 @@ type dcUser struct {
 	ID         string  `json:"id"`
 	Username   string  `json:"username"`
 	GlobalName *string `json:"global_name"`
+	Avatar     *string `json:"avatar"`
 	Bot        bool    `json:"bot"`
 	Premium    int     `json:"premium_type"` // Nitro
 }
@@ -58,6 +59,7 @@ type dcChannel struct {
 	Type          int           `json:"type"`
 	GuildID       string        `json:"guild_id"`
 	Name          string        `json:"name"`
+	Icon          *string       `json:"icon"`
 	Topic         *string       `json:"topic"`
 	Position      int           `json:"position"`
 	ParentID      *string       `json:"parent_id"`
@@ -105,6 +107,7 @@ type dcGuild struct {
 	ID          string         `json:"id"`
 	Name        string         `json:"name"`
 	OwnerID     string         `json:"owner_id"`
+	Icon        *string        `json:"icon"`
 	Unavailable bool           `json:"unavailable"`
 	Roles       []dcRole       `json:"roles"`
 	Channels    []dcChannel    `json:"channels"`
@@ -113,8 +116,9 @@ type dcGuild struct {
 	Emojis      []dcEmoji      `json:"emojis"`
 	Stickers    []dcSticker    `json:"stickers"`
 	Properties  *struct {
-		Name    string `json:"name"`
-		OwnerID string `json:"owner_id"`
+		Name    string  `json:"name"`
+		OwnerID string  `json:"owner_id"`
+		Icon    *string `json:"icon"`
 	} `json:"properties"`
 }
 

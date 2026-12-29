@@ -7,6 +7,7 @@ pub mod marked;
 pub mod model;
 pub mod onboarding;
 pub mod panes;
+pub mod presence;
 pub mod settings;
 pub mod sidebar;
 pub mod thread_list;
@@ -14,4 +15,5 @@ pub mod voice;
 pub mod workspace;
 
 pub use model::*;
+pub use presence::{Face, Presence};
 pub use workspace::ChatWorkspace;

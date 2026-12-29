@@ -41,6 +41,7 @@ type account struct {
 	cancel    context.CancelFunc
 	linking   atomic.Bool
 	stopped   atomic.Bool
+	watching  watching
 }
 
 // Ask the phone for as much history as it will send, and say what Dar is in Linked devices.
@@ -411,6 +412,9 @@ func (a *account) handle(raw any) bool {
 	case *events.Connected:
 		a.emit("connected", map[string]any{"pushName": a.client.Store.PushName})
 		go a.syncGroupNames()
+		go a.resumePresence()
+	case *events.ChatPresence, *events.Presence, *events.Picture:
+		a.presenceEvent(ctx, raw)
 	case *events.Disconnected:
 		a.emit("disconnected", map[string]any{})
 	case *events.KeepAliveTimeout:

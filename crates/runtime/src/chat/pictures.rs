@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::http::{HeaderMap, Method};
-use axum::response::Response;
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
@@ -27,6 +27,9 @@ const PAGE_BYTES: u64 = 5 * 1024 * 1024;
 /// What the folder may hold before the pictures unused for longest go.
 const FOLDER_BYTES: u64 = 512 * 1024 * 1024;
 const PREVIEW_AGE: Duration = Duration::from_secs(10 * 60);
+/// People change their pictures rarely, and say so while Dar is connected.
+const PERSON_AGE: Duration = Duration::from_secs(24 * 3600);
+const PERSON_RETRY: Duration = Duration::from_secs(5 * 60);
 /// WhatsApp puts this picture into the message itself.
 const THUMB_BYTES: usize = 24 * 1024;
 
@@ -35,6 +38,10 @@ pub(crate) struct Pictures {
     downloads: PathBuf,
     allow_private: bool,
     previews: Mutex<HashMap<String, (Instant, Value)>>,
+    /// Until when it is known whether someone has a picture.
+    people: Mutex<HashMap<String, (Instant, bool)>>,
+    /// WhatsApp minds many questions at once.
+    asking: tokio::sync::Semaphore,
 }
 
 /// The type a file really has; only pictures and short videos are shown.
@@ -99,6 +106,8 @@ impl Pictures {
             downloads: root.join("chat-downloads"),
             allow_private,
             previews: Mutex::new(HashMap::new()),
+            people: Mutex::new(HashMap::new()),
+            asking: tokio::sync::Semaphore::new(3),
         })
     }
 
@@ -133,6 +142,11 @@ impl Pictures {
                 return Ok((path, kind));
             }
         }
+        let bytes = self.fetch(address).await?;
+        self.keep(&name, &bytes).await
+    }
+
+    async fn fetch(&self, address: &str) -> Result<Vec<u8>> {
         let response = safe_fetch(
             address,
             &FetchOptions {
@@ -147,7 +161,83 @@ impl Pictures {
         if response.status != 200 {
             return Err(gone());
         }
-        self.keep(&name, &response.body).await
+        Ok(response.body.to_vec())
+    }
+
+    fn person_file(account_id: &str, id: &str) -> String {
+        let key = Sha256::digest(format!("{account_id}/{id}").as_bytes());
+        format!("person-{key:x}")
+    }
+
+    /// Someone has another picture now.
+    pub fn changed(&self, account_id: &str, id: &str) {
+        let name = Self::person_file(account_id, id);
+        self.people.lock().expect("people").remove(&name);
+    }
+
+    /// The picture of a person, a group or a server, or nothing when there is none. `ask` gives
+    /// its address, which is empty when there is none.
+    pub async fn person(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+        account_id: &str,
+        id: &str,
+        ask: impl Future<Output = Result<String>>,
+    ) -> Result<Response> {
+        let name = Self::person_file(account_id, id);
+        let known = || {
+            let people = self.people.lock().expect("people");
+            let known = people
+                .get(&name)
+                .filter(|(until, _)| *until > Instant::now());
+            known.map(|(_, there)| *there)
+        };
+        let mut there = known();
+        if there.is_none() {
+            let _turn = self.asking.acquire().await;
+            there = known();
+            if there.is_none() {
+                let path = self.folder.join(&name);
+                let (age, found) = match ask.await {
+                    Ok(address) if address.is_empty() => {
+                        let _ = tokio::fs::remove_file(&path).await;
+                        (PERSON_AGE, false)
+                    }
+                    Ok(address) => match self.fetch(&address).await {
+                        Ok(bytes) => {
+                            let kept = self.keep(&name, &bytes).await;
+                            (PERSON_AGE, kept.is_ok())
+                        }
+                        Err(_) => (PERSON_RETRY, path.exists()),
+                    },
+                    // Without a connection the last picture is better than none.
+                    Err(_) => (PERSON_RETRY, path.exists()),
+                };
+                let mut people = self.people.lock().expect("people");
+                if people.len() > 20_000 {
+                    people.clear();
+                }
+                people.insert(name.clone(), (Instant::now() + age, found));
+                there = Some(found);
+            }
+        }
+        let path = self.folder.join(&name);
+        if there == Some(true)
+            && let Ok(bytes) = tokio::fs::read(&path).await
+            && let Some(kind) = sniff(&bytes)
+        {
+            let etag = format!("\"{:x}\"", Sha256::digest(&bytes));
+            return send_local_file(method, headers, &path, kind, &etag, "private, max-age=3600")
+                .await
+                .map_err(|_| gone());
+        }
+        if there == Some(true) {
+            self.changed(account_id, id);
+        }
+        // Not an error: most pages show many people, and some have no picture.
+        let quiet = [(header::CACHE_CONTROL, "private, max-age=600")];
+        Ok((StatusCode::NO_CONTENT, quiet).into_response())
     }
 
     async fn send(

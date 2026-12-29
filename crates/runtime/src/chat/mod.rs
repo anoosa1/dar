@@ -9,6 +9,7 @@ mod live;
 mod media;
 mod outgoing;
 mod pictures;
+mod presence;
 mod runtime;
 
 pub use http::handle_http;
@@ -20,6 +21,7 @@ use chrono::{DateTime, Datelike, Local, Timelike};
 pub(crate) const CHAT_READ_OPERATIONS: &[&str] = &[
     "access",
     "overview",
+    "changes",
     "threads",
     "messages",
     "account",

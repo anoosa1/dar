@@ -10,6 +10,7 @@ use super::model::{
     QuickFilter, Ticks, iso, kind_icon, list_time, muted, now, preview, thread_display_name,
 };
 use super::onboarding::EmptyOnboarding;
+use super::presence::{Face, Presence};
 use super::sidebar::AccountTabs;
 use crate::icons::Icon;
 
@@ -252,6 +253,14 @@ fn ThreadRow(
         )
     };
     let at = thread.at;
+    let direct = thread.kind != "group";
+    let presence = expect_context::<Presence>();
+    let chat = StoredValue::new(thread.id.clone());
+    let typing = Memo::new(move |_| chat.with_value(|id| presence.typing(id, direct)));
+    let online = Memo::new(move |_| {
+        let person = chat.with_value(|id| presence.person(id));
+        direct && person.is_some_and(|p| p.is_here())
+    });
     let icon = if thread.preview_kind.is_empty() {
         None
     } else {
@@ -270,10 +279,11 @@ fn ThreadRow(
                     }
                 }
             >
-                <ChatAvatar name=name.clone() group=thread.kind == "group"/>
-                <span class="chat-row-name">{name}</span>
+                <ChatAvatar name=name.clone() group=!direct face=Face::chat(&thread) chat=if direct { thread.id.clone() } else { String::new() }/>
+                <span class="chat-row-name">{name}{move || online.get().then(|| view! { <span class="sr-only">", online"</span> })}</span>
                 <time class="chat-row-time" datetime=(at != 0.0).then(|| iso(at))>{list_time(at)}</time>
-                <span class="chat-row-preview">
+                {move || typing.get().map(|words| view! { <span class="chat-row-preview is-typing"><span class="chat-row-text">{words}</span></span> })}
+                <span class="chat-row-preview" hidden=move || typing.with(Option::is_some)>
                     {thread.preview_from_me.then(|| view! { <Ticks status=thread.preview_status.clone()/> })}
                     {(!thread.preview_sender.is_empty()).then(|| view! { <b>{thread.preview_sender.clone()}": "</b> })}
                     {icon.map(|icon| view! { <Icon name=icon/> })}

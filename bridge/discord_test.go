@@ -372,7 +372,8 @@ func TestGatewayIdentifiesThenResumes(t *testing.T) {
 	defer server.Close()
 	var states []string
 	var events []string
-	g := &gateway{url: "ws" + strings.TrimPrefix(server.URL, "http"), token: "tok",
+	presence := func() map[string]any { return map[string]any{} }
+	g := &gateway{url: "ws" + strings.TrimPrefix(server.URL, "http"), token: "tok", presence: presence,
 		dispatch: func(_ context.Context, event string, _ json.RawMessage) {
 			mu.Lock()
 			events = append(events, event)
@@ -398,7 +399,7 @@ func TestGatewayIdentifiesThenResumes(t *testing.T) {
 	// A rejected token stops the gateway with loggedOut.
 	states = nil
 	mu.Unlock()
-	bad := &gateway{url: g.url, token: "wrong", dispatch: func(context.Context, string, json.RawMessage) {}, state: func(state, _ string) { mu.Lock(); states = append(states, state); mu.Unlock() }}
+	bad := &gateway{url: g.url, token: "wrong", presence: presence, dispatch: func(context.Context, string, json.RawMessage) {}, state: func(state, _ string) { mu.Lock(); states = append(states, state); mu.Unlock() }}
 	bad.run(context.Background())
 	mu.Lock()
 	if len(states) != 1 || states[0] != "loggedOut" {

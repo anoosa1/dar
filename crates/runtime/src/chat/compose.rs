@@ -523,6 +523,9 @@ impl ChatRuntime {
                 }
             };
         }
+        if !ask("person").is_empty() {
+            return self.person(method, headers, session_id, query).await;
+        }
         self.call(session_id, "access", json!({})).await?;
         if !ask("preview").is_empty() {
             let card = pictures.preview(ask("preview")).await;
@@ -552,6 +555,39 @@ impl ChatRuntime {
         let size = if folder == "emojis" { 96 } else { 320 };
         let address = format!("https://{host}/{folder}/{id}.{end}?size={size}");
         pictures.serve(method, headers, &address).await
+    }
+
+    /// The picture of a person (`kind=person`), a chat or a Discord server.
+    async fn person(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+        session_id: &str,
+        query: &std::collections::HashMap<String, String>,
+    ) -> Result<Response> {
+        let ask = |key: &str| query.get(key).map(String::as_str).unwrap_or_default();
+        let (account_id, id) = (ask("accountId"), ask("person"));
+        let kind = match ask("kind") {
+            "" | "person" => "person",
+            known @ ("chat" | "server") => known,
+            _ => return Err(AppError::invalid()),
+        };
+        if id.len() > 120 {
+            return Err(AppError::invalid());
+        }
+        self.call(session_id, "account", json!({ "accountId": account_id }))
+            .await?;
+        let address = async {
+            let params = json!({ "account": account_id, "kind": kind, "id": id });
+            let answer = self
+                .bridge()
+                .call("avatar", params, Duration::from_secs(30))
+                .await?;
+            Ok(answer["url"].as_str().unwrap_or_default().to_owned())
+        };
+        self.pictures()
+            .person(method, headers, account_id, id, address)
+            .await
     }
 }
 

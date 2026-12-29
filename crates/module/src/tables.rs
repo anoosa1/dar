@@ -1180,7 +1180,7 @@ pub struct ChatKey {
 }
 
 #[table(accessor = chat_threads)]
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatThread {
     #[primary_key]
@@ -1305,6 +1305,16 @@ pub struct ChatReaction {
     pub at: f64,
     #[default(1u32)]
     pub count: u32,
+}
+
+/// What changed in Chat lately, by the revision of `chat_changes` it came with.
+#[table(accessor = chat_recent)]
+pub struct ChatRecent {
+    /// An account, one of its chats or one of its messages; see `chat_recent.rs`.
+    #[primary_key]
+    pub id: String,
+    #[index(btree)]
+    pub feed_key: String,
 }
 
 #[table(accessor = chat_changes)]

@@ -9,9 +9,10 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use super::model::{
-    ChatAccount, ChatServer, ChatThread, ChatView, ChatVoiceCall, ChatVoiceServers, initials,
-    phone_of, platform_name, quiet_until, state_text,
+    ChatAccount, ChatServer, ChatThread, ChatView, ChatVoiceCall, ChatVoiceServers, FacePicture,
+    account_of, initials, phone_of, platform_name, quiet_until, state_text,
 };
+use super::presence::Face;
 use super::voice::VoiceMembers;
 use crate::icons::Icon;
 use crate::pim::avatar_hue;
@@ -528,7 +529,7 @@ fn ServerTree(
                                 aria-expanded=move || open.get().to_string()
                                 on:click=move |_| { on_toggle.try_run(sid.clone()); }
                             >
-                                <span class=format!("chat-server-mark contact-initials {}", avatar_hue(&server_id)) aria-hidden="true">{initials(&name)}</span>
+                                <span class=format!("chat-server-mark contact-initials {}", avatar_hue(&server_id)) aria-hidden="true">{initials(&name)}<FacePicture face=Face::server(account_of(&s.id), &server_id)/></span>
                                 <span class="chat-row-title">{name.clone()}</span>
                                 {(mentions > 0).then(|| view! { <span class="chat-mentions">{mentions}<span class="sr-only">" mentions"</span></span> })}
                                 {move || if open.get() { view! { <Icon name="chevron" class="chat-server-chevron is-open"/> } } else { view! { <Icon name="chevron" class="chat-server-chevron"/> } }}

@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::Deserialize;
 
+use super::presence::Face;
 use super::{
     BASE, ChatAvatar, ChatMessage, ChatThread, list_time, message_of, search_params,
     thread_display_name,
@@ -66,12 +67,13 @@ pub fn MarkedPane(
                                 (false, true) => format!("{chat} \u{b7} {}", list_time(message.at)),
                                 (false, false) => format!("{who} in {chat} \u{b7} {}", list_time(message.at)),
                             };
+                            let face = if message.sender.is_empty() { Face::chat(&thread) } else { Face::person(&thread.account_id, &message.sender) };
                             let heading = if who.is_empty() { chat } else { who };
                             let target = (thread.id.clone(), message.message_id.clone());
                             view! {
                                 <div role="listitem">
                                     <button type="button" class="chat-pick" on:click=move |_| { on_open.try_run(target.clone()); }>
-                                        <ChatAvatar name=heading.clone() group=false size="is-small"/>
+                                        <ChatAvatar name=heading.clone() group=false size="is-small" face=face/>
                                         <span>
                                             <b>{message.summary()}</b>
                                             <small>{if pinned { format!("{heading} \u{b7} {line}") } else { line }}</small>

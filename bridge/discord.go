@@ -30,6 +30,7 @@ const (
 
 type guildState struct {
 	id, name, ownerID string
+	icon              *string
 	order             int
 	roles             map[string]dcRole
 	myRoles           []string
@@ -56,8 +57,11 @@ type dcAccount struct {
 	linking atomic.Bool
 	stopped atomic.Bool
 
+	watching watching
+
 	mu          sync.Mutex
 	me          dcUser
+	status      string // the person's own choice: online, idle, dnd or invisible
 	users       map[string]dcUser
 	guilds      map[string]*guildState
 	privates    map[string]*dcChannel
@@ -105,7 +109,7 @@ func (a *dcAccount) start(token string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 	a.api = newDiscordAPI(a.bridge.discordURLs.api, token)
-	g := &gateway{url: a.bridge.discordURLs.gateway, token: token, dispatch: a.dispatch, state: func(state, detail string) {
+	g := &gateway{url: a.bridge.discordURLs.gateway, token: token, dispatch: a.dispatch, presence: a.presence, state: func(state, detail string) {
 		switch state {
 		case "connected":
 			a.emit("connected", map[string]any{})
@@ -187,7 +191,7 @@ func (a *dcAccount) applySettings(list []guildSettings) {
 }
 
 func newGuildState(g dcGuild, order int) *guildState {
-	s := &guildState{id: g.ID, name: g.Name, ownerID: g.OwnerID, order: order, roles: map[string]dcRole{}, channels: map[string]*dcChannel{},
+	s := &guildState{id: g.ID, name: g.Name, ownerID: g.OwnerID, icon: g.Icon, order: order, roles: map[string]dcRole{}, channels: map[string]*dcChannel{},
 		voice: map[string]dcVoiceState{}, nicks: map[string]string{}, seen: map[string]string{}, emojis: g.Emojis, stickers: g.Stickers}
 	if g.Properties != nil {
 		if g.Properties.Name != "" {
@@ -195,6 +199,9 @@ func newGuildState(g dcGuild, order int) *guildState {
 		}
 		if g.Properties.OwnerID != "" {
 			s.ownerID = g.Properties.OwnerID
+		}
+		if g.Properties.Icon != nil {
+			s.icon = g.Properties.Icon
 		}
 	}
 	for _, r := range g.Roles {
@@ -218,13 +225,17 @@ func (a *dcAccount) ready(ctx context.Context, raw json.RawMessage) {
 		ReadState         json.RawMessage   `json:"read_state"`
 		UserGuildSettings json.RawMessage   `json:"user_guild_settings"`
 		Relationships     []json.RawMessage `json:"relationships"`
+		Presences         []dcPresence      `json:"presences"`
+		Settings          struct {
+			Status string `json:"status"`
+		} `json:"user_settings"`
 	}
 	if err := json.Unmarshal(raw, &r); err != nil {
 		a.bridge.log.Warnf("Discord READY could not be read: %v", err)
 		return
 	}
 	a.mu.Lock()
-	a.me = r.User
+	a.me, a.status = r.User, r.Settings.Status
 	a.users = map[string]dcUser{r.User.ID: r.User}
 	for _, u := range r.Users {
 		a.users[u.ID] = u
@@ -289,6 +300,8 @@ func (a *dcAccount) ready(ctx context.Context, raw json.RawMessage) {
 	a.syncPrivates(ctx, nil)
 	a.emitVoice(true)
 	a.emit("connected", map[string]any{"name": r.User.name()})
+	a.presences(r.Presences)
+	a.resumePresence(ctx)
 	// A new gateway session drops any voice connection of the old one.
 	a.mu.Lock()
 	call := a.call
@@ -624,6 +637,7 @@ func (a *dcAccount) convertMessage(m *dcMessage) (dcMessageOut, []string, bool) 
 	out.Kind = "text"
 	out.Text, d.Refs = a.render(m)
 	a.guilds[m.GuildID].saw(m, out.SenderName)
+	a.remember(m.Author)
 	switch m.Type {
 	case 0, 19, 20, 23:
 	case 7:
@@ -804,6 +818,8 @@ func (a *dcAccount) dispatch(ctx context.Context, event string, raw json.RawMess
 		a.voiceStateUpdate(raw)
 	case "VOICE_SERVER_UPDATE":
 		a.voiceServerUpdate(raw)
+	case "READY_SUPPLEMENTAL", "PRESENCE_UPDATE", "TYPING_START":
+		a.presenceEvent(event, raw)
 	case "MESSAGE_CREATE":
 		var m dcMessage
 		if json.Unmarshal(raw, &m) != nil {
