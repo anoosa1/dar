@@ -71,6 +71,14 @@ impl ChatRuntime {
                 )
                 .await?;
             out.insert("account".into(), account["id"].clone());
+            // A thread that is not one of Dar's chats yet is named by its ID at Discord.
+            let thread = text("chat");
+            if !thread.is_empty() {
+                if thread.len() > 20 || !thread.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(AppError::invalid());
+                }
+                out.insert("chat".into(), json!(thread));
+            }
         } else {
             let chat = self
                 .call(

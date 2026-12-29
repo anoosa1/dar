@@ -41,6 +41,7 @@ mod chat_live_browser;
 mod chat_more;
 mod chat_more_browser;
 mod chat_places;
+mod chat_places_browser;
 mod claude;
 mod codex;
 mod contacts_layout_browser;
@@ -131,6 +132,7 @@ pub const SUITES: &[Suite] = &[
     chat_live_browser::SUITE,
     chat_more_browser::SUITE,
     chat_places::SUITE,
+    chat_places_browser::SUITE,
     production_proxy::SUITE,
     pim_browser::SUITE,
     agent::SUITE,

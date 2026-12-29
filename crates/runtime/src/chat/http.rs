@@ -288,6 +288,7 @@ async fn dispatch(
                 "accountId",
                 "threadId",
                 "action",
+                "chat",
                 "server",
                 "user",
                 "message",

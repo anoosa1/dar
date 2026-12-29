@@ -300,6 +300,8 @@ type sendParams struct {
 	QuotedID     string `json:"quotedId"`
 	QuotedSender string `json:"quotedSender"`
 	QuotedText   string `json:"quotedText"`
+	// QuotedChat is set for an answer to a status update, which goes to the person alone.
+	QuotedChat string `json:"quotedChat"`
 	// WhatsApp has one file per message, with the text as its caption.
 	Files []outFile `json:"files"`
 	// Kind is poll, location or contact for those; Details has what they consist of.
@@ -328,6 +330,9 @@ func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
 		if p.QuotedSender != "" {
 			ci.Participant = proto.String(p.QuotedSender)
 		}
+		if p.QuotedChat != "" {
+			ci.RemoteJID = proto.String(p.QuotedChat)
+		}
 	}
 	if len(mentioned) > 0 || p.Details.Forwarded > 0 {
 		if ci == nil {
@@ -354,6 +359,9 @@ func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if chat == types.StatusBroadcastJID {
+		msg = asStatus(msg)
+	}
 	extra := whatsmeow.SendRequestExtra{}
 	if p.ID != "" {
 		extra.ID = p.ID
@@ -368,6 +376,19 @@ func (b *bridge) send(ctx context.Context, raw json.RawMessage) (any, error) {
 		a.ingest(ctx, map[string]any{"kind": "changes", "messages": []chatMessage{sent.change(resp.ID, details{Expires: expires})}})
 	}
 	return map[string]any{"id": resp.ID, "at": resp.Timestamp.UnixMilli()}, nil
+}
+
+// asStatus gives a written status update the colors its viewers see it in: white on green.
+func asStatus(msg *waE2E.Message) *waE2E.Message {
+	text := msg.GetExtendedTextMessage()
+	if msg.Conversation != nil {
+		text = &waE2E.ExtendedTextMessage{Text: msg.Conversation}
+	}
+	if text == nil {
+		return msg
+	}
+	text.BackgroundArgb, text.TextArgb = proto.Uint32(0xff128c7e), proto.Uint32(0xffffffff)
+	return &waE2E.Message{ExtendedTextMessage: text}
 }
 
 type readParams struct {

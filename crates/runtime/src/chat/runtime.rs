@@ -532,6 +532,9 @@ impl ChatRuntime {
                 "quotedText".to_owned(),
                 quoted.get("text").cloned().unwrap_or(json!("")),
             );
+            if quoted.get("status") == Some(&json!(true)) && !chat.starts_with("status@") {
+                send_params.insert("quotedChat".to_owned(), json!("status@broadcast"));
+            }
         }
 
         send_params.insert("kind".to_owned(), target["message"]["kind"].clone());

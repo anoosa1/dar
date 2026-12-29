@@ -284,7 +284,8 @@ impl BridgeState {
                 "serverId": "950",
                 "complete": true,
                 "chats": [
-                    { "id": "951", "kind": "channel", "name": "welcome", "serverId": "950", "section": "", "order": "000000/0/000000/951", "unread": 0, "mentions": 0, "mutedUntil": 0, "at": dc_at }
+                    { "id": "951", "kind": "channel", "name": "welcome", "serverId": "950", "section": "", "order": "000000/0/000000/951", "unread": 0, "mentions": 0, "mutedUntil": 0, "at": dc_at },
+                    { "id": "952", "kind": "forum", "name": "help", "serverId": "950", "section": "", "order": "000000/0/000001/952", "topic": "Ask here", "unread": 0, "mentions": 0, "mutedUntil": 0, "at": dc_at }
                 ]
             }),
         )

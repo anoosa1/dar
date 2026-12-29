@@ -112,6 +112,13 @@ impl ChatRuntime {
         if files.len() > FILES_PER_MESSAGE {
             return Err(invalid("Send up to 10 files at a time."));
         }
+        let private = match &quoted_id {
+            Some(id) if thread_id.ends_with("/status@broadcast") => {
+                Some(self.author_chat(session_id, thread_id, id).await?)
+            }
+            _ => None,
+        };
+        let thread_id = private.as_deref().unwrap_or(thread_id);
         if platform == "discord" && (kind == "location" || kind == "contact") {
             text = in_words(&kind, &text, &details);
             kind.clear();
@@ -162,6 +169,24 @@ impl ChatRuntime {
         } else {
             self.deliver(thread_id, targets.swap_remove(0)).await
         }
+    }
+
+    /// The direct chat with whom a status update is from: answers to it go there.
+    async fn author_chat(&self, session_id: &str, status: &str, id: &str) -> Result<String> {
+        let target = self.target(session_id, status, id).await?;
+        let author = target["sender"].as_str().unwrap_or_default();
+        if target["fromMe"] == true {
+            return Err(invalid("This status update is yours."));
+        }
+        let Some(phone) = author.strip_suffix("@s.whatsapp.net") else {
+            // Someone whose number WhatsApp hides: only a chat that is there already.
+            let wish = json!({ "accountId": target["accountId"], "chat": author });
+            let chat = self.call(session_id, "find", wish).await?;
+            return Ok(super::value_to_string(chat.get("id")));
+        };
+        let wish = json!({ "accountId": target["accountId"], "phone": phone });
+        let chat = self.call(session_id, "openDirect", wish).await?;
+        Ok(super::value_to_string(chat.get("id")))
     }
 
     async fn target(&self, session_id: &str, thread_id: &str, message_id: &str) -> Result<Value> {

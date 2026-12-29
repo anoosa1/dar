@@ -36,6 +36,10 @@ pub(super) enum Act {
     React(String, bool),
     /// Choose any emoji to react with.
     ReactMore,
+    /// Shows who a person on Discord is.
+    Profile(String),
+    /// Begins a thread below the message.
+    Thread,
     Forward,
     Star(bool),
     /// For how many seconds; none takes the pin away.
@@ -57,6 +61,8 @@ pub(super) fn Bubble(
     tail: bool,
     show_name: bool,
     can_change: bool,
+    /// Messages here can have a thread.
+    threads: bool,
     platform: String,
     prefs: Signal<ChatPrefs>,
     found_id: RwSignal<String>,
@@ -164,6 +170,11 @@ pub(super) fn Bubble(
                 );
                 actions.push(MenuAction::new("React", "star").items(react_items));
                 actions.push(MenuAction::new("Reply", "reply").run(move || act(Act::Reply)));
+                if threads {
+                    actions.push(
+                        MenuAction::new("New thread\u{2026}", "chat").run(move || act(Act::Thread)),
+                    );
+                }
             }
             if passable {
                 actions.push(
@@ -497,7 +508,12 @@ pub(super) fn Bubble(
                 <div class=if photo { "chat-bubble has-photo" } else { "chat-bubble" }>
                     {show_name.then(|| view! {
                         <span class=format!("chat-sender {}", avatar_hue(&m.sender))>
-                            {who.clone()}
+                            {if discord {
+                                let (person, name) = (m.sender.clone(), who.clone());
+                                view! { <button type="button" class="chat-sender-name" title="Profile" on:click=move |_| act(Act::Profile(person.clone()))>{name}</button> }.into_any()
+                            } else {
+                                who.clone().into_any()
+                            }}
                             {discord.then(|| view! {
                                 <time class="chat-sender-time" datetime=at_iso.clone()>{time_text.clone()}</time>
                             })}

@@ -15,6 +15,7 @@ use super::model::{
     ChatThread, narrow, now, phone_of, platform_name, qr_matrix, qr_path, search_params,
     window_clipboard_write,
 };
+use super::places::{Place, Places};
 use super::presence::Face;
 use crate::api::{self, BrowserSession, Req, format_bytes};
 use crate::files::picker::{FolderPicker, Selection};
@@ -742,8 +743,11 @@ pub fn NewChatPane(
         )
     };
     let name = account.name.clone();
+    let places = expect_context::<Places>();
+    let account = StoredValue::new(account);
     view! {
         <EditorPane title="New chat" on_close=on_close>
+            <button type="button" class="chat-manage-row" on:click=move |_| places.open.run(Place::NewGroup(account.get_value()))><Icon name="contacts"/>"New group, or join one"</button>
             <form class="chat-link" on:submit=move |event: web_sys::SubmitEvent| {
                 event.prevent_default();
                 let n = number.get_untracked();
@@ -850,8 +854,11 @@ pub fn NewMessagePane(
         )
     };
     let name = account.name.clone();
+    let places = expect_context::<Places>();
+    let account = StoredValue::new(account);
     view! {
         <EditorPane title="New message" on_close=on_close>
+            <button type="button" class="chat-manage-row" on:click=move |_| places.open.run(Place::People(account.get_value()))><Icon name="user"/>"Add a friend, and requests"</button>
             <form class="chat-link" on:submit=move |event: web_sys::SubmitEvent| {
                 event.prevent_default();
                 if let Some(only) = shown.with_untracked(|s| (s.len() == 1).then(|| s[0].id.clone())) {

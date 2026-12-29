@@ -136,13 +136,32 @@ pub async fn groups_servers_and_people(t: &Ctx) -> Result<()> {
     manage(json!({ "threadId": direct, "action": "disappearing", "seconds": 604_800 })).await?;
     assert_eq!(last(&control, "manage")["seconds"], json!(604_800));
 
+    // An answer to a status update goes to the person who shared it, and to nobody else.
+    let answer = json!({ "threadId": status, "text": "Nice", "quotedId": "STATUS1" });
+    let answer = post(&session, "/send", answer).await?;
+    let sent = last(&control, "send");
+    assert_eq!(
+        (&sent["chat"], &sent["quotedChat"]),
+        (&json!(sara), &json!("status@broadcast"))
+    );
+    let id = answer["messageId"].as_str().unwrap_or_default().to_owned();
+    let page = format!("/messages?threadId={}", encode(&direct));
+    let page = get(&session, &page).await?;
+    let list = page["messages"].as_array().cloned().unwrap_or_default();
+    let there = list.iter().find(|m| m["messageId"] == json!(id));
+    assert_eq!(there.map(|m| &m["quotedText"]), Some(&json!("STATUS1")));
+    let shared = json!({ "threadId": status, "text": "At home" });
+    post(&session, "/send", shared).await?;
+    let sent = last(&control, "send");
+    assert_eq!(sent["chat"], json!("status@broadcast"));
+    assert!(sent["quotedChat"].is_null());
+
     // Discord: a thread becomes a chat below its channel; the rest is only read.
     let discord = link(&session, &control, "discord").await?;
     let general = format!("{discord}/911");
     let posts = format!("/look?threadId={}&what=posts", encode(&general));
     let posts = get(&session, &posts).await?;
-    let open =
-        json!({ "accountId": discord, "action": "openThread", "server": "900", "name": "x" });
+    let open = json!({ "accountId": discord, "action": "openThread", "chat": "940" });
     assert_eq!(posts["items"][0]["name"], json!("Lunch"));
     let thread = manage(open).await?;
     assert_eq!(

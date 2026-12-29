@@ -2115,13 +2115,16 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             let quoted = match p.get("quotedId") {
                 None => None,
                 Some(v) if v.as_str() == Some("") => None,
-                v => Some(
-                    ctx.db
-                        .chat_messages()
-                        .id()
-                        .find(format!("{}/{}", t.id, message_id(v)?))
-                        .ok_or_else(|| "notFound".to_owned())?,
-                ),
+                v => {
+                    let id = message_id(v)?;
+                    let find =
+                        |thread: &str| ctx.db.chat_messages().id().find(format!("{thread}/{id}"));
+                    // An answer to someone's status update goes to them alone.
+                    let status =
+                        || find(&format!("{}/{STATUS}", a.id)).filter(|m| m.sender == t.jid);
+                    let found = find(&t.id).or_else(status);
+                    Some(found.ok_or_else(|| "notFound".to_owned())?)
+                }
             };
             if ctx
                 .db
@@ -2210,7 +2213,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 ..a.clone()
             });
             changed(ctx, user_id);
-            let quoted = quoted.map(|q| json!({ "id": q.message_id, "sender": if q.from_me { a.jid.clone() } else { q.sender.clone() }, "text": q.text })).unwrap_or(Value::Null);
+            let quoted = quoted.map(|q| json!({ "id": q.message_id, "sender": if q.from_me { a.jid.clone() } else { q.sender.clone() }, "text": q.text, "status": q.id.starts_with(&format!("{}/{STATUS}/", a.id)) })).unwrap_or(Value::Null);
             Ok(
                 json!({ "accountId": a.id, "platform": a.platform, "chat": t.jid, "message": expose_message(ctx, &created, Vec::new()), "details": details::to_send(&created.details), "files": files_to_send(&files_of(ctx, &created.id)), "quoted": quoted }),
             )
@@ -2623,7 +2626,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                     .find(format!("{}/{}", a.id, t.server_id))
             };
             Ok(
-                json!({ "thread": expose_thread(&t, Some(&ContactNames::new(ctx, user_id, &a.jid))), "account": { "id": a.id, "name": a.name, "state": a.state, "platform": a.platform },
+                json!({ "thread": expose_thread(&t, Some(&ContactNames::new(ctx, user_id, &a.jid))), "account": { "id": a.id, "jid": a.jid, "name": a.name, "state": a.state, "platform": a.platform },
                 "server": server.map(|s| json!({ "name": s.name })), "media": media, "messages": messages, "complete": scanned <= 20000 }),
             )
         }

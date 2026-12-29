@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use super::group::{GroupManage, GroupMembers, PersonManage, ServerMembers};
+use super::places::{Change, Place, Places};
 use super::{
-    BASE, ChatAvatar, ChatFile, ChatInfo, ChatSetting, ChatThread, Face, LightboxItem, local_name,
-    media_url, mute_menu_items, muted, phone_of, platform_name, search_params,
+    BASE, ChatAvatar, ChatFile, ChatInfo, ChatSetting, ChatThread, Face, LightboxItem,
+    channel_icon, local_name, media_url, mute_menu_items, muted, phone_of, platform_name,
+    search_params,
 };
 use crate::api::{self, BrowserSession, format_bytes};
 use crate::dates::local_date_time;
@@ -28,7 +31,8 @@ pub fn ChatInfoSheet(
     on_add_contact: Callback<ChatThread>,
     on_lightbox: Callback<LightboxItem>,
 ) -> impl IntoView {
-    let _ = session;
+    let csrf = StoredValue::new(session.csrf_token);
+    let places = expect_context::<Places>();
     let info: RwSignal<Option<ChatInfo>> = RwSignal::new(None);
     let error = RwSignal::new(String::new());
     let tab = RwSignal::new("overview");
@@ -69,6 +73,7 @@ pub fn ChatInfoSheet(
         info.with(|i| match i {
             Some(i) if !i.thread.server_id.is_empty() => "Channel info",
             Some(i) if i.thread.kind == "group" => "Group info",
+            Some(i) if i.thread.kind == "status" => "Status",
             Some(i) if i.account.platform == "discord" => "Chat info",
             Some(_) | None => "Contact info",
         })
@@ -134,7 +139,8 @@ pub fn ChatInfoSheet(
                     let discord = info.account.platform == "discord";
                     let channel = !thread.server_id.is_empty();
                     let platform = info.account.platform.clone();
-                    let has_members = group && !discord;
+                    let status = thread.kind == "status";
+                    let has_members = (group || discord) && thread.kind != "voice";
                     let subtitle = if channel {
                         format!(
                             "{}{}",
@@ -153,6 +159,8 @@ pub fn ChatInfoSheet(
                                 .map(|g| format!(" \u{b7} {} members", g.members.len()))
                                 .unwrap_or_default()
                         )
+                    } else if status {
+                        "What your contacts share for a day".into()
                     } else if discord {
                         "Direct message".into()
                     } else {
@@ -184,7 +192,7 @@ pub fn ChatInfoSheet(
                             {if channel {
                                 view! {
                                     <span class="chat-channel-mark is-large" aria-hidden="true">
-                                        <Icon name=if thread.kind == "voice" { "speaker" } else { "hash" }/>
+                                        <Icon name=channel_icon(&thread.kind)/>
                                     </span>
                                 }.into_any()
                             } else {
@@ -193,7 +201,7 @@ pub fn ChatInfoSheet(
                             <h3>{if channel { format!("#{name}") } else { name.clone() }}</h3>
                             <p>{format!("{subtitle} \u{b7} {}", platform_name(&platform))}</p>
                         </div>
-                        {linked.then(|| view! {
+                        {(linked && !status).then(|| view! {
                             <div class="chat-info-actions">
                                 {if quiet {
                                     view! {
@@ -354,57 +362,28 @@ pub fn ChatInfoSheet(
                                     </div>
                                 }.into_any()
                             }
+                            "members" if discord => {
+                                let thread = thread_sv.get_value();
+                                view! { <div class="chat-info-panel" role="tabpanel"><ServerMembers thread=thread/></div> }.into_any()
+                            }
                             "members" => {
-                                let member_account = info.account.id.clone();
-                                let members_heading = format!(
-                                    "Members{}",
-                                    info.group
-                                        .as_ref()
-                                        .map(|g| format!(" \u{b7} {}", g.members.len()))
-                                        .unwrap_or_default()
-                                );
                                 view! {
-                                    <div class="chat-info-panel" role="tabpanel">
-                                        <h4 class="chat-info-heading">{members_heading}</h4>
-                                        {(!info.group_error.is_empty()).then(|| view! {
-                                            <p class="chat-hint">{info.group_error.clone()}</p>
-                                        })}
-                                        {info.group.clone().map(|g| view! {
-                                            <ul class="chat-info-members">
-                                                {g.members.into_iter().map(|member| {
-                                                    let shown = if !member.name.is_empty() {
-                                                        member.name.clone()
-                                                    } else {
-                                                        Some(phone_of(&member.jid))
-                                                            .filter(|p| !p.is_empty())
-                                                            .unwrap_or_else(|| "Unknown".into())
-                                                    };
-                                                    let avatar_name = if member.name.is_empty() {
-                                                        member.jid.clone()
-                                                    } else {
-                                                        member.name.clone()
-                                                    };
-                                                    view! {
-                                                        <li>
-                                                            <ChatAvatar name=avatar_name group=false size="is-tiny" face=Face::person(&member_account, &member.jid)/>
-                                                            <span class="chat-member-name">{shown}</span>
-                                                            {member.admin.then(|| view! { <small>"Admin"</small> })}
-                                                        </li>
-                                                    }
-                                                }).collect_view()}
-                                            </ul>
-                                        })}
-                                    </div>
+                                    <div class="chat-info-panel" role="tabpanel"><GroupMembers info=info.clone()/></div>
                                 }.into_any()
                             }
                             _ => {
                                 let phone = phone_of(&thread.jid);
+                                let rules = info.group.clone().filter(|_| linked && group && !discord);
+                                let person = linked && !group && !discord && !status;
+                                let leaves = thread.kind == "thread";
+                                let to_server = thread.clone();
+                                let below = thread.id.clone();
                                 view! {
                                     <div class="chat-info-panel" role="tabpanel">
                                         {(!topic.is_empty()).then(|| view! {
                                             <p class="chat-info-topic">{topic.clone()}</p>
                                         })}
-                                        {(!group && !discord).then(|| view! {
+                                        {(!group && !discord && !status).then(|| view! {
                                             <div class="chat-contact">
                                                 {match thread.contact.clone() {
                                                     Some(contact) => {
@@ -466,6 +445,25 @@ pub fn ChatInfoSheet(
                                                 </div>
                                             })}
                                         </dl>
+                                        {rules.map(|g| view! { <GroupManage thread=thread.clone() group=g csrf=csrf/> })}
+                                        {person.then(|| view! { <PersonManage thread=thread.clone()/> })}
+                                        {(channel && linked).then(|| view! {
+                                            <div class="chat-manage">
+                                                <button type="button" class="chat-manage-row" on:click=move |_| places.open.run(Place::Server(to_server.clone()))>
+                                                    <Icon name="settings"/>"Server notifications and search"
+                                                </button>
+                                                {leaves.then(|| view! {
+                                                    <button type="button" class="chat-manage-row" on:click=move |_| places.change.run(Change {
+                                                        body: serde_json::json!({ "threadId": below, "action": "leaveThread" }),
+                                                        done: "You no longer follow this thread".into(),
+                                                        closes: true,
+                                                        ..Change::default()
+                                                    })>
+                                                        <Icon name="close"/>"Stop following"
+                                                    </button>
+                                                })}
+                                            </div>
+                                        })}
                                     </div>
                                 }.into_any()
                             }

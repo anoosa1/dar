@@ -1215,3 +1215,200 @@
     outline: 2px solid Highlight;
   }
 }
+
+/* Groups, servers and people. */
+.chat-manage {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-manage-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 12px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-manage-row:hover {
+  background: var(--hover);
+}
+
+.chat-manage-row:focus-visible,
+.chat-member:focus-visible,
+.chat-chosen-person:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.chat-manage-row.danger,
+.chat-link .text-button.danger {
+  color: var(--danger);
+}
+
+.chat-manage-row .icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.chat-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
+.chat-setting.ui-switch {
+  padding: 4px 10px;
+  background: none;
+}
+
+.chat-setting .ui-select {
+  width: 140px;
+}
+
+.chat-manage-edit,
+.chat-manage-edit label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.chat-manage-edit {
+  gap: 12px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.chat-invite {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--hover);
+}
+
+.chat-invite code {
+  flex: 1 1 100%;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  user-select: all;
+}
+
+.chat-info-members .ui-menu-trigger {
+  padding: 6px;
+}
+
+.chat-member {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 38px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-member:hover {
+  background: var(--hover);
+}
+
+.chat-chosen {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-chosen-person {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--tonal);
+  color: var(--on-tonal);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.chat-chosen-person .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.chat-link .chat-pick[aria-pressed=true] {
+  background: var(--tonal);
+  color: var(--on-tonal);
+}
+
+.chat-pick > .icon:last-child {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-left: auto;
+}
+
+.chat-join {
+  margin-top: 20px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+}
+
+.chat-post {
+  align-items: flex-start;
+}
+
+.chat-post.is-static {
+  cursor: default;
+}
+
+.chat-post-text {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.chat-forum {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px var(--pane-padding);
+}
+
+.chat-forum .chat-picks {
+  max-height: none;
+}
+
+.chat-posts > .secondary-button {
+  align-self: flex-start;
+}

@@ -599,3 +599,7 @@
     outline: 2px solid Highlight;
   }
 }
+
+.chat-sidebar .nav-item.chat-channel.is-thread {
+  padding-left: 44px;
+}

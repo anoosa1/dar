@@ -1969,3 +1969,21 @@ button.chat-quote:focus-visible {
     outline: 2px solid Highlight;
   }
 }
+
+.chat-sender-name {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.chat-sender-name:hover {
+  text-decoration: underline;
+}
+
+.chat-sender-name:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

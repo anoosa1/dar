@@ -19,11 +19,12 @@ use super::marked::MarkedPane;
 use super::model::{
     BASE, ChatAccount, ChatDraft, ChatFile, ChatOverview, ChatPrefs, ChatServer, ChatSetting,
     ChatThread, ChatThreadPage, ChatView, Confirm, ConfirmAction, LightboxItem, QuickFilter,
-    RunFuture, account_of, message_of, search_params,
+    RunFuture, STATUS, account_of, message_of, search_params,
 };
 use super::panes::{
     AddContactPane, LinkPane, NewChatPane, NewMessagePane, RenamePane, SaveMediaPane,
 };
+use super::places::{Change, ForumView, Place, PlacePane, Places, left_out, manage};
 use super::presence::Presence;
 use super::settings::ChatSettings;
 use super::sidebar::ChatSidebar;
@@ -71,6 +72,8 @@ enum Pane {
         file: ChatFile,
     },
     AddContact(ChatThread),
+    /// Groups, servers and people.
+    Place(Place),
     /// The pinned messages of a chat, or an account's starred ones.
     Marked {
         pinned: bool,
@@ -466,6 +469,66 @@ impl Chat {
         });
     }
 
+    /// Changes something at WhatsApp or Discord, after a question if there is one.
+    fn change(self, wish: Change) {
+        let Change {
+            body,
+            done,
+            ask,
+            closes,
+        } = wish;
+        let run = move || -> RunFuture {
+            let (body, done, csrf) = (body.clone(), done.clone(), self.csrf());
+            Box::pin(async move {
+                let result = manage(&csrf, body).await?;
+                self.notice.try_set(if result.left.is_empty() {
+                    done
+                } else {
+                    left_out(&result.left)
+                });
+                if closes {
+                    self.selected.try_set(String::new());
+                    self.epoch.try_update(|n| *n += 1);
+                }
+                self.open_epoch.try_update(|n| *n += 1);
+                Ok(())
+            })
+        };
+        if let Some((title, text, action)) = ask {
+            self.confirm.set(Some(Confirm {
+                title,
+                text,
+                action,
+                run: Arc::new(run),
+            }));
+        } else {
+            spawn_local(async move {
+                if let Err(why) = run().await {
+                    self.notice.try_set(why);
+                    // Switches go back to how it is.
+                    self.open_epoch.try_update(|n| *n += 1);
+                }
+            });
+        }
+    }
+
+    fn open_status(self) {
+        let body = json!({ "accountId": self.account_id_now(), "action": "openStatus" });
+        let csrf = self.csrf();
+        spawn_local(async move {
+            match manage(&csrf, body).await {
+                Ok(done) => {
+                    if let Some(thread) = done.thread {
+                        self.open_thread(thread.id, None);
+                    }
+                }
+                Err(why) => {
+                    self.notice.try_set(why);
+                }
+            }
+        });
+    }
+
     fn account_actions(self, a: ChatAccount) -> Vec<MenuAction> {
         let discord = a.platform == "discord";
         let mut actions = vec![{
@@ -480,6 +543,27 @@ impl Chat {
                 id: id.clone(),
             }))
         }));
+        if a.state == "connected" {
+            if !discord {
+                let here = a.clone();
+                actions.push(
+                    MenuAction::new("New group\u{2026}", "contacts").run(move || {
+                        self.pane
+                            .set(Some(Pane::Place(Place::NewGroup(here.clone()))))
+                    }),
+                );
+            }
+            let here = a.clone();
+            let label = if discord {
+                "Friend requests"
+            } else {
+                "Blocked people"
+            };
+            actions.push(MenuAction::new(label, "user").run(move || {
+                self.pane
+                    .set(Some(Pane::Place(Place::People(here.clone()))))
+            }));
+        }
         if a.state == "loggedOut" || a.state == "failed" {
             let (id, platform) = (a.id.clone(), a.platform.clone());
             actions.push(MenuAction::new("Link again", "link").run(move || {
@@ -656,6 +740,11 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
 
     let presence = Presence::connect(chat.selected.into(), prefs.into());
     provide_context(presence);
+    provide_context(Places {
+        open: Callback::new(move |place| chat.pane.set(Some(Pane::Place(place)))),
+        change: Callback::new(move |wish| chat.change(wish)),
+        refresh: Callback::new(move |()| chat.open_epoch.update(|n| *n += 1)),
+    });
 
     let discord =
         Memo::new(move |_| account.with(|a| a.as_ref().is_some_and(|a| a.platform == "discord")));
@@ -1238,6 +1327,8 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
     let is_voice = Memo::new(move |_| {
         discord.get() && current.with(|c| c.as_ref().is_some_and(|c| c.kind == "voice"))
     });
+    let is_forum =
+        Memo::new(move |_| current.with(|c| c.as_ref().is_some_and(|c| c.kind == "forum")));
     let channel_selected = Memo::new(move |_| channel.with(Option::is_some));
     let adding_account = Memo::new(move |_| matches!(chat.pane.get(), Some(Pane::Link { .. })));
     let session_sv = StoredValue::new(session.clone());
@@ -1275,9 +1366,20 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                     on_choose_account=Callback::new(move |id| chat.choose_account(id))
                     on_link=Callback::new(move |(acc, plat)| link_pane(acc, plat))
                     on_choose_view=Callback::new(move |v| {
+                        if chat.selected.with_untracked(|s| s.ends_with(STATUS)) {
+                            chat.selected.set(String::new());
+                        }
                         chat.view.set(v);
                         chat.quick_filter.set(QuickFilter::All);
                         chat.navigation.set(false);
+                    })
+                    on_status=Callback::new(move |_| {
+                        let there = format!("{}{STATUS}", chat.account_id_now());
+                        if account.with_untracked(|a| a.as_ref().is_some_and(|a| a.status.as_ref().is_some_and(|s| s.at > 0.0))) {
+                            chat.open_thread(there, None);
+                        } else {
+                            chat.open_status();
+                        }
                     })
                     on_direct_messages=Callback::new(move |_| {
                         chat.view.set(ChatView::Chats);
@@ -1392,9 +1494,35 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                 }
 
                 {
+                    let forum = Memo::new(move |_| {
+                        let selected = chat.selected.get();
+                        (!selected.is_empty() && is_forum.get()).then_some(selected)
+                    });
+                    move || {
+                        let _selected = forum.get()?;
+                        let thread = current.get_untracked()?;
+                        let label = thread.name.clone();
+                        Some(view! {
+                            <aside class="pim-details chat-details" aria-label=label>
+                                <ForumView
+                                    thread=thread
+                                    session=session_sv.get_value()
+                                    on_opened=Callback::new(move |thread: ChatThread| {
+                                        chat.epoch.update(|n| *n += 1);
+                                        chat.open_thread(thread.id, None);
+                                    })
+                                    on_info=Callback::new(move |_| info.update(|i| *i = !*i))
+                                    on_close=Callback::new(move |_| chat.close_thread())
+                                />
+                            </aside>
+                        })
+                    }
+                }
+
+                {
                     let conv_selected = Memo::new(move |_| {
                         let selected = chat.selected.get();
-                        (!selected.is_empty() && !is_voice.get() && has_account.get()).then_some(selected)
+                        (!selected.is_empty() && !is_voice.get() && !is_forum.get() && has_account.get()).then_some(selected)
                     });
                     move || {
                         let selected = conv_selected.get()?;
@@ -1410,7 +1538,12 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                         Some(view! {
                             <aside
                                 class="pim-details chat-details"
-                                aria-label=move || current.with(|c| c.as_ref().map(|c| c.name.clone())).unwrap_or_else(|| "Conversation".into())
+                                aria-label=move || current.with(|c| match c {
+                                    Some(c) if !c.id.ends_with(STATUS) => c.name.clone(),
+                                    // This chat is in no list.
+                                    _ if chat.selected.with(|s| s.ends_with(STATUS)) => "Status".into(),
+                                    _ => "Conversation".into(),
+                                })
                             >
                                 <Conversation
                                     thread_id=selected
@@ -1552,6 +1685,24 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
                                 chat.reload();
                                 chat.notice.set(format!("{name} added to Contacts"));
                             })
+                        />
+                    }.into_any(),
+                    Pane::Place(place) => view! {
+                        <PlacePane
+                            place=place
+                            session=session
+                            on_close=close
+                            on_opened=Callback::new(move |thread: ChatThread| {
+                                chat.pane.set(None);
+                                chat.epoch.update(|n| *n += 1);
+                                chat.open_thread(thread.id, None);
+                            })
+                            on_go=Callback::new(move |(thread, message): (String, String)| {
+                                chat.pane.set(None);
+                                jump.set(Some((thread.clone(), message)));
+                                chat.open_thread(thread, None);
+                            })
+                            on_notice=Callback::new(move |text: String| chat.notice.set(text))
                         />
                     }.into_any(),
                     Pane::Marked { pinned, id } => view! {

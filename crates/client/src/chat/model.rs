@@ -21,6 +21,9 @@ use crate::ui::{Dialog, MenuAction, window};
 
 pub const BASE: &str = "/api/v1/chat";
 
+/// How the ID of the chat with status updates ends.
+pub const STATUS: &str = "/status@broadcast";
+
 pub const CHAT_LIMITS_ACCOUNTS: usize = 10;
 pub const CHAT_LIMITS_NAME: usize = 64;
 pub const CHAT_LIMITS_TEXT: usize = 65536;
@@ -240,6 +243,13 @@ pub struct ChatFile {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct ChatStatus {
+    pub unread: u32,
+    pub at: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ChatCounts {
     pub chats: u32,
     pub unread: u32,
@@ -274,6 +284,8 @@ pub struct ChatAccount {
     pub importing: bool,
     pub unread: u32,
     pub counts: ChatCounts,
+    /// What contacts on WhatsApp share for a day.
+    pub status: Option<ChatStatus>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -611,6 +623,7 @@ pub struct ChatLinkState {
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatInfoAccount {
     pub id: String,
+    pub jid: String,
     pub name: String,
     pub state: String,
     pub platform: String,
@@ -650,6 +663,14 @@ pub struct ChatInfoGroup {
     pub topic: String,
     pub members: Vec<ChatMember>,
     pub created: f64,
+    /// The account is one of the admins.
+    pub admin: bool,
+    /// Only admins write.
+    pub announce: bool,
+    /// Only admins change the name and description.
+    pub locked: bool,
+    /// How many seconds messages stay; 0 is always.
+    pub disappearing: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -692,6 +713,16 @@ pub fn platform_name(platform: &str) -> &'static str {
         "Discord"
     } else {
         "WhatsApp"
+    }
+}
+
+/// The icon of a server's channel by its kind.
+pub fn channel_icon(kind: &str) -> &'static str {
+    match kind {
+        "voice" => "speaker",
+        "thread" => "reply",
+        "forum" => "chat",
+        _ => "hash",
     }
 }
 

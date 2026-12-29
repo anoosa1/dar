@@ -10,7 +10,7 @@ use wasm_bindgen::JsCast;
 
 use super::model::{
     ChatAccount, ChatServer, ChatThread, ChatView, ChatVoiceCall, ChatVoiceServers, FacePicture,
-    account_of, initials, phone_of, platform_name, quiet_until, state_text,
+    STATUS, account_of, channel_icon, initials, phone_of, platform_name, quiet_until, state_text,
 };
 use super::presence::Face;
 use super::voice::VoiceMembers;
@@ -140,6 +140,8 @@ pub fn ChatSidebar(
     on_choose_account: Callback<String>,
     on_link: Callback<(Option<String>, Option<String>)>,
     on_choose_view: Callback<ChatView>,
+    /// Opens what contacts on WhatsApp share for a day.
+    on_status: Callback<()>,
     on_direct_messages: Callback<()>,
     on_open_channel: Callback<(ChatThread, web_sys::HtmlElement)>,
     on_settings: Callback<()>,
@@ -155,6 +157,8 @@ pub fn ChatSidebar(
             }
         });
     };
+
+    let on_status_page = move || selected.with(|s| s.ends_with(STATUS));
 
     view! {
         <aside
@@ -225,12 +229,13 @@ pub fn ChatSidebar(
                 {move || (!discord.get()).then(|| account.get()).flatten().map(|a| view! {
                     <nav aria-label="Chat views">
                         {ChatView::ALL.into_iter().map(|v| {
+                            let is_active = move || view.get() == v && !on_status_page();
                             let count = a.counts.for_view(v);
                             view! {
                                 <button
                                     type="button"
-                                    class=move || if view.get() == v { "nav-item chat-view active" } else { "nav-item chat-view" }
-                                    aria-current=move || (view.get() == v).then_some("page")
+                                    class=move || if is_active() { "nav-item chat-view active" } else { "nav-item chat-view" }
+                                    aria-current=move || is_active().then_some("page")
                                     on:click=move |_| {
                                         navigation.set(false);
                                         on_choose_view.try_run(v);
@@ -242,6 +247,19 @@ pub fn ChatSidebar(
                                 </button>
                             }
                         }).collect_view()}
+                        <button
+                            type="button"
+                            class=move || if on_status_page() { "nav-item chat-view active" } else { "nav-item chat-view" }
+                            aria-current=move || on_status_page().then_some("page")
+                            on:click=move |_| {
+                                navigation.set(false);
+                                on_status.try_run(());
+                            }
+                        >
+                            <Icon name="clock"/>
+                            <span class="chat-row-title">"Status"</span>
+                            {a.status.as_ref().filter(|s| s.unread > 0).map(|s| view! { <span class="chat-count">{s.unread}</span> })}
+                        </button>
                     </nav>
                 })}
             </div>
@@ -398,6 +416,14 @@ fn channel_row(
 ) -> impl IntoView {
     let cid = c.id.clone();
     let is_voice = c.kind == "voice";
+    let icon = channel_icon(&c.kind);
+    let class_of_kind = if c.kind == "thread" { " is-thread" } else { "" };
+    let word = match c.kind.as_str() {
+        "voice" => "Voice channel",
+        "thread" => "Thread",
+        "forum" => "Forum",
+        _ => "Channel",
+    };
     let muted = quiet_until(c.muted_until);
     let jid = c.jid.clone();
     let sid = server_id;
@@ -427,8 +453,7 @@ fn channel_row(
         move || {
             let count = members.with(Vec::len);
             format!(
-                "{} {name}{}{}{}",
-                if is_voice { "Voice channel" } else { "Channel" },
+                "{word} {name}{}{}{}",
                 if live.get() {
                     ", you are in this call".to_owned()
                 } else if count > 0 {
@@ -453,7 +478,7 @@ fn channel_row(
             <button
                 type="button"
                 class=move || format!(
-                    "nav-item chat-channel{}{}{}{}",
+                    "nav-item chat-channel{class_of_kind}{}{}{}{}",
                     if current.get() { " active" } else { "" },
                     if unread { " is-unread" } else { "" },
                     if muted { " is-muted" } else { "" },
@@ -467,7 +492,7 @@ fn channel_row(
                     }
                 }
             >
-                <Icon name=if is_voice { "speaker" } else { "hash" }/>
+                <Icon name=icon/>
                 <span class="chat-row-title">{name}</span>
                 {(mentions > 0).then(|| view! { <span class="chat-mentions">{mentions}</span> })}
                 {muted.then(|| view! { <Icon name="bellOff" class="chat-channel-muted"/> })}

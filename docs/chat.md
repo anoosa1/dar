@@ -123,6 +123,28 @@ data is kept and every account disconnects.
   archived chats, chats in front of you, messages read elsewhere or older than twelve hours, and in
   servers only when someone mentions you. They need a secure (https) address.
 
+## Groups, servers and people
+
+Reading goes through `GET /api/v1/chat/look?what=`, changes through `POST /api/v1/chat/manage` with an
+`action` (`runtime/src/chat/places.rs`; in the bridge `groups.go` and `discord_places.go`). Apps on a PC
+use the same two.
+
+- **WhatsApp groups:** New chat makes one or joins with an invite link. Chat info renames it, changes
+  its description, shows and renews the invite link, adds and removes members and makes admins, and
+  says who may write and who may edit it; what only admins can do is shown to admins alone. Leave
+  group keeps the chat here.
+- **Disappearing messages** are set per chat (off, a day, a week, 90 days). Dar deletes such a message
+  when its time is over, also from copies on PCs.
+- **Status:** what contacts share for a day is one chat of its own, outside the lists, the counts and
+  the notifications. A reply goes to the person alone. A text or a photo can be shared from there.
+- **Blocking:** in a person's chat info; the list of blocked people is in Chat settings.
+- **Discord threads and forums:** threads you follow are chats below their channel. A message starts
+  one, a forum lists its posts and takes new ones, and following ends from chat info.
+- **Members:** a server's members in chat info with who is online, as many as Discord gives (a
+  hundred of a large server). A member's profile has roles, servers in common, Message and Add a friend.
+- **Friends:** requests in both directions are in New message. **Server settings** has what to hear
+  about, muting, and a search that Discord answers, for what Dar does not have.
+
 ## Apps on a PC
 
 `achat` in the workspace repository, and any other program, may use Chat with an app password that
@@ -222,9 +244,8 @@ Apps never talk to WhatsApp or Discord. Without Dar they can't send, and nothing
   View-once media is not downloaded. Passkey-protected WhatsApp accounts cannot link yet.
 - A chat known first by its LID and later by its phone number may appear twice.
 - A failed message says why. Lottie stickers of Discord show their name.
-- Discord: messages up to 4,000 characters; no threads, forums, stage channels or
-  member lists yet. Voice only in server voice channels, audio only. Behaviour
-  against Discord itself is verified by hand (tests use local fakes).
+- Discord: messages up to 4,000 characters; no stage channels. Voice only in server voice
+  channels, audio only. Behaviour against Discord itself is verified by hand (tests use local fakes).
 
 ## Phases
 
@@ -242,6 +263,7 @@ Apps never talk to WhatsApp or Discord. Without Dar they can't send, and nothing
 8. Done: pictures, online and typing, notifications, loading only what changed.
 9. Done: app passwords for Chat, for apps on a PC.
 10. Done: a [copy on a PC](chat-copy.md) for reading offline.
+11. Done: groups, status, disappearing messages, blocking; threads, forums, members and friends.
 
 Verify with `nix develop -c cargo xtask verify --only chat` (Go tests with local fake
 Discord servers, a fake bridge for the integration and browser tests; never a real

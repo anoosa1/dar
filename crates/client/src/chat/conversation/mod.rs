@@ -34,11 +34,12 @@ use outbox::{Outbox, done, upload, upload_ids};
 use picker::{Picked, Picker};
 use recorder::Recorder;
 
+use super::places::{Place, Places};
 use super::{
     BASE, ChatAccount, ChatAvatar, ChatDetails, ChatDraft, ChatFile, ChatMessage, ChatMessagePage,
     ChatPrefs, ChatSetting, ChatThread, Confirm, ConfirmAction, Face, LightboxItem, Presence,
-    RunFuture, chat_time_key, day_label, message_of, mute_menu_items, muted, narrow, phone_of,
-    platform_name, search_params, window_clipboard_write,
+    RunFuture, channel_icon, chat_time_key, day_label, message_of, mute_menu_items, muted, narrow,
+    phone_of, platform_name, search_params, window_clipboard_write,
 };
 use crate::api::{self, BrowserSession};
 use crate::icons::Icon;
@@ -519,12 +520,26 @@ pub fn Conversation(
             if !n.is_empty() {
                 return n;
             }
+            if t.is_some_and(|t| t.kind == "status") {
+                return "Status".into();
+            }
             let p = phone_of(t.map(|t| t.jid.as_str()).unwrap_or_default());
             if p.is_empty() { "Chat".into() } else { p }
         })
     });
     let has_thread = Memo::new(move |_| thread.with(Option::is_some));
-    let group = Memo::new(move |_| thread.with(|t| t.as_ref().is_some_and(|t| t.kind == "group")));
+    let status =
+        Memo::new(move |_| thread.with(|t| t.as_ref().is_some_and(|t| t.kind == "status")));
+    // Many people write in a group, and share in the status updates.
+    let group = Memo::new(move |_| {
+        thread.with(|t| {
+            t.as_ref()
+                .is_some_and(|t| matches!(t.kind.as_str(), "group" | "status"))
+        })
+    });
+    let threads =
+        Memo::new(move |_| thread.with(|t| t.as_ref().is_some_and(|t| t.kind == "channel")));
+    let places = expect_context::<Places>();
     let discord = Memo::new(move |_| account.with(|a| a.platform == "discord"));
     let channel =
         Memo::new(move |_| thread.with(|t| t.as_ref().is_some_and(|t| !t.server_id.is_empty())));
@@ -674,6 +689,11 @@ pub fn Conversation(
             match post("send", payload).await {
                 Ok(()) => {
                     done(&files);
+                    if status.get_untracked()
+                        && let Some(q) = &quoted
+                    {
+                        on_notice.try_run(format!("Sent to {} alone", q.sender_name));
+                    }
                     load().await;
                 }
                 Err(cause) => {
@@ -820,6 +840,18 @@ pub fn Conversation(
         }
         Act::React(emoji, remove) => react(m, emoji, remove),
         Act::ReactMore => reacting.set(Some(m)),
+        Act::Profile(person) => {
+            let server = thread.with_untracked(|t| t.as_ref().map(|t| t.server_id.clone()));
+            let account = account.with_untracked(|a| a.id.clone());
+            places
+                .open
+                .run(Place::Profile(account, person, server.unwrap_or_default()));
+        }
+        Act::Thread => {
+            places
+                .open
+                .run(Place::NewThread(thread_id.get_value(), m.message_id));
+        }
         Act::Forward => forwarding.set(Some(m)),
         Act::Star(on) => act_now("mark", m, json!({ "mark": "star", "on": on })),
         Act::Pin(Some(seconds)) => act_now(
@@ -882,6 +914,15 @@ pub fn Conversation(
             return Vec::new();
         };
         let mut actions = Vec::new();
+        if t.kind == "status" {
+            return actions;
+        }
+        if t.kind == "channel" {
+            let here = t.clone();
+            actions.push(MenuAction::new("Threads", "chat").run(move || {
+                places.open.run(Place::Threads(here.clone()));
+            }));
+        }
         if quiet.get_untracked() {
             actions.push(MenuAction::new("Unmute", "bell").run(move || {
                 on_setting.try_run(ChatSetting {
@@ -983,6 +1024,7 @@ pub fn Conversation(
     let has_older = Memo::new(move |_| older.with(|o| o.before.is_some()));
     let show_ask_phone = Memo::new(move |_| {
         !discord.get()
+            && !status.get()
             && page.with(Option::is_some)
             && older.with(|o| o.before.is_none())
             && !messages.with(Vec::is_empty)
@@ -1047,10 +1089,10 @@ pub fn Conversation(
                     <Icon name="back"/>
                 </button>
                 {move || if channel.get() {
-                    let voice = thread.with(|t| t.as_ref().is_some_and(|t| t.kind == "voice"));
+                    let icon = thread.with(|t| channel_icon(t.as_ref().map_or("", |t| &t.kind)));
                     view! {
                         <span class="chat-channel-mark" aria-hidden="true">
-                            <Icon name=if voice { "speaker" } else { "hash" }/>
+                            <Icon name=icon/>
                         </span>
                     }.into_any()
                 } else {
@@ -1076,6 +1118,8 @@ pub fn Conversation(
                                 words
                             } else if discord.get() {
                                 if group.get() { "Group".into() } else { "Direct message".into() }
+                            } else if status.get() {
+                                "What your contacts share for a day".into()
                             } else if group.get() {
                                 "Group".into()
                             } else {
@@ -1111,7 +1155,7 @@ pub fn Conversation(
                 >
                     <Icon name="info"/>
                 </button>
-                {move || (can_send.get() && has_thread.get()).then(|| view! {
+                {move || (can_send.get() && has_thread.get() && !status.get()).then(|| view! {
                     <ActionMenu label=format!("Actions for {}", shown.get()) actions=Callback::new(move |_| chat_actions())>
                         <Icon name="more"/>
                     </ActionMenu>
@@ -1210,8 +1254,8 @@ pub fn Conversation(
                 {move || show_opening.get().then(|| view! { <p class="chat-empty" role="status">"Opening chat\u{2026}"</p> })}
                 {move || show_empty.get().then(|| view! {
                     <div class="chat-empty">
-                        <h2>"No messages yet"</h2>
-                        <p>{if can_send.get() { format!("Say hello. Messages go out from {}.", account_name.get()) } else { "Messages from this chat appear here.".into() }}</p>
+                        <h2>{if status.get() { "No status updates" } else { "No messages yet" }}</h2>
+                        <p>{if status.get() { "What your contacts share stays here for a day. Write something to share it with them.".into() } else if can_send.get() { format!("Say hello. Messages go out from {}.", account_name.get()) } else { "Messages from this chat appear here.".into() }}</p>
                     </div>
                 })}
                 <For
@@ -1277,6 +1321,7 @@ pub fn Conversation(
                                 tail=row.tail
                                 show_name=row.show_name
                                 can_change=row.can_change
+                                threads=threads.get_untracked()
                                 platform=platform.get_untracked()
                                 prefs=prefs
                                 found_id=found

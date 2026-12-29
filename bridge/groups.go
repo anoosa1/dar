@@ -166,6 +166,14 @@ func (b *bridge) manage(ctx context.Context, raw json.RawMessage) (any, error) {
 		}
 		done["chat"] = jid.String()
 		return done, a.storeGroup(ctx, jid, info.Name)
+	case "openStatus":
+		// The chat with everyone's status updates, also before the first one came.
+		status := chatInfo{ID: types.StatusBroadcastJID.String(), Kind: "status"}
+		if !a.ingest(ctx, map[string]any{"kind": "messages", "chats": []chatInfo{status}, "messages": []chatMessage{}}) {
+			return nil, fail("storeFailed", "Status updates could not be opened.")
+		}
+		done["chat"] = status.ID
+		return done, nil
 	case "block", "unblock":
 		people, err := personJIDs([]string{p.User})
 		if err != nil {
