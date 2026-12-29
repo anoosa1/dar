@@ -30,6 +30,8 @@ struct Page {
     socket: LiveSocket,
     user_id: String,
     session_id: String,
+    /// It belongs to an app, and whether that may write.
+    app: Option<bool>,
     /// In front of the user, as opposed to in another tab or behind a window.
     active: bool,
     open: Option<Open>,
@@ -62,6 +64,14 @@ impl Presence {
         let state = self.state.lock().expect("presence");
         for page in state.pages.values().filter(|p| p.user_id == user_id) {
             page.socket.send_text(value);
+        }
+    }
+
+    fn tell_apps(&self, user_id: &str, value: &Value) {
+        let state = self.state.lock().expect("presence");
+        let apps = state.pages.values().filter(|p| p.app.is_some());
+        for app in apps.filter(|p| p.user_id == user_id) {
+            app.socket.send_text(value);
         }
     }
 
@@ -149,6 +159,16 @@ impl LiveHandler for PageHandler {
 impl ChatRuntime {
     /// Serves the live connection of one page: who is online or typing, both ways.
     pub fn attach_page(&self, user_id: &str, session_id: &str, socket: WebSocket) -> LiveSocket {
+        self.attach(user_id, session_id, None, socket)
+    }
+
+    pub(super) fn attach(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        app: Option<bool>,
+        socket: WebSocket,
+    ) -> LiveSocket {
         let inner = self.inner().clone();
         let handler = Arc::new(PageHandler {
             inner: inner.clone(),
@@ -161,6 +181,7 @@ impl ChatRuntime {
                 socket: live.clone(),
                 user_id: user_id.to_owned(),
                 session_id: session_id.to_owned(),
+                app,
                 active: false,
                 open: None,
                 shows_online: false,
@@ -213,13 +234,8 @@ impl ChatInner {
                 page.open.clone(),
             )
         };
-        let read = self
-            .db
-            .read("service_pim", json!([session_id, "preferences", "{}"]));
-        let saved: Value = match read.await {
-            Ok(v) => serde_json::from_str(v["value"]["value"].as_str().unwrap_or("{}"))
-                .unwrap_or_default(),
-            Err(_) => return,
+        let Ok(saved) = self.call(&session_id, "access", json!({})).await else {
+            return;
         };
         let mut open = known;
         if !thread_id.is_empty() && open.is_none() {
@@ -237,8 +253,10 @@ impl ChatInner {
             let Some(page) = state.pages.get_mut(&socket_id) else {
                 return;
             };
-            page.shows_online = saved["chatShowOnline"] != json!(false);
-            page.shows_typing = saved["chatShowTyping"] != json!(false);
+            // An app that may only read stays unseen.
+            let seen = page.app != Some(false);
+            page.shows_online = seen && saved["showOnline"] == json!(true);
+            page.shows_typing = seen && saved["showTyping"] == json!(true);
             page.open = open.clone();
         }
         self.settle(&user_id).await;
@@ -440,6 +458,10 @@ impl ChatInner {
             if self.presence.looking_at(&owner, &thread_id) {
                 continue;
             }
+            self.presence.tell_apps(
+                &owner,
+                &json!({ "type": "news", "threadId": thread_id, "messageId": news["messageId"], "title": news["title"], "body": news["body"] }),
+            );
             let account = thread_id.split('/').next().unwrap_or_default();
             let place = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("account", account)

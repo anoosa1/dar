@@ -24,6 +24,7 @@ use crate::db::Database;
 use crate::error::{AppError, Result};
 use crate::push::Push;
 
+use super::app::Moved;
 use super::bridge::{Bridge, BridgeHandler};
 use super::live::{LiveHandler, LiveSocket, spawn_live_socket};
 use super::media::ChatMedia;
@@ -153,6 +154,7 @@ pub(super) struct ChatInner {
     pub(super) pictures: Pictures,
     pub(super) push: Push,
     pub(super) presence: Presence,
+    pub(super) moved: Moved,
     /// Members of WhatsApp groups, for a minute while someone writes a mention.
     people: Mutex<HashMap<String, (Instant, Vec<Value>)>>,
     closing: AtomicBool,
@@ -185,7 +187,8 @@ impl ChatRuntime {
         let mut env = HashMap::new();
         env.insert("DAR_CHAT_DOWNLOADS".to_owned(), downloads_env);
         let bridge = Bridge::new(executable, env);
-        let media = ChatMedia::open(db.clone(), root, blobs, bridge.clone()).await?;
+        let moved = Moved::default();
+        let media = ChatMedia::open(db.clone(), root, blobs, bridge.clone(), moved.clone()).await?;
 
         let inner = Arc::new(ChatInner {
             db,
@@ -195,6 +198,7 @@ impl ChatRuntime {
             pictures: Pictures::open(root, allow_private)?,
             push,
             presence: Presence::default(),
+            moved,
             people: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             active: AtomicBool::new(enabled),
@@ -1427,14 +1431,17 @@ impl LiveHandler for AccountLiveHandler {
 
 impl ChatInner {
     pub(super) async fn worker(&self, operation: &str, value: Value) -> Result<Value> {
-        self.db
+        let done = self
+            .db
             .operation(
                 "service_chat_worker",
                 operation,
                 CHAT_READ_OPERATIONS,
                 json!([operation, value.to_string()]),
             )
-            .await
+            .await;
+        self.moved.after(operation);
+        done
     }
 
     pub(super) async fn call(
@@ -1443,14 +1450,17 @@ impl ChatInner {
         operation: &str,
         value: Value,
     ) -> Result<Value> {
-        self.db
+        let done = self
+            .db
             .operation(
                 "service_chat",
                 operation,
                 CHAT_READ_OPERATIONS,
                 json!([session_id, operation, value.to_string()]),
             )
-            .await
+            .await;
+        self.moved.after(operation);
+        done
     }
 
     fn seal(&self, account_id: &str, key: &str, value: &str) -> String {

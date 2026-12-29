@@ -579,8 +579,8 @@ pub fn service_git_authenticate(
     })
 }
 
-/// Contacts, Calendar, News and Audio over their standards protocols. Music apps may send the app
-/// password alone, as an API key.
+/// Contacts, Calendar, News and Audio over their standards protocols, and Chat for Dar's own app.
+/// Music apps may send the app password alone, as an API key.
 #[spacetimedb::procedure]
 pub fn service_pim_authenticate(
     ctx: &mut ProcedureContext,
@@ -593,7 +593,7 @@ pub fn service_pim_authenticate(
         service(tx)?;
         let name = Some(username.as_str()).filter(|n| app != "audio" || !n.is_empty());
         let (password, user) = protocol_password(tx, name, &digest)?;
-        if !["contacts", "calendar", "news", "audio"].contains(&app.as_str())
+        if !["contacts", "calendar", "news", "audio", "chat"].contains(&app.as_str())
             || !password_allows(&password.scope, &app, if write { "write" } else { "read" })
         {
             return fail("forbidden");

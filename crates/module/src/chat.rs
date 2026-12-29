@@ -1635,7 +1635,14 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
     match operation {
         "access" => {
             keys(p, &[])?;
-            Ok(json!({ "ok": true, "userId": user_id }))
+            let saved = ctx.db.pim_preferences().user_id().find(user_id.to_owned());
+            let saved: Value = saved
+                .and_then(|r| serde_json::from_str(&r.value).ok())
+                .unwrap_or_default();
+            let shows = |key: &str| saved[key] != json!(false);
+            Ok(
+                json!({ "ok": true, "userId": user_id, "showOnline": shows("chatShowOnline"), "showTyping": shows("chatShowTyping") }),
+            )
         }
         "overview" => {
             keys(p, &[])?;
@@ -3909,13 +3916,8 @@ pub fn service_chat(
     crate::run_json(ctx, |tx| {
         crate::service(tx)?;
         let user = crate::from_session(tx, &sessionId)?;
-        if tx
-            .db
-            .app_passwords()
-            .session_id()
-            .find(sessionId.clone())
-            .is_some()
-        {
+        let password = tx.db.app_passwords().session_id().find(sessionId.clone());
+        if password.is_some_and(|p| !app_may(&p.scope, &operation)) {
             return fail("forbidden");
         }
         if document.len() > 256 * 1024 {
@@ -3923,6 +3925,32 @@ pub fn service_chat(
         }
         chat_operation(tx, &user.id, &operation, &crate::document(&document)?)
     })
+}
+
+/// What an app with an app password may do. Accounts are linked and removed only in Dar itself.
+fn app_may(scope: &str, operation: &str) -> bool {
+    match operation {
+        "access" | "overview" | "changes" | "threads" | "messages" | "account" | "servers"
+        | "find" | "media" | "target" | "marked" | "recentStickers" | "chatTarget" | "chatInfo"
+        | "oldest" | "newest" | "names" | "contactSearch" => {
+            crate::scopes::password_allows(scope, "chat", "read")
+        }
+        "markRead"
+        | "openDirect"
+        | "prepareSend"
+        | "sendResult"
+        | "retry"
+        | "deleteFailed"
+        | "applyMark"
+        | "applyVote"
+        | "applyDiscordReaction"
+        | "applyReaction"
+        | "applyEdit"
+        | "applyRevoke"
+        | "deleteForMe"
+        | "applyChatSetting" => crate::scopes::password_allows(scope, "chat", "write"),
+        _ => false,
+    }
 }
 
 /// The chat bridge's key store and incoming chats, through the runtime.

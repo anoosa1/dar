@@ -2,6 +2,7 @@
 //! NDJSON, encrypts bridge keys with `KeyBox`, downloads attachments into the blob store,
 //! manages live Discord voice WebSockets, and serves the `/api/v1/chat/*` HTTP API.
 
+mod app;
 mod bridge;
 mod compose;
 mod http;
@@ -12,6 +13,7 @@ mod pictures;
 mod presence;
 mod runtime;
 
+pub(crate) use app::{app_access, handle_app};
 pub use http::handle_http;
 pub use runtime::ChatRuntime;
 

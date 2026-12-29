@@ -460,8 +460,43 @@ fn set_security_headers(runtime: &Runtime, response: &mut Response) {
     }
 }
 
+/// Chat's live connection of an app on a PC, signed in with an app password.
+async fn chat_app_live(runtime: Shared, mut parts: axum::http::request::Parts) -> Response {
+    let headers = parts.headers.clone();
+    let access = match crate::chat::app_access(&runtime, &headers, false).await {
+        Ok(access) => access,
+        Err(e) => return e.into_response(),
+    };
+    let ws = match <axum::extract::ws::WebSocketUpgrade as axum::extract::FromRequestParts<
+        Shared,
+    >>::from_request_parts(&mut parts, &runtime)
+    .await
+    {
+        Ok(ws) => ws,
+        Err(err) => return err.into_response(),
+    };
+    ws.max_message_size(64 * 1024)
+        .on_upgrade(move |socket| async move {
+            let live = runtime.chat.attach_app(&access, socket);
+            let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
+            minute.tick().await;
+            while live.is_open() {
+                minute.tick().await;
+                if crate::chat::app_access(&runtime, &headers, false)
+                    .await
+                    .is_err_and(|e| matches!(e.status, 401 | 403 | 404))
+                {
+                    live.close(1008, "session");
+                }
+            }
+        })
+}
+
 pub async fn chat_live(State(runtime): State<Shared>, request: Request) -> Response {
     let (mut parts, _body) = request.into_parts();
+    if parts.headers.contains_key(header::AUTHORIZATION) {
+        return chat_app_live(runtime, parts).await;
+    }
     let origin = parts
         .headers
         .get(header::ORIGIN)
@@ -853,6 +888,10 @@ async fn route(shared: &Shared, peer: SocketAddr, request: Request) -> Result<Re
         }
         let query = parts.uri.query().unwrap_or_default();
         return crate::media::handle_subsonic(runtime, &method, &path, query, &headers, body).await;
+    }
+    // Dar's Chat app on a PC, signed in with an app password.
+    if path.starts_with("/api/v1/chat/") && headers.contains_key(header::AUTHORIZATION) {
+        return crate::chat::handle_app(runtime, &method, &path, &query, &headers, body).await;
     }
     if let Some(op) = path.strip_prefix("/api/v1/files/desktop/") {
         return crate::desktop::handle(runtime, op, &method, &headers, body).await;
@@ -1560,10 +1599,12 @@ async fn api(r: Api<'_>, body: Body) -> Result<Response> {
             let id = auth::uuid();
             let scope = string(p.get("scope"), 120)?;
             let grants = auth::password_grants(&scope);
-            let apps: Vec<&str> = ["files", "contacts", "calendar", "news", "photos", "audio"]
-                .into_iter()
-                .filter(|app| grants.iter().any(|g| g.starts_with(&format!("{app}:"))))
-                .collect();
+            let apps: Vec<&str> = [
+                "files", "contacts", "calendar", "news", "photos", "audio", "chat",
+            ]
+            .into_iter()
+            .filter(|app| grants.iter().any(|g| g.starts_with(&format!("{app}:"))))
+            .collect();
             let kind = match apps.first() {
                 Some(&"contacts") => "addressbooks",
                 Some(&"calendar") => "calendars",

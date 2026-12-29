@@ -123,6 +123,22 @@ data is kept and every account disconnects.
   archived chats, chats in front of you, messages read elsewhere or older than twelve hours, and in
   servers only when someone mentions you. They need a secure (https) address.
 
+## Apps on a PC
+
+`achat` in the workspace repository, and any other program, may use Chat with an app password that
+has the **Chat** permission (Settings → Account → App passwords), for reading or for reading and
+sending. `runtime/src/chat/app.rs` serves it:
+
+- The addresses are the ones of the page, `/api/v1/chat/*`, with HTTP Basic sign-in instead of the
+  cookie. Requests with an `Origin` or a cookie are refused, so no page can use one. Linking and
+  removing accounts, voice and Web Push stay in Dar: `/accounts`, `/voice` and `/push` are not found.
+- `/api/v1/chat/live` is the page's WebSocket, and also says `changed` with the new revision, so that
+  the app asks `/changes?after=`, and `news` with a title and text for each message that is worth a
+  notification. The password is checked again every minute; removing it ends the connection.
+- With a password that only reads, the person is never shown as online or typing.
+
+Apps never talk to WhatsApp or Discord. Without Dar they can't send, and nothing is sent later.
+
 ## Discord (text)
 
 - **Sign-in:** Link an account → Discord shows the terms notice and Discord's QR code
@@ -220,6 +236,7 @@ data is kept and every account disconnects.
    the live socket).
 7. Done: sending files; mentions, polls, places, contacts, stickers, GIFs, forwarding and stars.
 8. Done: pictures, online and typing, notifications, loading only what changed.
+9. Done: app passwords for Chat, for apps on a PC.
 
 Verify with `nix develop -c cargo xtask verify --only chat` (Go tests with local fake
 Discord servers, a fake bridge for the integration and browser tests; never a real

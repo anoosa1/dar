@@ -19,6 +19,7 @@ use crate::blobs::{BlobFile, Blobs};
 use crate::db::Database;
 use crate::error::{AppError, Result};
 
+use super::app::Moved;
 use super::bridge::Bridge;
 use super::outgoing::{FILE_LIMIT, Upload, Uploads, Work, describe};
 use super::{CHAT_READ_OPERATIONS, local_name};
@@ -65,6 +66,7 @@ struct MediaInner {
     blobs: Blobs,
     bridge: Bridge,
     uploads: Uploads,
+    moved: Moved,
     state: Mutex<MediaState>,
 }
 
@@ -94,6 +96,7 @@ impl ChatMedia {
         root: &Path,
         blobs: Blobs,
         bridge: Bridge,
+        moved: Moved,
     ) -> std::io::Result<Self> {
         let downloads = root.join("chat-downloads");
         tokio::fs::create_dir_all(&downloads).await?;
@@ -122,6 +125,7 @@ impl ChatMedia {
                 blobs,
                 bridge,
                 uploads: Uploads::default(),
+                moved,
                 state: Mutex::new(MediaState {
                     running: HashMap::new(),
                     queue: VecDeque::new(),
@@ -219,7 +223,8 @@ impl ChatMedia {
     }
 
     async fn worker(&self, operation: &str, value: Value) -> Result<Value> {
-        self.inner
+        let done = self
+            .inner
             .db
             .operation(
                 "service_chat_worker",
@@ -227,7 +232,9 @@ impl ChatMedia {
                 CHAT_READ_OPERATIONS,
                 json!([operation, value.to_string()]),
             )
-            .await
+            .await;
+        self.inner.moved.after(operation);
+        done
     }
 
     async fn call(&self, session_id: &str, operation: &str, value: Value) -> Result<Value> {

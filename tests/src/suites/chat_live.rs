@@ -9,7 +9,9 @@ use dar_acceptance::prelude::*;
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite::{
+    Message, client::IntoClientRequest, handshake::client::Request,
+};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 pub const SUITE: Suite = Suite {
@@ -17,9 +19,9 @@ pub const SUITE: Suite = Suite {
     cases: &[case!(pages_and_devices_hear_what_happens, 240)],
 };
 
-const WAIT: Duration = Duration::from_secs(20);
+pub const WAIT: Duration = Duration::from_secs(20);
 
-struct Live(WebSocketStream<MaybeTlsStream<TcpStream>>);
+pub struct Live(WebSocketStream<MaybeTlsStream<TcpStream>>);
 
 impl Live {
     async fn open(session: &Session) -> Result<Self> {
@@ -28,15 +30,19 @@ impl Live {
         let headers = request.headers_mut();
         headers.insert("cookie", session.cookie.parse()?);
         headers.insert("origin", session.base.parse()?);
+        Self::with(request).await
+    }
+
+    pub async fn with(request: Request) -> Result<Self> {
         Ok(Self(tokio_tungstenite::connect_async(request).await?.0))
     }
 
-    async fn say(&mut self, value: Value) -> Result<()> {
+    pub async fn say(&mut self, value: Value) -> Result<()> {
         Ok(self.0.send(Message::text(value.to_string())).await?)
     }
 
     /// The next thing it hears of a kind.
-    async fn hears(&mut self, kind: &str) -> Result<Value> {
+    pub async fn hears(&mut self, kind: &str) -> Result<Value> {
         let heard = async {
             loop {
                 if let Message::Text(text) = self.0.next().await.context("the end")?? {

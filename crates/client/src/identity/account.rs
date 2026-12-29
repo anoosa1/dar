@@ -9,7 +9,9 @@ use wasm_bindgen::JsCast;
 use crate::api::{self, BrowserSession};
 use crate::dates::{local_date, local_date_time};
 
-const PASSWORD_APPS: [&str; 6] = ["files", "contacts", "calendar", "news", "photos", "audio"];
+const PASSWORD_APPS: [&str; 7] = [
+    "files", "contacts", "calendar", "news", "photos", "audio", "chat",
+];
 
 fn app_label(app: &str) -> &'static str {
     match app {
@@ -19,6 +21,7 @@ fn app_label(app: &str) -> &'static str {
         "news" => "News",
         "photos" => "Photos",
         "audio" => "Audio",
+        "chat" => "Chat",
         _ => "",
     }
 }
@@ -311,7 +314,7 @@ pub fn AccountSecurity(session: BrowserSession, on_signed_out: Callback<()>) -> 
             </section>
             <section class="settings-security-section">
                 <h2>"App passwords"</h2>
-                <p class="muted small">"Connect a WebDAV or Nextcloud News client using a separate, revocable password. Your account password cannot be used for WebDAV."</p>
+                <p class="muted small">"Connect another program, such as a WebDAV client or a Dar app on your PC, with a separate password that you can revoke. Your account password does not work there."</p>
                 <form on:submit=create_password>
                     <label>
                         "Device or application name"
