@@ -1265,6 +1265,10 @@ pub struct ChatMessage {
     #[index(btree)]
     #[default("")]
     pub pinned: String,
+    /// When it disappears, as 15 digits of milliseconds; empty when it stays.
+    #[index(btree)]
+    #[default("")]
+    pub expires: String,
 }
 
 #[table(accessor = chat_media)]

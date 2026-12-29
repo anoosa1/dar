@@ -10,6 +10,7 @@ mod live;
 mod media;
 mod outgoing;
 mod pictures;
+mod places;
 mod presence;
 mod runtime;
 
@@ -43,6 +44,7 @@ pub(crate) const CHAT_READ_OPERATIONS: &[&str] = &[
     "newest",
     "marked",
     "search",
+    "jids",
     "recentStickers",
 ];
 

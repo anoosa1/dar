@@ -214,19 +214,21 @@ impl ChatRuntime {
             inner: inner.clone(),
         };
 
-        // Hourly purge of expired event buffers and retry copies.
+        // Messages that disappear, expired event buffers and retry copies.
         {
             let rt = runtime.clone();
             let handle = tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(3600));
+                let mut interval = tokio::time::interval(Duration::from_secs(600));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                interval.tick().await;
-                loop {
+                for turn in 0_u32.. {
                     interval.tick().await;
                     if rt.inner.closing.load(Ordering::Relaxed) {
                         break;
                     }
                     let _ = rt.worker("purge", json!({})).await;
+                    if !turn.is_multiple_of(6) {
+                        continue;
+                    }
                     let inner = rt.inner.clone();
                     let _ = tokio::task::spawn_blocking(move || inner.pictures.trim()).await;
                 }

@@ -59,7 +59,7 @@ const KINDS: [&str; 11] = [
 const WRITTEN_KINDS: [&str; 5] = ["text", "location", "contact", "poll", "sticker"];
 /// How many starred or pinned messages are listed.
 const MARKED: usize = 100;
-pub const READ_OPERATIONS: [&str; 23] = [
+pub const READ_OPERATIONS: [&str; 24] = [
     "access",
     "overview",
     "changes",
@@ -82,6 +82,7 @@ pub const READ_OPERATIONS: [&str; 23] = [
     "newest",
     "marked",
     "search",
+    "jids",
     "recentStickers",
 ];
 
@@ -135,6 +136,9 @@ fn after(cursor: &str, value: &str) -> (std::ops::Bound<String>, std::ops::Bound
     )
 }
 
+/// The chat with what WhatsApp's contacts share for a day.
+const STATUS: &str = "status@broadcast";
+
 fn jid(value: Option<&Value>) -> Res<String> {
     let v = text(value, 120, true)?;
     let ok = v.split_once('@').is_some_and(|(user, host)| {
@@ -143,7 +147,7 @@ fn jid(value: Option<&Value>) -> Res<String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
             && ["s.whatsapp.net", "g.us", "lid"].contains(&host)
-    });
+    }) || v == STATUS;
     if ok { Ok(v) } else { fail("invalidInput") }
 }
 
@@ -488,7 +492,8 @@ fn expose_message(ctx: &ReducerContext, r: &ChatMessage, reactions: Vec<Value>) 
     json!({ "id": r.id, "messageId": r.message_id, "sender": r.sender, "senderName": r.sender_name, "fromMe": r.from_me, "at": r.at, "kind": r.kind,
         "text": if r.deleted { String::new() } else { r.text.clone() }, "fileName": r.file_name, "quotedId": r.quoted_id, "quotedSender": r.quoted_sender,
         "quotedText": r.quoted_text, "status": status, "edited": r.edited, "deleted": r.deleted, "media": files.first().cloned(), "files": files, "reactions": if r.deleted { Vec::new() } else { reactions },
-        "details": details::expose(r), "starred": !r.starred.is_empty(), "pinned": is_pinned(ctx, r) })
+        "details": details::expose(r), "starred": !r.starred.is_empty(), "pinned": is_pinned(ctx, r),
+        "expires": r.expires.parse::<f64>().unwrap_or(0.0) })
 }
 
 /// Sets or clears a message's star or pin.
@@ -537,6 +542,11 @@ fn apply_change(ctx: &ReducerContext, row_id: String, m: &MessageInput) {
         ctx,
         ChatMessage {
             details: packed,
+            expires: if m.expires > 0.0 {
+                expiry(m.expires)
+            } else {
+                r.expires.clone()
+            },
             ..r
         },
         m.starred,
@@ -684,12 +694,17 @@ pub fn quiet(until: f64, now: f64) -> bool {
 
 fn expose_account(ctx: &ReducerContext, r: &ChatAccount) -> Value {
     let (mut chats, mut unread_chats, mut groups, mut archived, mut unread) = (0, 0, 0, 0, 0);
+    let mut status = Value::Null;
     for thread in ctx.db.chat_threads().account_id().filter(r.id.as_str()) {
         // Discord server channels count only when they mention the account.
         if !thread.server_id.is_empty() {
             if thread.mentions > 0 {
                 unread += 1;
             }
+            continue;
+        }
+        if thread.kind == "status" {
+            status = json!({ "unread": thread.unread, "at": thread.at });
             continue;
         }
         if thread.archived {
@@ -708,7 +723,7 @@ fn expose_account(ctx: &ReducerContext, r: &ChatAccount) -> Value {
         }
     }
     json!({ "id": r.id, "platform": r.platform, "name": r.name, "jid": r.jid, "state": r.state, "detail": r.detail, "createdAt": r.created_at, "linkedAt": r.linked_at,
-        "syncedAt": r.synced_at, "historyProgress": r.history_progress, "importing": r.importing, "unread": unread,
+        "syncedAt": r.synced_at, "historyProgress": r.history_progress, "importing": r.importing, "unread": unread, "status": status,
         "counts": { "chats": chats, "unread": unread_chats, "groups": groups, "archived": archived } })
 }
 
@@ -964,6 +979,7 @@ fn valid_chat(value: &Value) -> Res<ChatInput> {
     let kind = match c.get("kind").and_then(Value::as_str) {
         Some("group") => "group",
         Some("direct") => "direct",
+        Some("status") => "status",
         _ => return fail("invalidInput"),
     };
     Ok(ChatInput {
@@ -1018,6 +1034,8 @@ struct MessageInput {
     pinned: Option<bool>,
     /// When the pin ends; 0 when it stays.
     pinned_until: f64,
+    /// When the message disappears, in milliseconds; 0 when it stays.
+    expires: f64,
 }
 
 impl MessageInput {
@@ -1030,6 +1048,7 @@ impl MessageInput {
         self.starred = v["starred"].as_bool();
         self.pinned = self.pinned.or(v["pinned"].as_bool());
         self.pinned_until = v["pinnedUntil"].as_f64().unwrap_or(0.0);
+        self.expires = v["expires"].as_f64().unwrap_or(0.0);
         self.vote = v["vote"]["ids"].as_array().map(|ids| {
             let ids = ids
                 .iter()
@@ -1114,6 +1133,7 @@ fn valid_message(value: &Value) -> Res<MessageInput> {
         starred: None,
         pinned: None,
         pinned_until: 0.0,
+        expires: 0.0,
     }
     .detailed(m.get("details")))
 }
@@ -1151,8 +1171,23 @@ fn insert_message(
         } else {
             String::new()
         },
+        expires: expiry(m.expires),
     });
     id
+}
+
+/// The purge comes a few minutes later.
+fn has_disappeared(ctx: &ReducerContext, r: &ChatMessage) -> bool {
+    !r.expires.is_empty() && r.expires < expiry(now(ctx))
+}
+
+/// The key by which the purge finds what has disappeared.
+fn expiry(at: f64) -> String {
+    if at > 0.0 {
+        format!("{:015}", at.min(1e14) as i64)
+    } else {
+        String::new()
+    }
 }
 
 fn insert_media(ctx: &ReducerContext, account: &ChatAccount, id: &str, m: &MessageInput) {
@@ -1289,6 +1324,8 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
             &m.chat,
             if m.chat.ends_with("@g.us") {
                 "group"
+            } else if m.chat == STATUS {
+                "status"
             } else {
                 "direct"
             },
@@ -1343,7 +1380,8 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
         );
         stored += 1;
         insert_media(ctx, account, &id, m);
-        if live {
+        // What people share with everyone is loaded when it is opened, and is no news.
+        if live && t.kind != "status" {
             download.extend(wanted_now(ctx, &id));
             if !m.from_me {
                 fresh.push((t.id.clone(), id.clone(), m.mention));
@@ -1356,12 +1394,12 @@ fn ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<Value> {
             next.preview = preview_of(&m.kind, &m.text, &m.file_name, "");
             next.preview_kind = m.kind.clone();
             next.preview_from_me = m.from_me;
-            next.preview_sender = if t.kind == "group" && !m.from_me {
+            next.preview_sender = if t.kind != "direct" && !m.from_me {
                 m.sender_name.clone()
             } else {
                 String::new()
             };
-            next.preview_sender_jid = if t.kind == "group" && !m.from_me {
+            next.preview_sender_jid = if t.kind != "direct" && !m.from_me {
                 m.sender.clone()
             } else {
                 String::new()
@@ -1496,7 +1534,7 @@ fn thread_page(
     names: &ContactNames,
 ) -> Value {
     let matches = |r: &ChatThread| -> bool {
-        if !r.server_id.is_empty() {
+        if !r.server_id.is_empty() || r.kind == "status" {
             return false;
         }
         match view {
@@ -1512,7 +1550,7 @@ fn thread_page(
             .chat_threads()
             .account_id()
             .filter(account.id.as_str())
-            .filter(|r| r.pinned && !r.archived && r.server_id.is_empty())
+            .filter(|r| r.pinned && !r.archived && r.server_id.is_empty() && r.kind != "status")
             .collect();
         list.sort_by(|a, b| b.at.total_cmp(&a.at));
         list.iter().map(|r| expose_thread(r, Some(names))).collect()
@@ -1564,6 +1602,9 @@ fn message_page(
         .thread_key()
         .filter(crate::bounds(&range))
     {
+        if has_disappeared(ctx, &r) {
+            continue;
+        }
         if rows.len() == limit {
             more = json!(rows.last().map(|m| m.thread_key.clone()));
             break;
@@ -1583,7 +1624,7 @@ fn named_messages(
 ) -> Vec<Value> {
     rows.iter()
         .map(|r| {
-            let contact = if thread.kind == "group" && !r.from_me {
+            let contact = if matches!(thread.kind.as_str(), "group" | "status") && !r.from_me {
                 names.find(&r.sender)
             } else {
                 None
@@ -1607,6 +1648,69 @@ fn first_message(ctx: &ReducerContext, thread_id: &str) -> Option<ChatMessage> {
         .thread_key()
         .filter(crate::bounds(&range))
         .next()
+}
+
+/// Takes a message out of Dar with its files and reactions; the chat's last message is another one
+/// then.
+fn remove_message(ctx: &ReducerContext, t: &ChatThread, r: ChatMessage) {
+    drop_files(ctx, &r.id);
+    for x in ctx
+        .db
+        .chat_reactions()
+        .message_row_id()
+        .filter(r.id.as_str())
+        .collect::<Vec<_>>()
+    {
+        ctx.db.chat_reactions().id().delete(x.id);
+    }
+    recent::messages(ctx).delete(r.id.clone());
+    if t.at == r.at {
+        let next = match first_message(ctx, &t.id) {
+            Some(latest) => ChatThread {
+                preview: if latest.deleted {
+                    String::new()
+                } else {
+                    preview_of(
+                        &latest.kind,
+                        &latest.text,
+                        &latest.file_name,
+                        &latest.details,
+                    )
+                },
+                preview_kind: if latest.deleted {
+                    "deleted".into()
+                } else {
+                    latest.kind.clone()
+                },
+                preview_from_me: latest.from_me,
+                preview_sender: if t.kind == "group" && !latest.from_me {
+                    latest.sender_name.clone()
+                } else {
+                    String::new()
+                },
+                preview_sender_jid: if t.kind == "group" && !latest.from_me {
+                    latest.sender.clone()
+                } else {
+                    String::new()
+                },
+                preview_status: if latest.from_me {
+                    latest.status.clone()
+                } else {
+                    String::new()
+                },
+                ..t.clone()
+            },
+            None => ChatThread {
+                preview: String::new(),
+                preview_kind: String::new(),
+                preview_sender: String::new(),
+                preview_sender_jid: String::new(),
+                preview_status: String::new(),
+                ..t.clone()
+            },
+        };
+        set_thread(ctx, t, next);
+    }
 }
 
 /// Account-scoped Chat operations for browser sessions.
@@ -1708,7 +1812,8 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 let mut rows = Vec::new();
                 for id in ids.ok_or("invalidInput")? {
                     let id = format!("{}/{}", t.id, message_id(Some(id))?);
-                    rows.extend(ctx.db.chat_messages().id().find(id));
+                    let row = ctx.db.chat_messages().id().find(id);
+                    rows.extend(row.filter(|r| !has_disappeared(ctx, r)));
                 }
                 let messages = named_messages(ctx, &t, &rows, &names);
                 return Ok(
@@ -2071,6 +2176,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 details: details::pack(&told),
                 starred: String::new(),
                 pinned: String::new(),
+                expires: String::new(),
             };
             recent::messages(ctx).insert(created.clone());
             for (i, file) in files.into_iter().enumerate() {
@@ -2442,64 +2548,7 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
             keys(p, &["threadId", "messageId"])?;
             let t = thread(p.get("threadId"))?;
             let r = message(&t, p.get("messageId"))?;
-            drop_files(ctx, &r.id);
-            for x in ctx
-                .db
-                .chat_reactions()
-                .message_row_id()
-                .filter(r.id.as_str())
-                .collect::<Vec<_>>()
-            {
-                ctx.db.chat_reactions().id().delete(x.id);
-            }
-            recent::messages(ctx).delete(r.id.clone());
-            if t.at == r.at {
-                let next = match first_message(ctx, &t.id) {
-                    Some(latest) => ChatThread {
-                        preview: if latest.deleted {
-                            String::new()
-                        } else {
-                            preview_of(
-                                &latest.kind,
-                                &latest.text,
-                                &latest.file_name,
-                                &latest.details,
-                            )
-                        },
-                        preview_kind: if latest.deleted {
-                            "deleted".into()
-                        } else {
-                            latest.kind.clone()
-                        },
-                        preview_from_me: latest.from_me,
-                        preview_sender: if t.kind == "group" && !latest.from_me {
-                            latest.sender_name.clone()
-                        } else {
-                            String::new()
-                        },
-                        preview_sender_jid: if t.kind == "group" && !latest.from_me {
-                            latest.sender.clone()
-                        } else {
-                            String::new()
-                        },
-                        preview_status: if latest.from_me {
-                            latest.status.clone()
-                        } else {
-                            String::new()
-                        },
-                        ..t.clone()
-                    },
-                    None => ChatThread {
-                        preview: String::new(),
-                        preview_kind: String::new(),
-                        preview_sender: String::new(),
-                        preview_sender_jid: String::new(),
-                        preview_status: String::new(),
-                        ..t.clone()
-                    },
-                };
-                set_thread(ctx, &t, next);
-            }
+            remove_message(ctx, &t, r);
             changed(ctx, user_id);
             Ok(json!({ "ok": true }))
         }
@@ -2630,6 +2679,27 @@ pub fn chat_operation(ctx: &ReducerContext, user_id: &str, operation: &str, p: &
                 }
             }
             Ok(Value::Object(result))
+        }
+        "jids" => {
+            // WhatsApp's IDs for people given by their phone numbers, or by IDs.
+            keys(p, &["accountId", "people"])?;
+            account(p.get("accountId"))?;
+            let list = p.get("people").and_then(Value::as_array);
+            let list = list.filter(|l| l.len() <= 256).ok_or("invalidInput")?;
+            let mut out = Vec::new();
+            for value in list {
+                let person = text(Some(value), 120, true)?;
+                if person.contains('@') {
+                    out.push(jid(Some(value))?);
+                    continue;
+                }
+                let digits: String = person.chars().filter(char::is_ascii_digit).collect();
+                if digits.len() < 7 || digits.len() > 15 || digits.starts_with('0') {
+                    return fail("invalidInput");
+                }
+                out.push(format!("{digits}@s.whatsapp.net"));
+            }
+            Ok(json!({ "jids": out }))
         }
         "contactSearch" => {
             // Dar contacts with a phone number, for starting a chat; numbers come back international.
@@ -2858,6 +2928,25 @@ pub fn chat_worker(ctx: &ReducerContext, operation: &str, p: &Doc) -> Res<Value>
                 ctx.db.chat_keys().id().delete(r.id);
                 removed += 1;
             }
+            // Messages that disappear, and status updates after a day.
+            let range = (
+                std::ops::Bound::Included("0".to_owned()),
+                std::ops::Bound::Excluded(format!("{:015}", now(ctx) as i64)),
+            );
+            let gone = ctx.db.chat_messages().expires();
+            let gone: Vec<ChatMessage> = gone.filter(crate::bounds(&range)).take(2000).collect();
+            let mut users: HashSet<String> = HashSet::new();
+            for r in gone {
+                let thread = r.id.rsplit_once('/').map_or("", |(t, _)| t).to_owned();
+                let account = ctx.db.chat_accounts().id().find(r.account_id.clone());
+                users.extend(account.map(|a| a.owner_id));
+                match ctx.db.chat_threads().id().find(thread) {
+                    Some(t) => remove_message(ctx, &t, r),
+                    None => recent::messages(ctx).delete(r.id),
+                }
+                removed += 1;
+            }
+            users.iter().for_each(|user| changed(ctx, user));
             recent::trim(ctx);
             Ok(json!({ "removed": removed }))
         }
@@ -3071,6 +3160,7 @@ pub fn restore_chat(ctx: &ReducerContext, value: Option<&Value>) -> Res<()> {
             ("details", json!("")),
             ("starred", json!("")),
             ("pinned", json!("")),
+            ("expires", json!("")),
         ];
         ctx.db.chat_messages().insert(
             serde_json::from_value::<ChatMessage>(with_defaults(&v, &defaults))
@@ -3306,7 +3396,7 @@ fn discord_chat(value: &Value) -> Res<DiscordChat> {
         ],
     )?;
     let kind = text(c.get("kind"), 20, true)?;
-    if !["direct", "group", "channel", "voice"].contains(&kind.as_str()) {
+    if !["direct", "group", "channel", "thread", "forum", "voice"].contains(&kind.as_str()) {
         return fail("invalidInput");
     }
     Ok(DiscordChat {
@@ -3428,6 +3518,7 @@ fn discord_message(value: &Value) -> Res<MessageInput> {
         starred: None,
         pinned: flag(m.get("pinned"))?,
         pinned_until: 0.0,
+        expires: 0.0,
     }
     .detailed(m.get("details")))
 }
@@ -3651,7 +3742,7 @@ fn discord_ingest(ctx: &ReducerContext, account: &ChatAccount, p: &Doc) -> Res<V
         "channels" => {
             let server_id = discord_id(p.get("serverId"))?;
             for c in &chats {
-                if c.server_id != server_id || c.kind != "channel" && c.kind != "voice" {
+                if c.server_id != server_id || c.kind == "direct" || c.kind == "group" {
                     return fail("invalidInput");
                 }
                 upsert(c, true);
@@ -4013,7 +4104,7 @@ fn app_may(scope: &str, operation: &str) -> bool {
     match operation {
         "access" | "overview" | "changes" | "threads" | "messages" | "search" | "account"
         | "servers" | "find" | "media" | "target" | "marked" | "recentStickers" | "chatTarget"
-        | "chatInfo" | "oldest" | "newest" | "names" | "contactSearch" => {
+        | "chatInfo" | "oldest" | "newest" | "names" | "jids" | "contactSearch" => {
             crate::scopes::password_allows(scope, "chat", "read")
         }
         "markRead"

@@ -263,6 +263,45 @@ async fn dispatch(
         let account_id = str_query(query.get("accountId"), 64)?;
         return Ok(Some(ok(chat.friends(session_id, &account_id).await?)?));
     }
+    if path == "/look" && *method == Method::GET {
+        let mut ask = Map::new();
+        for (key, max) in [
+            ("what", 40),
+            ("accountId", 64),
+            ("threadId", 300),
+            ("server", 25),
+            ("user", 120),
+            ("text", 500),
+        ] {
+            ask.insert(key.to_owned(), json!(str_query(query.get(key), max)?));
+        }
+        if let Some(offset) = query.get("offset").and_then(|n| n.parse::<u32>().ok()) {
+            ask.insert("offset".to_owned(), json!(offset));
+        }
+        return Ok(Some(ok(chat.look(session_id, &ask).await?)?));
+    }
+    if path == "/manage" && *method == Method::POST {
+        let ask = input(
+            body,
+            headers,
+            &[
+                "accountId",
+                "threadId",
+                "action",
+                "server",
+                "user",
+                "message",
+                "name",
+                "text",
+                "people",
+                "seconds",
+                "on",
+                "notify",
+            ],
+        )
+        .await?;
+        return Ok(Some(ok(chat.manage(session_id, &ask).await?)?));
+    }
     if path == "/catchUp" && *method == Method::POST {
         let v = input(body, headers, &["threadId"]).await?;
         let thread_id = str_req(v.get("threadId"), 300)?;

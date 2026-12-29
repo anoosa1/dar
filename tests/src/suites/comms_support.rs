@@ -728,7 +728,68 @@ impl BridgeState {
             "gifs" => Ok(json!({
                 "items": [{ "kind": "gif", "url": "https://tenor.com/view/yes-1", "title": "Yes", "video": "https://media.tenor.com/yes.mp4", "width": 200, "height": 150 }]
             })),
+            "manage" | "look" => {
+                self.log_with_params(method, &params);
+                let is_discord = self.discord.lock().unwrap().contains(&account);
+                let action = params["action"].as_str().unwrap_or_default();
+                Ok(match (is_discord, action) {
+                    (_, "leaveGroup") => {
+                        return Err(BridgeError::new(
+                            "Only the group's admins can do this.",
+                            "forbidden",
+                        ));
+                    }
+                    (false, "createGroup") => {
+                        let id = "120363000000000077@g.us";
+                        let chat = json!({ "id": id, "kind": "group", "name": params["name"], "at": utc_ms(2026, 11, 30, 9, 0, 0) });
+                        self.call("ingest", json!({ "account": account, "kind": "messages", "chats": [chat], "messages": [] })).await?;
+                        json!({ "chat": id, "left": ["Baba"] })
+                    }
+                    (false, "openStatus") => {
+                        let chat =
+                            json!({ "id": "status@broadcast", "kind": "status", "name": "Status" });
+                        self.call("ingest", json!({ "account": account, "kind": "messages", "chats": [chat], "messages": [] })).await?;
+                        json!({ "chat": "status@broadcast" })
+                    }
+                    (false, "invite" | "resetInvite") => {
+                        json!({ "link": "https://chat.whatsapp.com/AbCdEfGhIjKl" })
+                    }
+                    (false, "inviteInfo") => {
+                        json!({ "name": "Book club", "topic": "", "members": 12 })
+                    }
+                    (false, "blocked") => {
+                        json!({ "items": [{ "jid": "15550003333@s.whatsapp.net", "name": "+15550003333" }] })
+                    }
+                    (false, "disappearing") if method == "look" => json!({ "seconds": 604_800 }),
+                    (true, "openThread" | "createThread" | "createPost") => {
+                        let chat = json!({ "id": "940", "kind": "thread", "name": "Lunch", "serverId": "900", "section": "Text channels", "order": "000001/0/000001/911/940", "topic": "#general", "unread": 0, "mentions": 0, "mutedUntil": 0, "at": utc_ms(2026, 11, 30, 9, 0, 0) });
+                        self.call("ingest", json!({ "account": account, "kind": "channels", "serverId": "900", "chats": [chat] })).await?;
+                        json!({ "chat": "940" })
+                    }
+                    (true, "members") => json!({ "total": 1200, "online": 2, "groups": [
+                        { "name": "Admins", "count": 1, "people": [{ "id": "200", "name": "Lina K", "state": "online" }] },
+                        { "name": "Online", "count": 1, "people": [{ "id": "300", "name": "tarek", "state": "idle" }] }
+                    ] }),
+                    (true, "profile") => {
+                        json!({ "id": params["user"], "name": "Lina K", "username": "lina", "bio": "Hello", "pronouns": "", "relation": "friend", "roles": ["Admins"], "servers": ["Homelab Club"], "accounts": [], "mutualFriends": 1, "since": 1_600_000_000_000_i64 })
+                    }
+                    (true, "posts") => {
+                        json!({ "next": 1, "more": false, "items": [{ "id": "940", "name": "Lunch", "author": "tarek", "text": "Where?", "count": 3, "at": utc_ms(2026, 11, 30, 9, 0, 0) }] })
+                    }
+                    (true, "requests") => {
+                        json!({ "incoming": [{ "id": "400", "name": "omar" }], "outgoing": [], "blocked": [] })
+                    }
+                    (true, "search") => json!({ "total": 2, "next": 2, "more": false, "items": [
+                        { "chat": "911", "name": "general", "message": { "id": "1300000000000000001", "chat": "911", "kind": "text", "text": "Far back", "at": 1_600_000_000_000_i64, "fromMe": false, "sender": "200", "senderName": "Lina K" } }
+                    ] }),
+                    (true, "serverSettings") if method == "look" => {
+                        json!({ "notify": "mentions", "quietEveryone": false, "mutedUntil": 0, "owner": false })
+                    }
+                    _ => json!({}),
+                })
+            }
             "groupInfo" => Ok(json!({
+                "admin": true, "announce": false, "locked": false, "disappearing": 0,
                 "name": "Family",
                 "topic": "Eid plans",
                 "created": utc_ms(2020, 1, 1, 0, 0, 0),
