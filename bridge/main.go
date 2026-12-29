@@ -138,6 +138,7 @@ func main() {
 	p.handle("voiceLeave", b.route(nil, b.dcVoiceLeave))
 	p.handle("voiceSet", b.route(nil, b.dcVoiceSet))
 	p.handle("voiceAudio", b.route(nil, b.dcVoiceAudio))
+	p.handle("voiceWatch", b.route(nil, b.dcVoiceWatch))
 	p.handle("voiceCode", b.route(nil, b.dcVoiceCode))
 	done := make(chan error, 1)
 	go func() { done <- p.serve(os.Stdin) }()

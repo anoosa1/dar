@@ -163,6 +163,9 @@ func (a *dcAccount) voiceStateUpdate(raw json.RawMessage) {
 	if me && call != nil && call.guildID == vs.GuildID {
 		call.onState(vs)
 	}
+	if !me && call != nil {
+		call.follow(vs)
+	}
 	if g != nil || vs.GuildID == "" {
 		a.emitVoice(false, vs.GuildID)
 	}
@@ -211,6 +214,8 @@ type dcCall struct {
 	attempts   int
 	ended      bool
 	ring       bool // whether to call the others once the call exists
+	watched    []watched
+	screens    map[string]*dcScreen
 }
 
 func (c *dcCall) snapshot() map[string]any {
@@ -221,7 +226,7 @@ func (c *dcCall) snapshot() map[string]any {
 		e2ee, version = c.conn.e2ee.Load(), int(c.conn.version.Load())
 	}
 	return map[string]any{"state": c.state, "serverId": c.guildID, "channelId": c.channelID, "selfMute": c.selfMute,
-		"selfDeaf": c.selfDeaf, "canSpeak": c.canSpeak, "e2ee": e2ee, "protocol": version}
+		"selfDeaf": c.selfDeaf, "canSpeak": c.canSpeak, "e2ee": e2ee, "protocol": version, "watching": append([]watched{}, c.watched...)}
 }
 
 func (c *dcCall) report() {
@@ -358,7 +363,12 @@ func (c *dcCall) end(reason string, leave bool) {
 	c.ended = true
 	conn, cancelConn := c.conn, c.connCancel
 	c.conn = nil
+	screens := c.screens
+	c.screens, c.watched = nil, nil
 	c.mu.Unlock()
+	for _, screen := range screens {
+		screen.close()
+	}
 	if cancelConn != nil {
 		cancelConn()
 	}
@@ -404,6 +414,11 @@ func (c *dcCall) onState(vs dcVoiceState) {
 	sessionChanged := c.sessionID != vs.SessionID
 	c.sessionID = vs.SessionID
 	c.mu.Unlock()
+	if moved {
+		c.unwatchAll(false)
+	} else if sessionChanged {
+		c.unwatchAll(true)
+	}
 	if sessionChanged {
 		c.restart()
 	}
@@ -450,9 +465,7 @@ func (c *dcCall) restart() {
 	if server == "" {
 		server = c.channelID
 	}
-	conn := &voiceConn{call: c, userID: me, guildID: server, channelID: c.channelID, sessionID: c.sessionID,
-		token: c.token, endpoint: c.endpoint, scheme: c.a.bridge.discordURLs.voiceScheme, ssrcUsers: map[uint32]string{}}
-	conn.dave = davesession.New(godave.UserID(me), conn, davesession.WithLogger(daveLog))
+	conn := newVoiceConn(c, me, server, c.channelID, c.sessionID, c.token, c.endpoint)
 	if id, err := strconv.ParseUint(c.channelID, 10, 64); err == nil {
 		conn.dave.SetChannelID(godave.ChannelID(id))
 	}
@@ -531,6 +544,7 @@ func (c *dcCall) watch(ctx context.Context, conn *voiceConn) {
 
 type voiceConn struct {
 	call                                                           *dcCall
+	screenOf                                                       string // whose shared screen this is, if it is one
 	userID, guildID, channelID, sessionID, token, endpoint, scheme string
 
 	ws      atomic.Pointer[websocket.Conn]
@@ -547,8 +561,11 @@ type voiceConn struct {
 	e2ee    atomic.Bool
 	version atomic.Int32
 
-	usersMu   sync.Mutex
-	ssrcUsers map[uint32]string
+	usersMu    sync.Mutex
+	ssrcUsers  map[uint32]string // who speaks under a number
+	videoUsers map[uint32]string // whose video a number is
+	resent     map[uint32]uint32 // the number of repeated packets, and of the video they belong to
+	videos     map[uint32]*videoIn
 
 	sendMu   sync.Mutex
 	rtpSeq   uint16
@@ -671,7 +688,7 @@ func (v *voiceConn) handle(ctx context.Context, f voiceFrame) error {
 		_ = json.Unmarshal(f.D, &d)
 		go v.heartbeat(ctx, time.Duration(d.Interval*float64(time.Millisecond)))
 		return v.sendJSON(0, map[string]any{"server_id": v.guildID, "user_id": v.userID, "session_id": v.sessionID,
-			"token": v.token, "max_dave_protocol_version": v.dave.MaxSupportedProtocolVersion(), "video": false})
+			"token": v.token, "max_dave_protocol_version": v.dave.MaxSupportedProtocolVersion(), "video": true})
 	case 2: // ready
 		var d struct {
 			SSRC  uint32   `json:"ssrc"`
@@ -699,7 +716,11 @@ func (v *voiceConn) handle(ctx context.Context, f voiceFrame) error {
 		}
 		v.ssrc = d.SSRC
 		v.dave.AssignSsrcToCodec(d.SSRC, godave.CodecOpus)
-		return v.sendJSON(1, map[string]any{"protocol": "udp", "data": map[string]any{"address": ip, "port": port, "mode": mode}})
+		return v.sendJSON(1, map[string]any{"protocol": "udp", "data": map[string]any{"address": ip, "port": port, "mode": mode},
+			"codecs": []map[string]any{
+				{"name": "opus", "type": "audio", "priority": 1000, "payload_type": rtpPayloadOpus},
+				{"name": "H264", "type": "video", "priority": 1000, "payload_type": rtpPayloadH264, "rtx_payload_type": rtpPayloadRTX, "encode": false, "decode": true},
+			}})
 	case 4: // session description
 		var d struct {
 			Mode    string `json:"mode"`
@@ -733,6 +754,12 @@ func (v *voiceConn) handle(ctx context.Context, f voiceFrame) error {
 		v.dave.OnSelectProtocolAck(uint16(d.Version))
 		go v.receive(ctx)
 		go v.tick(ctx)
+		// Discord wants to hear that nothing is sent before it sends anything.
+		_ = v.sendJSON(5, map[string]any{"speaking": 0, "delay": 0, "ssrc": v.ssrc})
+		_ = v.sendJSON(12, map[string]any{"audio_ssrc": v.ssrc, "video_ssrc": 0, "rtx_ssrc": 0, "streams": []any{}})
+		if v.screenOf != "" {
+			return nil
+		}
 		c := v.call
 		c.mu.Lock()
 		if c.conn == v {
@@ -761,6 +788,8 @@ func (v *voiceConn) handle(ctx context.Context, f voiceFrame) error {
 				v.dave.AddUser(godave.UserID(id))
 			}
 		}
+	case 12:
+		v.videoFrom(f.D)
 	case 13:
 		var d struct {
 			UserID string `json:"user_id"`
@@ -771,6 +800,11 @@ func (v *voiceConn) handle(ctx context.Context, f voiceFrame) error {
 			for ssrc, user := range v.ssrcUsers {
 				if user == d.UserID {
 					delete(v.ssrcUsers, ssrc)
+				}
+			}
+			for ssrc, user := range v.videoUsers {
+				if user == d.UserID {
+					v.forgetVideo(ssrc)
 				}
 			}
 			v.usersMu.Unlock()
@@ -862,6 +896,7 @@ func (v *voiceConn) discover(ctx context.Context, ip string, port int, ssrc uint
 	if err != nil {
 		return "", 0, err
 	}
+	_ = udp.SetReadBuffer(1 << 20)
 	v.sendMu.Lock()
 	v.udp = udp
 	v.sendMu.Unlock()
@@ -892,10 +927,10 @@ func (v *voiceConn) discover(ctx context.Context, ip string, port int, ssrc uint
 	return "", 0, errors.New("voice server did not answer IP discovery")
 }
 
-// receive reads RTP, removes both layers of encryption and hands Opus to the runtime.
+// receive reads RTP, removes both layers of encryption and hands Opus and video to the runtime.
 func (v *voiceConn) receive(ctx context.Context) {
-	buf := make([]byte, 1500)
-	plain := make([]byte, 0, 1500)
+	buf := make([]byte, 2048)
+	plain := make([]byte, 0, 2048)
 	nonce := make([]byte, v.aead.NonceSize())
 	for ctx.Err() == nil {
 		n, err := v.udp.Read(buf)
@@ -909,7 +944,11 @@ func (v *voiceConn) receive(ctx context.Context) {
 			return
 		}
 		packet := buf[:n]
-		if n < rtpHeaderSize+4+v.aead.Overhead() || packet[0]>>6 != 2 || packet[1]&0x7f != rtpPayloadOpus {
+		if n < rtpHeaderSize+4+v.aead.Overhead() || packet[0]>>6 != 2 {
+			continue
+		}
+		kind := packet[1] & 0x7f
+		if kind != rtpPayloadOpus && kind != rtpPayloadH264 && kind != rtpPayloadRTX {
 			continue
 		}
 		header := rtpHeaderSize + 4*int(packet[0]&0x0f)
@@ -945,10 +984,15 @@ func (v *voiceConn) receive(ctx context.Context) {
 			}
 			payload = payload[:len(payload)-pad]
 		}
+		ssrc := binary.BigEndian.Uint32(packet[8:])
+		if kind != rtpPayloadOpus {
+			v.video(ssrc, kind == rtpPayloadRTX, videoPacket{seq: binary.BigEndian.Uint16(packet[2:]), ts: binary.BigEndian.Uint32(packet[4:]),
+				last: packet[1]&0x80 != 0, data: payload, padded: len(payload) == 0})
+			continue
+		}
 		if len(payload) == 0 || bytes.Equal(payload, opusSilence) {
 			continue
 		}
-		ssrc := binary.BigEndian.Uint32(packet[8:])
 		v.usersMu.Lock()
 		user := v.ssrcUsers[ssrc]
 		v.usersMu.Unlock()
@@ -964,7 +1008,7 @@ func (v *voiceConn) receive(ctx context.Context) {
 		if err != nil || m == 0 {
 			continue
 		}
-		c.a.emit("voiceAudio", map[string]any{"user": user, "seq": binary.BigEndian.Uint16(packet[2:]), "data": out[:m]})
+		c.a.emit("voiceAudio", map[string]any{"user": user, "screen": v.screenOf != "", "seq": binary.BigEndian.Uint16(packet[2:]), "data": out[:m]})
 	}
 }
 
@@ -996,7 +1040,7 @@ func (v *voiceConn) tick(ctx context.Context) {
 				_, _ = v.udp.Write(ka)
 			}
 			state := v.dave.State()
-			if e2ee := state.Ready && state.ProtocolVersion > 0; v.e2ee.Swap(e2ee) != e2ee {
+			if e2ee := state.Ready && state.ProtocolVersion > 0; v.e2ee.Swap(e2ee) != e2ee && v.screenOf == "" {
 				v.call.report()
 			}
 		}

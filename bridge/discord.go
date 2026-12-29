@@ -852,6 +852,8 @@ func (a *dcAccount) dispatch(ctx context.Context, event string, raw json.RawMess
 		a.voiceStateUpdate(raw)
 	case "VOICE_SERVER_UPDATE":
 		a.voiceServerUpdate(raw)
+	case "STREAM_CREATE", "STREAM_SERVER_UPDATE", "STREAM_DELETE":
+		a.streamEvent(event, raw)
 	case "CALL_CREATE", "CALL_UPDATE", "CALL_DELETE":
 		a.callEvent(event, raw)
 	case "READY_SUPPLEMENTAL", "PRESENCE_UPDATE", "TYPING_START":

@@ -78,12 +78,15 @@ type fakeVoice struct {
 	packets chan []byte
 	joins   chan map[string]any
 	server  string // which the voice server was asked for
+	said    map[int]map[string]any
+	streams chan map[string]any
 }
 
 // fakeDiscord is a main gateway that answers a voice join with a voice server, and that
 // voice server with its UDP socket.
 func newFakeDiscord(t *testing.T, version int) (*fakeVoice, string, string) {
-	f := &fakeVoice{t: t, key: bytes.Repeat([]byte{7}, 32), version: version, packets: make(chan []byte, 64), joins: make(chan map[string]any, 8)}
+	f := &fakeVoice{t: t, key: bytes.Repeat([]byte{7}, 32), version: version, packets: make(chan []byte, 64), joins: make(chan map[string]any, 8),
+		said: map[int]map[string]any{}, streams: make(chan map[string]any, 8)}
 	var err error
 	f.udp, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -144,6 +147,9 @@ func newFakeDiscord(t *testing.T, version int) (*fakeVoice, string, string) {
 			}
 			f.mu.Lock()
 			f.ops = append(f.ops, m.Op)
+			var said map[string]any
+			_ = json.Unmarshal(m.D, &said)
+			f.said[m.Op] = said
 			f.mu.Unlock()
 			switch m.Op {
 			case 0:
@@ -212,6 +218,10 @@ func newFakeDiscord(t *testing.T, version int) (*fakeVoice, string, string) {
 				var ready map[string]any
 				_ = json.Unmarshal([]byte(voiceReady), &ready)
 				send(0, "READY", ready)
+			case 20:
+				f.streams <- m.D
+				send(0, "STREAM_CREATE", map[string]any{"stream_key": m.D["stream_key"], "rtc_server_id": "5001", "rtc_channel_id": "5002"})
+				send(0, "STREAM_SERVER_UPDATE", map[string]any{"stream_key": m.D["stream_key"], "token": "voice-token", "endpoint": strings.TrimPrefix(voice.URL, "http://")})
 			case 4:
 				f.joins <- m.D
 				channel, guild := m.D["channel_id"], m.D["guild_id"]
