@@ -11,7 +11,7 @@
 @media(max-width:800px){.pim-workspace.has-workspace-list>.sidebar{overflow-y:auto}}
 /* Bound the grid row before allowing either content pane to scroll. */
 .pim-shell.has-workspace-list>.topbar{flex:none}
-.app-shell.pim-shell .pim-workspace.has-workspace-list{min-height:0;height:calc(100dvh - 78px);grid-template-rows:minmax(0,1fr)}
+.app-shell.pim-shell .pim-workspace.has-workspace-list{min-height:0;height:calc(100dvh - var(--topbar-height));grid-template-rows:minmax(0,1fr)}
 .pim-workspace.has-workspace-list>.sidebar{position:relative;top:auto;width:auto;height:100%}
 .pim-workspace.has-workspace-list>.pim-main,
 .pim-workspace.has-workspace-list>.pim-details{height:100%;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;scrollbar-gutter:stable}
@@ -40,7 +40,7 @@
 .workspace-note-editor .workspace-editor-footer{font-size:11px;padding:10px 0 0;min-height:36px;flex:none;border-color:var(--border)}
 .workspace-note-editor .workspace-editor-footer>a{font-size:11px;color:var(--muted)}
 .workspace-note-editor>.draft-banner{max-height:35dvh;overflow:auto;flex:none}
-.notes-list .workspace-heading{align-items:center;gap:10px;margin-bottom:12px}.notes-list .workspace-heading>div{flex:1 1 auto}.notes-list .workspace-heading h1{font-size:22px}.notes-list .workspace-heading>label{flex:0 1 145px;margin:0;font-size:10px}.notes-list .workspace-heading .ui-select-trigger{font-size:11px;min-height:36px;padding:7px 10px}
+.notes-list .workspace-heading{align-items:center;gap:10px;margin-bottom:12px}.notes-list .workspace-heading>div:not(.workspace-sort){flex:1 1 auto}.notes-list .workspace-heading h1{font-size:22px}.notes-list .workspace-heading>label{flex:0 1 145px;margin:0;font-size:10px}.notes-list .workspace-heading .ui-select-trigger{font-size:11px;min-height:36px;padding:7px 10px}
 .app-shell.pim-shell.has-pim-details.has-note-editor .pim-workspace{grid-template-columns:230px minmax(200px,300px) minmax(0,1fr)}
 @media(max-width:1000px) and (min-width:801px){.app-shell.pim-shell.has-pim-details.has-note-editor .pim-workspace{grid-template-columns:230px minmax(180px,240px) minmax(0,1fr)}.workspace-note-editor{padding-inline:var(--pane-padding)}}
 @media(max-width:800px){.workspace-note-editor{padding:12px var(--pane-padding)}.workspace-note-editor .note-title{font-size:26px;padding:14px 0;min-height:62px}.workspace-note-editor .note-source{font-size:15px}.workspace-note-editor .workspace-editor-top .text-button{font-size:12px;padding:7px 9px}}

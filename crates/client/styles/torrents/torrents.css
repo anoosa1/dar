@@ -169,6 +169,7 @@ body:is(.has-editing-pane,.has-settings-sheet) .torrents-shell:not(.is-add-stage
 /* ---------- Shared Sheet Header, Toolbar & Badges ---------- */
 .torrents-sheet-head{
   display:flex;
+  flex-wrap:wrap;
   align-items:center;
   gap:10px;
   min-height:54px;
@@ -177,10 +178,11 @@ body:is(.has-editing-pane,.has-settings-sheet) .torrents-shell:not(.is-add-stage
   flex:none;
   min-width:0;
 }
-.torrents-head-title{flex:1;min-width:0}
+.torrents-head-title{flex:1 1 170px;min-width:0}
 .torrents-head-title h1,
 .torrents-head-title h2{
   margin:0;
+  text-align:left;
   font-size:17px;
   font-weight:640;
   letter-spacing:-.015em;
@@ -440,6 +442,10 @@ progress.torrents-progress.is-thin{height:4px}
   flex-direction:column;
   gap:12px;
 }
+/* The body scrolls; its cards keep their height. */
+.torrents-inspector-body>*{flex:none}
+.torrents-inspector-body .property{flex-wrap:wrap}
+.torrents-inspector-body .property>div{flex:1 1 120px}
 .torrents-piece-map{
   display:grid;
   grid-template-columns:repeat(32,minmax(0,1fr));

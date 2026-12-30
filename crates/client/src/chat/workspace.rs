@@ -751,6 +751,10 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
     let account_key =
         Memo::new(move |_| account.with(|a| a.as_ref().map(|a| a.id.clone()).unwrap_or_default()));
     let has_account = Memo::new(move |_| account.with(Option::is_some));
+    let no_accounts = Memo::new(move |_| {
+        chat.overview
+            .with(|o| o.as_ref().is_some_and(|o| o.accounts.is_empty()))
+    });
     let navigation_id = unique_id();
     let navigation_ref = NodeRef::<html::Aside>::new();
     mobile_navigation(chat.navigation, navigation_ref);
@@ -1326,6 +1330,9 @@ pub fn ChatWorkspace(session: BrowserSession, on_signed_out: Callback<()>) -> im
         let selected = !chat.selected.with(String::is_empty);
         if selected {
             class.push_str(" has-pim-details");
+        }
+        if no_accounts.get() {
+            class.push_str(" is-onboarding");
         }
         if channel.with(Option::is_some) {
             class.push_str(" is-channel");

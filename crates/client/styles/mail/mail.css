@@ -240,8 +240,8 @@ body.has-editing-pane .mail-shell .pim-details.mail-details{display:none}
 .mail-msg-head:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;border-radius:12px}
 .mail-msg-head .mail-avatar{grid-row:1/3;margin:0;width:36px;height:36px}
 .mail-msg-from{display:flex;align-items:baseline;gap:6px;min-width:0;overflow:hidden;white-space:nowrap}
-.mail-msg-from b{font-size:13.5px;font-weight:650;flex:none}
-.mail-msg-from small{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
+.mail-msg-from b{font-size:13.5px;font-weight:650;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.mail-msg-from small{flex:0 1000 auto;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
 .mail-msg-date{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .mail-msg-to{grid-column:2/4;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mail-msg-actions{display:flex;align-items:center;gap:1px;padding-top:9px;flex:none}

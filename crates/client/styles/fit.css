@@ -1,0 +1,100 @@
+/* How the apps fit in narrow panes and wide fonts. Loaded last.
+   A pane gets narrow long before the window does: beside a sidebar and an editing pane, a 1050 px
+   window leaves its list some 400 px, and a typewriter font needs a fifth more room than Inter.
+   `DAR_LAYOUT_REPORT` (docs/testing.md) finds what does not fit. */
+
+/* A picked name is shortened inside its field; it never widens the form. */
+.ui-select-trigger>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.settings-row-control{flex:0 1 auto;min-width:0}
+.settings-row-text{flex:1 1 40%}
+.settings-tabs{flex-wrap:wrap}
+
+/* The words of a sidebar's foot stay whole; what they belong to is shortened. */
+.sidebar-footer-row .nav-item>span{white-space:nowrap}
+.sidebar-footer-row .nav-item small{flex:0 1 auto;min-width:0}
+
+/* A sidebar fills its column. */
+@media(min-width:801px){
+  .pim-workspace>.sidebar{width:auto}
+}
+.photos-badge{gap:5px}
+
+/* `label` leaves room under itself for a field; these stand in a row. */
+.calendar-nav-row>.calendar-visibility{margin-bottom:0}
+
+/* Agent: the dock's columns follow their words, and the controls use a second line. */
+.agent-utility-dock{grid-template-columns:repeat(4,auto)}
+.agent-dock-btn{min-width:0}
+.agent-dock-btn>span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-composer-controls,.pc-composer .agent-composer-controls{flex-wrap:wrap;row-gap:4px}
+.agent-model-picker{max-width:100%}
+.agent-model-trigger{max-width:min(240px,100%)}
+.agent-review-toolbar{flex-wrap:wrap;row-gap:2px}
+.agent-page-head>div{flex:1 1 220px}
+
+/* Month names reach over the next columns, which are empty. */
+.git-heat-months>span{pointer-events:none}
+.books-reader-panel{width:348px}
+.git-merge>.git-check{white-space:normal}
+
+/* Windows in between: headings put their tools on a second line instead of cutting them off. */
+@media(max-width:1150px) and (min-width:801px){
+  :is(.contacts-main>.contacts-heading,.mail-list-heading,.mail-reader-head,.news-reader-head,
+    .photos-list-heading,.photos-viewer-bar,.audio-sheet-head,.git-repo-head,
+    .calendar-heading-left){flex-wrap:wrap;row-gap:4px}
+  :is(.mail-reader-head,.news-reader-head,.photos-viewer-bar){padding-top:6px;padding-bottom:6px}
+  :is(.contacts-heading-controls,.tasks-heading-controls,.calendar-heading .calendar-controls,
+    .mail-reader-tools,.news-reader-tools,.photos-tools,.audio-head-end,.torrents-head-actions,
+    .git-tools){flex:0 1 auto;flex-wrap:wrap}
+  .news-reader-feed{flex:1 1 auto}
+  .calendar-heading .calendar-view>button{padding-inline:9px}
+  .calendar-main .calendar-month-day .calendar-event-time{display:none}
+  .prayers-status-strip,.prayers-status-strip-left,.prayers-insp-actions{flex-wrap:wrap}
+  .vid-detail-cols{grid-template-columns:minmax(0,1fr)}
+  .vid-detail-head-copy{overflow-wrap:anywhere}
+  .photos-scrubber{width:76px}
+  .torrents-explorer-body{grid-template-columns:240px minmax(0,1fr)}
+  .git-branch-actions .secondary-button{display:none}
+  .row-meta>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .contact-list .contact-row strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  .chat-quick-actions{display:none}
+  .chat-message{max-width:86%}
+
+  /* Beside an editing pane a list keeps its names and gives up the rest. */
+  body.has-editing-pane .file-table :is(.date-cell,.size-cell){display:none}
+  body.has-editing-pane :is(.files-heading,.contacts-main>.contacts-heading){flex-wrap:wrap}
+  body.has-editing-pane .contacts-az-rail{display:none}
+}
+@media(max-width:1000px) and (min-width:801px){
+  .agent-heading-project{display:none}
+  /* Three columns no longer fit: an open pane takes the sidebar's place. */
+  body.has-editing-pane :is(.workspace,.pim-workspace)>.sidebar,
+  .git-shell.has-pim-details .pim-workspace>.sidebar{display:none}
+  body.has-editing-pane .app-shell .pim-workspace.pim-workspace.pim-workspace.pim-workspace,
+  body.has-editing-pane .workspace:is(.audio-workspace,.videos-workspace){grid-template-columns:minmax(0,1fr)}
+  .git-shell.has-pim-details:not(.is-git-focus) .pim-workspace{grid-template-columns:minmax(0,1fr) 340px}
+  .git-shell.has-pim-details :is(.git-divergence,.git-branch-state){display:none}
+}
+
+/* The name column takes what the others leave, however long the names are. */
+@container files-main (max-width:820px){
+  .file-table td:has(>.file-name){width:100%;max-width:0}
+}
+@container files-main (max-width:420px){
+  .app-shell .file-toolbar.is-selecting{gap:2px}
+  .app-shell .file-toolbar.is-selecting .text-button{padding-inline:8px}
+}
+/* A day of the month too narrow for a dot beside the title: its tint says the same. */
+@container (max-width:80px){
+  .calendar-main .calendar-month-day .calendar-event-dot{display:none}
+}
+
+/* Phones. */
+@media(max-width:800px){
+  .calendar-heading-left{flex-wrap:wrap}
+  .audio-head-end{flex:0 1 auto;flex-wrap:wrap}
+  .books-reader-bar,.books-reader-bar>.books-tools{flex-wrap:wrap}
+  .books-reader-bar>.books-tools{flex:0 1 auto}
+  .torrents-vrow:has(>.is-committed)>.torrents-vrow-only{display:none}
+}

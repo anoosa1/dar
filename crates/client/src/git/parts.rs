@@ -617,12 +617,12 @@ pub fn GitSelect(
                     }
                 }
             >
-                {move || {
+                <span>{move || {
                     let cur = value.get();
                     options
                         .with(|opts| opts.iter().find(|(v, _)| *v == cur).map(|(_, l)| l.clone()))
                         .unwrap_or_else(|| "Choose\u{2026}".to_owned())
-                }}
+                }}</span>
                 <Icon name="chevron"/>
             </button>
             <Show when=move || open.get()>

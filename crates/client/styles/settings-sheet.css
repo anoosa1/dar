@@ -17,6 +17,7 @@
 .settings-sheet-footer{flex:none;padding:12px 20px;border-top:1px solid var(--border);color:var(--muted);font-size:12px;line-height:1.5}
 .settings-toast-region{position:absolute;left:16px;right:16px;bottom:60px;z-index:2;display:flex;justify-content:center;pointer-events:none}
 .settings-toast{display:flex;align-items:center;gap:8px;max-width:100%;padding:4px 4px 4px 16px;border-radius:12px;background:var(--text);color:var(--panel);font-size:13px;box-shadow:0 8px 24px var(--shadow);pointer-events:auto}
+.settings-toast:not(:has(button)){padding:8px 16px}
 .settings-toast .text-button{min-height:36px;padding:0 12px;color:inherit;text-decoration:underline}
 .settings-toast .text-button:focus-visible{outline:2px solid var(--panel);outline-offset:-2px}
 

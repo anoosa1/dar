@@ -211,6 +211,17 @@ body.has-editing-pane .chat-shell :is(.chat-details, .chat-placeholder, .chat-in
   }
 }
 
+/* Three columns would leave a conversation too narrow to read. */
+@media (max-width: 1000px) and (min-width: 801px) {
+  body:not(.has-editing-pane) .app-shell.chat-shell.has-pim-details:not(.is-channel, .has-chat-info) .pim-workspace {
+    grid-template-columns: 212px minmax(0, 1fr);
+  }
+
+  body:not(.has-editing-pane) .chat-shell.has-pim-details:not(.is-channel) .chat-main {
+    display: none;
+  }
+}
+
 /* Phones (<=800px). */
 @media (max-width: 800px) {
   .app-shell.chat-shell .pim-workspace,

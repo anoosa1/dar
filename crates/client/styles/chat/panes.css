@@ -345,7 +345,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   gap: 16px;
   padding: 24px;
   overflow-y: auto;
@@ -354,6 +354,10 @@
 .chat-onboard-head {
   text-align: center;
   max-width: 48ch;
+}
+
+.chat-onboard-head .chat-empty-icon {
+  margin: 0 auto 12px;
 }
 
 .chat-onboard-head h2 {
@@ -373,10 +377,10 @@
 
 .chat-onboard-cards {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   gap: 12px;
   width: 100%;
-  max-width: 560px;
+  max-width: 620px;
 }
 
 .chat-onboard-card {
@@ -1176,10 +1180,6 @@
 }
 
 @media (max-width: 900px) {
-  .chat-onboard-cards {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .chat-onboarding {
     justify-content: flex-start;
     padding: 20px 16px;

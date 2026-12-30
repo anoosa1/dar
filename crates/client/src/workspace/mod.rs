@@ -189,10 +189,10 @@ pub(crate) fn ReactiveSelect(
                         open.set(false);
                     }
                 }>
-                {move || {
+                <span>{move || {
                     let cur = current.get();
                     options.with(|o| o.iter().find(|(v, _)| *v == cur).map(|(_, l)| l.clone())).unwrap_or_else(|| "Choose\u{2026}".into())
-                }}
+                }}</span>
                 <Icon name="chevron"/>
             </button>
             <Show when=move || open.get()>

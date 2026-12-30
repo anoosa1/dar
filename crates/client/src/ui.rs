@@ -633,7 +633,7 @@ pub fn Select(
                     open.update(|o| *o = !*o);
                 }
                 on:keydown=move |e| { if ["ArrowDown", "ArrowUp", " "].contains(&e.key().as_str()) { e.prevent_default(); open.set(true); } else if e.key() == "Escape" { open.set(false); } }>
-                {move || options.with_value(|o| o.iter().find(|(v, _)| *v == current.get()).map(|(_, l)| l.clone())).unwrap_or_else(|| "Choose…".into())}
+                <span>{move || options.with_value(|o| o.iter().find(|(v, _)| *v == current.get()).map(|(_, l)| l.clone())).unwrap_or_else(|| "Choose…".into())}</span>
                 <Icon name="chevron"/>
             </button>
             <Show when=move || open.get()>
