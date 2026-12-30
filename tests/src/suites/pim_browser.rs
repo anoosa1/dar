@@ -327,6 +327,7 @@ pub async fn contacts_and_calendar_journey(t: &Ctx) -> Result<()> {
         .await?;
     page.screenshot(t.screenshot("contacts-desktop.png"), true)
         .await?;
+    page.expect_layout_fits().await?;
 
     page.get_by_role("button", "Edit contact").click().await?;
     editor
@@ -621,6 +622,7 @@ pub async fn contacts_and_calendar_journey(t: &Ctx) -> Result<()> {
         .await?;
     page.screenshot(t.screenshot("calendar-desktop.png"), true)
         .await?;
+    page.expect_layout_fits().await?;
 
     drag_to_parent(
         &page.get_by_role("button", regex(&moved_pat)).first(),

@@ -5,7 +5,7 @@ use super::cdp::{Connection, Event};
 use super::keys;
 use super::locator::{Locator, Pattern, Step};
 use super::{Context, DEFAULT_TIMEOUT};
-use crate::{Error, Result};
+use crate::{Error, Result, ResultExt as _};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -1055,7 +1055,98 @@ impl Page {
             let size = &metrics["cssContentSize"];
             params["clip"] = json!({"x": 0, "y": 0, "width": size["width"], "height": size["height"], "scale": 1});
         }
-        self.capture(path.as_ref(), params).await
+        let bytes = self.capture(path.as_ref(), params).await?;
+        if let Some(report) = std::env::var_os("DAR_LAYOUT_REPORT") {
+            self.report_layout(path.as_ref(), Path::new(&report))
+                .await?;
+        }
+        Ok(bytes)
+    }
+
+    /// What is wrong with the layout as the page is now (`layout.js`), one line for each.
+    pub async fn layout_problems(&self) -> Result<Vec<String>> {
+        let found = self
+            .evaluate(include_str!("layout.js"))
+            .await
+            .context("checking the layout")?;
+        let text = |p: &Value, key: &str| p[key].as_str().unwrap_or_default().to_owned();
+        Ok(found
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                format!(
+                    "{} by {}: {} «{}»",
+                    text(p, "what"),
+                    p["px"],
+                    text(p, "where"),
+                    text(p, "text").replace('\n', " ")
+                )
+            })
+            .collect())
+    }
+
+    /// Every font as wide as a typewriter's, as on a PC whose fonts are all monospace.
+    pub async fn use_wide_font(&self) -> Result<()> {
+        self.evaluate(
+            "() => { const s = new CSSStyleSheet(); \
+             s.replaceSync('*{font-family:monospace!important}'); document.adoptedStyleSheets = [s]; }",
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The layout problems at several window sizes in a wide font, each with its width. With
+    /// `pictures`, a picture of each size is saved beside that file.
+    async fn layout_problems_at_all_sizes(&self, pictures: Option<&Path>) -> Result<Vec<String>> {
+        let before = self.viewport_size();
+        self.use_wide_font().await?;
+        let mut problems = Vec::new();
+        for width in [1920, 1440, 1240, 1050, 900, 700, 390] {
+            self.set_viewport_size(width, 900).await?;
+            self.wait_for_timeout(350).await;
+            let found = self.layout_problems().await?;
+            problems.extend(found.into_iter().map(|p| format!("{width}\t{p}")));
+            if let Some(picture) = pictures {
+                let name = picture.file_stem().unwrap_or_default().to_string_lossy();
+                let file = picture.with_file_name(format!("{name}-wide-{width}.png"));
+                self.capture(&file, json!({"format": "png"})).await?;
+            }
+        }
+        self.evaluate("() => { document.adoptedStyleSheets = []; }")
+            .await?;
+        self.set_viewport_size(before.0, before.1).await?;
+        Ok(problems)
+    }
+
+    /// Fails if anything on the page is cut off, covered or squeezed at one of several window sizes.
+    pub async fn expect_layout_fits(&self) -> Result<()> {
+        let problems = self.layout_problems_at_all_sizes(None).await?;
+        crate::ensure!(
+            problems.is_empty(),
+            "the page does not fit:\n{}",
+            problems.join("\n")
+        );
+        Ok(())
+    }
+
+    /// With `DAR_LAYOUT_REPORT` set, each screenshot also adds its layout problems to that file.
+    async fn report_layout(&self, picture: &Path, report: &Path) -> Result<()> {
+        use std::io::Write;
+        let pictures = std::env::var_os("DAR_LAYOUT_PICTURES").map(|_| picture);
+        let name = picture.file_stem().unwrap_or_default().to_string_lossy();
+        let lines: String = self
+            .layout_problems_at_all_sizes(pictures)
+            .await?
+            .iter()
+            .map(|p| format!("{name}\t{p}\n"))
+            .collect();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(report)?
+            .write_all(lines.as_bytes())?;
+        Ok(())
     }
 
     pub(crate) async fn capture(&self, path: &Path, params: Value) -> Result<Vec<u8>> {

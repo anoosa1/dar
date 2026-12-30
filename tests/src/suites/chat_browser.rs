@@ -50,6 +50,9 @@ pub async fn chat_browser_journey(t: &Ctx) -> Result<()> {
     page.get_by_role("heading", contains("No accounts linked"))
         .wait_for()
         .await?;
+    page.screenshot(t.screenshot("chat-empty.png"), false)
+        .await?;
+    page.expect_layout_fits().await?;
 
     // Link with a QR code drawn in the editing pane; the fake bridge "scans" it on request.
     page.get_by_role("button", contains("Link an account"))
@@ -262,6 +265,7 @@ pub async fn chat_browser_journey(t: &Ctx) -> Result<()> {
         .await?;
     page.screenshot(t.screenshot("chat-desktop.png"), false)
         .await?;
+    page.expect_layout_fits().await?;
     chip.click().await?;
     chip.wait_for_state(State::Detached).await?;
     info_sheet
@@ -535,6 +539,7 @@ pub async fn chat_browser_journey(t: &Ctx) -> Result<()> {
     assert_eq!(dc_box.input_value().await?, "");
     page.screenshot(t.screenshot("chat-discord-channel.png"), false)
         .await?;
+    page.expect_layout_fits().await?;
 
     // Channel info: topic and server; Discord chats mute but do not pin or archive.
     channel

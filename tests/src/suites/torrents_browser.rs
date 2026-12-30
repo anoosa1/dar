@@ -737,6 +737,7 @@ pub async fn torrents_browser_journey(t: &Ctx) -> Result<()> {
             .await?;
         page.screenshot(t.screenshot("torrents-desktop-1280.png"), false)
             .await?;
+        page.expect_layout_fits().await?;
 
         // Open Full-Stage File Explorer via Expand button on the queue row.
         torrent_row

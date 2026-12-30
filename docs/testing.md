@@ -88,4 +88,10 @@ visible, stable, enabled and not covered. More than one match is an error.
   `route(glob, times, handler)`, `wait_for_download(action)`, `request()` (with the page's
   cookies), `collect_errors(ignore)`, `on_console`, `on_request…`, and `track_sockets` with
   `drop_sockets` to make the client reconnect.
+- `page.expect_layout_fits()` looks at the page from 1920 to 390 px in a typewriter font, the widest
+  a PC is likely to have, and fails with a list of what is cut off, covered, squeezed or scrolls
+  sideways (`browser/layout.js`). `data-layout-ok` leaves an element out. To look at every page that
+  has a screenshot, run the suites with `DAR_LAYOUT_REPORT=<file>`, which collects the same list;
+  `DAR_LAYOUT_PICTURES=1` also saves each size as `<name>-wide-<width>.png`. Expect a few cases to
+  fail then, because it takes time and resizes the window in between.
 - Contexts default to Playwright's: light colour scheme, no reduced motion, 1280×720.

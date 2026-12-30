@@ -190,7 +190,13 @@ fn run_suite(suite: Suite, root: &std::path::Path) -> Vec<(String, bool, f64, St
     for case in suite.cases {
         let begun = Instant::now();
         let ctx_case = ctx.clone();
-        let timeout = case.timeout;
+        // The layout report looks at every screenshot again at several sizes.
+        let slower = if std::env::var_os("DAR_LAYOUT_REPORT").is_some() {
+            5
+        } else {
+            1
+        };
+        let timeout = case.timeout * slower;
         let run = case.run;
         let outcome = runtime.block_on(async move {
             let task = tokio::spawn(async move { (run)(&ctx_case).await });

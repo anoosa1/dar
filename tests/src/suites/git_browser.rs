@@ -233,6 +233,7 @@ pub async fn git_app_browser_journey(t: &Ctx) -> Result<()> {
         .await?;
     page.screenshot(t.screenshot("git-overview-1440.png"), false)
         .await?;
+    page.expect_layout_fits().await?;
 
     // A repository opens on Code: files with their last commit, then the README.
     main.get_by_role("region", "Repositories")
